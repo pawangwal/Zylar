@@ -115,6 +115,7 @@ def decode_access_token(token: str) -> UserPrincipal:
             algorithms=[JWT_ALGORITHM],
             issuer=JWT_ISSUER,
             audience=JWT_AUDIENCE,
+            options={"require": ["exp", "iat", "sub", "iss", "aud", "role"]},
         )
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
@@ -131,7 +132,7 @@ def decode_access_token(token: str) -> UserPrincipal:
 
     subject = payload.get("sub")
     role_str = payload.get("role")
-    if not subject or not role_str:
+    if not isinstance(subject, str) or not subject.strip() or not isinstance(role_str, str) or not role_str.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token payload missing required claims",
@@ -147,100 +148,39 @@ def decode_access_token(token: str) -> UserPrincipal:
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    return UserPrincipal(subject=subject, role=role)
+    return UserPrincipal(subject=subject.strip().lower(), role=role)
 
 
 class UserStore:
-    """Trusted identity source backed by PostgreSQL with transactional advisory lock bootstrap."""
+    """Trusted identity source backed by PostgreSQL.
+
+    Provides authentication and authorization lookups against authoritative
+    users table in PostgreSQL. Silent in-memory fallback is strictly forbidden across all environments.
+    Initial administrator provisioning is decoupled and owned by the administrative
+    bootstrap command (scripts/bootstrap_admin.py).
+    """
+
+    _session_factory: sessionmaker[Session]
 
     def __init__(self, session_factory: sessionmaker[Session] | None = None) -> None:
-        settings = get_settings()
-        self._session_factory = session_factory
-        if self._session_factory is None:
-            if settings.environment == "production":
-                try:
-                    from zylar.persistence.database import get_database_manager
-
-                    self._session_factory = get_database_manager().session_factory
-                except Exception as exc:
-                    raise RuntimeError(
-                        "Production mode requires an authoritative PostgreSQL identity store; "
-                        "in-memory fallback is strictly forbidden."
-                    ) from exc
-            else:
-                try:
-                    from zylar.persistence.database import get_database_manager
-
-                    self._session_factory = get_database_manager().session_factory
-                except Exception:
-                    self._session_factory = None
-
-        self._in_memory_users: dict[str, UserRecord] = {}
-        self._bootstrap_admin()
-
-    def _bootstrap_admin(self) -> None:
-        settings = get_settings()
-        admin_username = settings.bootstrap_admin_username
-        admin_password = settings.bootstrap_admin_password.get_secret_value()
-
-        if self._session_factory is not None:
+        factory = session_factory
+        if factory is None:
             try:
-                from sqlalchemy import text
+                from zylar.persistence.database import get_database_manager
 
-                from zylar.persistence.repositories import UserRepository
-
-                with self._session_factory() as session:
-                    with session.begin():
-                        if session.bind is not None and session.bind.dialect.name == "postgresql":
-                            session.execute(text("SELECT pg_advisory_xact_lock(742109)"))
-                        repo = UserRepository(session)
-                        existing = repo.get_by_username(admin_username)
-                        if existing is None:
-                            repo.create_user(
-                                username=admin_username,
-                                hashed_password=hash_password(admin_password),
-                                role="admin",
-                                disabled=False,
-                            )
-                            logger.info(
-                                "Bootstrapped initial administrator account into PostgreSQL: %s",
-                                admin_username,
-                            )
-                        else:
-                            logger.debug(
-                                "Authoritative administrator account '%s' verified in PostgreSQL.",
-                                admin_username,
-                            )
+                factory = get_database_manager().session_factory
             except Exception as exc:
-                if settings.environment == "production":
-                    raise RuntimeError(
-                        f"Failed to bootstrap administrator account into PostgreSQL: {exc}. "
-                        "In production, runtime role 'zylar_app' is forbidden from granting 'admin' role; "
-                        "the administrator must be provisioned using administrative credentials via "
-                        "'python scripts/setup_postgres_roles.py'."
-                    ) from exc
-                logger.warning(
-                    "Database admin bootstrap failed, falling back to memory in development: %s", exc
-                )
-                self._session_factory = None
-                self._bootstrap_admin_in_memory(admin_username, admin_password)
-        else:
-            if settings.environment == "production":
                 raise RuntimeError(
-                    "Production mode requires an authoritative PostgreSQL identity store; "
-                    "in-memory fallback is strictly forbidden."
-                )
-            self._bootstrap_admin_in_memory(admin_username, admin_password)
+                    "An authoritative database session factory is required for UserStore; "
+                    "silent in-memory fallback is strictly forbidden across all environments."
+                ) from exc
 
-    def _bootstrap_admin_in_memory(self, admin_username: str, admin_password: str) -> None:
-        if admin_username not in self._in_memory_users:
-            self._in_memory_users[admin_username] = UserRecord(
-                username=admin_username,
-                hashed_password=hash_password(admin_password),
-                role=Role.ADMIN,
-                disabled=False,
+        if factory is None:
+            raise RuntimeError(
+                "An authoritative database session factory is required for UserStore; "
+                "silent in-memory fallback is strictly forbidden across all environments."
             )
-            logger.info("Bootstrapped initial administrator account in memory: %s", admin_username)
+        self._session_factory = factory
 
     def authenticate(self, username: str, plain_password: str) -> UserPrincipal | None:
         """Verifies credentials against the trusted user store.
@@ -248,99 +188,72 @@ class UserStore:
         Clients cannot request or choose their role; the role is authoritatively
         assigned from the server-side identity store.
         """
-        if self._session_factory is not None:
-            from zylar.persistence.repositories import UserRepository
+        from zylar.persistence.repositories import UserRepository
 
-            with self._session_factory() as session:
-                repo = UserRepository(session)
-                user = repo.get_by_username(username)
-                if not user or user.disabled:
-                    return None
-                if not verify_password(plain_password, user.hashed_password):
-                    return None
-                return UserPrincipal(subject=user.username, role=Role(user.role))
-        else:
-            user_rec = self._in_memory_users.get(username)
-            if not user_rec or user_rec.disabled:
+        with self._session_factory() as session:
+            repo = UserRepository(session)
+            user = repo.get_by_username(username)
+            if not user or user.disabled:
                 return None
-            if not verify_password(plain_password, user_rec.hashed_password):
+            if not verify_password(plain_password, user.hashed_password):
                 return None
-            return UserPrincipal(subject=user_rec.username, role=user_rec.role)
+            return UserPrincipal(subject=user.username, role=Role(user.role))
 
     def create_user(self, username: str, password: str, role: Role) -> UserRecord:
         """Provisions a new user in the identity store with a hashed credential."""
-        clean_user = username.strip() if username else ""
+        clean_user = username.strip().lower() if username else ""
         if not clean_user:
             raise ValueError("Username must not be empty")
 
-        if self._session_factory is not None:
-            from zylar.persistence.exceptions import ConstraintViolationError
-            from zylar.persistence.repositories import UserRepository
+        from zylar.persistence.exceptions import ConstraintViolationError
+        from zylar.persistence.repositories import UserRepository
 
-            hashed = hash_password(password)
-            with self._session_factory() as session:
-                with session.begin():
-                    repo = UserRepository(session)
-                    try:
-                        user = repo.create_user(
-                            username=clean_user,
-                            hashed_password=hashed,
-                            role=str(role).lower(),
-                            disabled=False,
-                        )
-                        return UserRecord(
-                            username=user.username,
-                            hashed_password=user.hashed_password,
-                            role=Role(user.role),
-                            disabled=user.disabled,
-                        )
-                    except ConstraintViolationError as exc:
-                        raise ValueError(str(exc)) from exc
-        else:
-            if clean_user in self._in_memory_users:
-                raise ValueError(f"User '{clean_user}' already exists")
-            record = UserRecord(
-                username=clean_user,
-                hashed_password=hash_password(password),
-                role=role,
-                disabled=False,
-            )
-            self._in_memory_users[clean_user] = record
-            return record
+        hashed = hash_password(password)
+        with self._session_factory() as session:
+            with session.begin():
+                repo = UserRepository(session)
+                try:
+                    user = repo.create_user(
+                        username=clean_user,
+                        hashed_password=hashed,
+                        role=str(role).lower(),
+                        disabled=False,
+                    )
+                    return UserRecord(
+                        username=user.username,
+                        hashed_password=user.hashed_password,
+                        role=Role(user.role),
+                        disabled=user.disabled,
+                    )
+                except ConstraintViolationError as exc:
+                    raise ValueError(str(exc)) from exc
 
     def disable_user(self, username: str) -> None:
         """Disables a user account, preventing further authentications."""
-        if self._session_factory is not None:
-            from zylar.persistence.repositories import UserRepository
+        from zylar.persistence.repositories import UserRepository
 
-            with self._session_factory() as session:
-                with session.begin():
-                    repo = UserRepository(session)
-                    user = repo.get_by_username(username)
-                    if user is not None:
-                        repo.update_disabled(user.id, True)
-        else:
-            if username in self._in_memory_users:
-                self._in_memory_users[username].disabled = True
+        with self._session_factory() as session:
+            with session.begin():
+                repo = UserRepository(session)
+                user = repo.get_by_username(username)
+                if user is not None:
+                    repo.update_disabled(user.id, True)
 
     def get_user(self, username: str) -> UserRecord | None:
         """Retrieves a user record by username."""
-        if self._session_factory is not None:
-            from zylar.persistence.repositories import UserRepository
+        from zylar.persistence.repositories import UserRepository
 
-            with self._session_factory() as session:
-                repo = UserRepository(session)
-                user = repo.get_by_username(username)
-                if user is None:
-                    return None
-                return UserRecord(
-                    username=user.username,
-                    hashed_password=user.hashed_password,
-                    role=Role(user.role),
-                    disabled=user.disabled,
-                )
-        else:
-            return self._in_memory_users.get(username)
+        with self._session_factory() as session:
+            repo = UserRepository(session)
+            user = repo.get_by_username(username)
+            if user is None:
+                return None
+            return UserRecord(
+                username=user.username,
+                hashed_password=user.hashed_password,
+                role=Role(user.role),
+                disabled=user.disabled,
+            )
 
 
 # Process-wide singleton user store
@@ -366,7 +279,7 @@ def reset_user_store() -> None:
 def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Security(bearer_scheme)] = None,
 ) -> UserPrincipal:
-    """FastAPI dependency to extract and authenticate the current UserPrincipal from a Bearer token."""
+    """FastAPI dependency to authenticate Bearer token and enforce immediate DB-backed revocation."""
     if credentials is None or not credentials.credentials:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -374,7 +287,33 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    return decode_access_token(credentials.credentials)
+    principal = decode_access_token(credentials.credentials)
+
+    # Immediate revocation & authoritative role lookup against trusted PostgreSQL user store
+    try:
+        user_store = get_user_store()
+        user = user_store.get_user(principal.subject)
+    except RuntimeError as exc:
+        logger.error("Identity store unavailable during token verification: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service unavailable",
+        ) from exc
+    except Exception as exc:
+        logger.error("Unexpected identity store error during token verification: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service unavailable",
+        ) from exc
+
+    if user is None or user.disabled:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return UserPrincipal(subject=user.username, role=user.role)
 
 
 def require_roles(*allowed_roles: Role | str) -> Callable[..., UserPrincipal]:

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import os
+import secrets
+import shutil
+import subprocess
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic import command
@@ -10,67 +16,207 @@ from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from zylar.core.settings import get_settings
-
 ALEMBIC_INI_PATH = Path(__file__).resolve().parents[2] / "alembic.ini"
+EPHEMERAL_PG_IMAGE = "postgres:16.8-alpine"
+ISOLATION_LABEL_KEY = "zylar.test.mig_isolation"
+RUN_ID_LABEL_KEY = "zylar.test.run_id"
 
 
-def check_live_postgres() -> bool:
-    settings = get_settings()
+def _docker_available() -> bool:
+    if shutil.which("docker") is None:
+        return False
     try:
-        engine = create_engine(str(settings.database_url), connect_args={"connect_timeout": 2})
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        engine.dispose()
-        return True
+        res = subprocess.run(
+            ["docker", "version", "--format", "{{.Server.Version}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
     except Exception:
         return False
 
 
-pytestmark = pytest.mark.skipif(
-    not check_live_postgres(),
-    reason="PostgreSQL not reachable at configured ZYLAR_DATABASE_URL",
-)
+def _cleanup_owned_container(container_id: str, expected_run_id: str) -> None:
+    """Removes a container ONLY after confirming it carries this test run's ownership labels."""
+    if not container_id or not expected_run_id:
+        return
+    try:
+        inspect_res = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                f'{{{{index .Config.Labels "{ISOLATION_LABEL_KEY}"}}}}|{{{{index .Config.Labels "{RUN_ID_LABEL_KEY}"}}}}',
+                container_id,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if inspect_res.returncode != 0:
+            return
+        iso_val, run_val = inspect_res.stdout.strip().split("|", 1)
+        if iso_val != "true" or run_val != expected_run_id:
+            raise RuntimeError(
+                f"Refusing to remove container {container_id}: ownership labels do not match run {expected_run_id}."
+            )
+        subprocess.run(
+            ["docker", "rm", "-f", "-v", container_id],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except RuntimeError:
+        raise
+    except Exception:
+        # Container may already be removed; do not mask primary setup exception.
+        pass
+
+
+def _start_ephemeral_pg_container(run_id: str) -> dict[str, Any]:
+    """Starts a dedicated single-use PostgreSQL 16 container on an OS-assigned loopback port."""
+    admin_user = "ephemeral_mig_admin"
+    admin_pass = f"eph_{secrets.token_hex(16)}"
+    db_name = f"zylar_ephemeral_mig_{run_id}"
+    container_name = f"zylar-test-pg-mig-{run_id}"
+
+    container_id = ""
+    try:
+        run_res = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container_name,
+                "--label",
+                f"{ISOLATION_LABEL_KEY}=true",
+                "--label",
+                f"{RUN_ID_LABEL_KEY}={run_id}",
+                "-p",
+                "127.0.0.1::5432",
+                "-e",
+                f"POSTGRES_DB={db_name}",
+                "-e",
+                f"POSTGRES_USER={admin_user}",
+                "-e",
+                f"POSTGRES_PASSWORD={admin_pass}",
+                EPHEMERAL_PG_IMAGE,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if run_res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to launch ephemeral PostgreSQL migration container: {run_res.stderr.strip()}"
+            )
+        container_id = run_res.stdout.strip()
+
+        port_res = subprocess.run(
+            ["docker", "port", container_id, "5432/tcp"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if port_res.returncode != 0 or not port_res.stdout.strip():
+            raise RuntimeError(
+                "Could not resolve mapped host port for ephemeral PostgreSQL migration container."
+            )
+        host_port = int(port_res.stdout.strip().splitlines()[0].rsplit(":", 1)[1])
+
+        deadline = time.monotonic() + 45.0
+        ready = False
+        while time.monotonic() < deadline:
+            chk = subprocess.run(
+                ["docker", "exec", container_id, "pg_isready", "-U", admin_user, "-d", db_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if chk.returncode == 0:
+                ready = True
+                break
+            time.sleep(0.5)
+        if not ready:
+            raise RuntimeError(
+                "Ephemeral PostgreSQL migration container did not become ready in time."
+            )
+
+        encoded_pass = urllib.parse.quote(admin_pass, safe="")
+        db_url = f"postgresql+psycopg://{admin_user}:{encoded_pass}@127.0.0.1:{host_port}/{db_name}"
+        return {
+            "container_id": container_id,
+            "run_id": run_id,
+            "db_name": db_name,
+            "db_url": db_url,
+        }
+    except Exception:
+        if container_id:
+            _cleanup_owned_container(container_id, run_id)
+        raise
+
+
+def _resolve_isolation_mode() -> str:
+    """Only permits destructive migration lifecycle tests against a dedicated test-owned cluster."""
+    if _docker_available():
+        return "docker_ephemeral"
+    return "unavailable"
+
+
+_IS_STRICT = os.environ.get("ZYLAR_REQUIRE_POSTGRES", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+) or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+_ISOLATION_MODE = _resolve_isolation_mode()
+if _ISOLATION_MODE == "unavailable" and _IS_STRICT:
+    raise RuntimeError(
+        "Destructive PostgreSQL migration tests require a running Docker daemon to launch a "
+        "dedicated test-owned ephemeral PostgreSQL 16 container. Database naming conventions "
+        "and loopback addresses are never accepted as proof of isolation."
+    )
+
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(
+        _ISOLATION_MODE == "unavailable",
+        reason=(
+            "No Docker daemon available to launch a dedicated test-owned ephemeral PostgreSQL cluster."
+        ),
+    ),
+]
 
 
 @pytest.fixture
 def disposable_test_db():
-    """Provisions an isolated, disposable PostgreSQL database for migration lifecycle testing.
+    """Provisions a single-use dedicated ephemeral PostgreSQL 16 container for migration testing.
 
-    Guarantees that downgrade/re-upgrade tests never touch, downgrade, or drop
-    schema objects in the main development/production database (zylar_db).
+    Refuses to run destructive upgrade/downgrade/drop operations against any external,
+    shared, or operational PostgreSQL cluster.
     """
-    settings = get_settings()
-    parsed = urllib.parse.urlsplit(str(settings.database_url))
-    maint_url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, "/postgres", parsed.query, parsed.fragment)
-    )
-    test_db_name = f"zylar_test_mig_{uuid.uuid4().hex[:8]}"
-    test_db_url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, f"/{test_db_name}", parsed.query, parsed.fragment)
-    )
+    if _resolve_isolation_mode() != "docker_ephemeral":
+        raise RuntimeError(
+            "Refusing to run destructive PostgreSQL migration tests without a dedicated "
+            "test-owned ephemeral cluster."
+        )
 
-    maint_engine = create_engine(maint_url, isolation_level="AUTOCOMMIT")
-    with maint_engine.connect() as conn:
-        conn.execute(text(f"CREATE DATABASE {test_db_name}"))
-
-    test_engine = create_engine(test_db_url)
-    cfg = Config(str(ALEMBIC_INI_PATH))
-    cfg.set_main_option("sqlalchemy.url", test_db_url)
-
+    run_id = uuid.uuid4().hex[:12]
+    info: dict[str, Any] | None = None
+    test_engine = None
     try:
+        info = _start_ephemeral_pg_container(run_id)
+        test_db_url = info["db_url"]
+        test_engine = create_engine(test_db_url)
+        cfg = Config(str(ALEMBIC_INI_PATH))
+        cfg.set_main_option("sqlalchemy.url", test_db_url)
         yield test_engine, cfg
     finally:
-        test_engine.dispose()
-        with maint_engine.connect() as conn:
-            conn.execute(
-                text(
-                    f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                    f"WHERE datname = '{test_db_name}' AND pid <> pg_backend_pid()"
-                )
-            )
-            conn.execute(text(f"DROP DATABASE IF EXISTS {test_db_name}"))
-        maint_engine.dispose()
+        if test_engine is not None:
+            test_engine.dispose()
+        if info is not None:
+            _cleanup_owned_container(info["container_id"], run_id)
 
 
 def test_alembic_migration_lifecycle(disposable_test_db):

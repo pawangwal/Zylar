@@ -52,6 +52,7 @@ logger = logging.getLogger("zylar.demo_scenario")
 def run_demo_lifecycle(
     mode: str = "dry_run",
     test_stream_prefix: str = "test-soc",
+    demo_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Runs the demo scenario in either dry_run or live isolated demo mode."""
     settings = get_settings()
@@ -78,27 +79,48 @@ def run_demo_lifecycle(
         }
 
     logger.info("Starting live Zylar isolated demonstration...")
-    demo_run_id = uuid.uuid4().hex[:8]
+    if demo_run_id is None:
+        demo_run_id = uuid.uuid4().hex[:8]
     stream_id = f"{test_stream_prefix}-{demo_run_id}"
-    logger.info("Allocated isolated demo stream: %s", stream_id)
+    demo_ip = f"10.254.{(int(demo_run_id[:4], 16) % 250) + 1}.{(int(demo_run_id[4:], 16) % 250) + 1}"
+    demo_user = f"demo_target_{demo_run_id}"
+    logger.info(
+        "Allocated isolated demo stream: %s (run_id=%s, ip=%s, user=%s)",
+        stream_id,
+        demo_run_id,
+        demo_ip,
+        demo_user,
+    )
 
     db_manager = DatabaseManager(settings)
     session_factory = db_manager.session_factory
 
-    # 1. Clean up any previous artifacts for this prefix
+    # 1. Clean up any previous artifacts specifically scoped to this run ID
     with db_manager.engine.connect() as conn:
         with conn.begin():
             conn.execute(
-                text("DELETE FROM incidents WHERE incident_id LIKE 'ZYLAR-INC-TEST-%' OR idempotency_key LIKE :pfx"),
-                {"pfx": f"demo-{demo_run_id}%"},
+                text(
+                    "DELETE FROM incidents WHERE id IN ("
+                    "  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id LIKE :pfx"
+                    ")"
+                ),
+                {"pfx": f"demo-ev-{demo_run_id}%"},
             )
             conn.execute(
                 text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
                 {"sid": stream_id},
             )
+            conn.execute(
+                text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
+                {"demo_ip": demo_ip},
+            )
+            conn.execute(
+                text("DELETE FROM user_history WHERE username = :u"),
+                {"u": demo_user},
+            )
 
     t0 = datetime.now(UTC) - timedelta(minutes=1)
-    raw_events = [
+    raw_events: list[dict[str, Any]] = [
         {
             "_id": f"demo-ev-{demo_run_id}-{i}",
             "_source": {
@@ -107,8 +129,8 @@ def run_demo_lifecycle(
                 "event_type": "auth_failure",
                 "status": "failed",
                 "details": f"Failed password attempt {i+1} for admin",
-                "source_ip": "198.51.100.99",
-                "user": f"demo_target_{demo_run_id}",
+                "source_ip": demo_ip,
+                "user": demo_user,
                 "destination_port": 22,
             },
         }
@@ -190,7 +212,8 @@ def run_demo_lifecycle(
         )
 
         watermark = worker2.get_watermark()
-        expected_last_id = raw_events[-1]["_source"]["event_id"]
+        last_source = raw_events[-1].get("_source", {})
+        expected_last_id = str(last_source.get("event_id", ""))
         worker_restart_resumed = watermark is not None and watermark[1] == expected_last_id
         if not worker_restart_resumed:
             raise RuntimeError(
@@ -209,6 +232,8 @@ def run_demo_lifecycle(
             "mode": "demo",
             "demo_run_id": demo_run_id,
             "stream_id": stream_id,
+            "demo_ip": demo_ip,
+            "demo_user": demo_user,
             "incidents_created": incidents_count,
             "replay_duplicates_created": replay_duplicates_created,
             "worker_restart_resumed": worker_restart_resumed,
@@ -231,14 +256,15 @@ def run_demo_lifecycle(
                     {"sid": stream_id},
                 )
                 conn.execute(
-                    text("DELETE FROM ip_history WHERE ip_address = '198.51.100.99'")
+                    text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
+                    {"demo_ip": demo_ip},
                 )
                 conn.execute(
-                    text("DELETE FROM user_history WHERE username LIKE :u"),
-                    {"u": f"demo_target_{demo_run_id}%"},
+                    text("DELETE FROM user_history WHERE username = :u"),
+                    {"u": demo_user},
                 )
         db_manager.dispose()
-        logger.info("Cleaned up demo stream artifacts. Demo run finished.")
+        logger.info("Cleaned up demo stream artifacts for run %s. Demo run finished.", demo_run_id)
 
 
 def main() -> int:

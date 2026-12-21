@@ -477,14 +477,22 @@ class CheckpointedIngestionWorker:
                     lease_seconds=self.lease_duration_seconds,
                 )
                 uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
-                uow.commit()
 
-            collector.record_events_processed(len(valid_records))
-            collector.record_checkpoint_advance()
-            if incident_dto is not None:
-                collector.record_incidents_persisted(1)
-            if dead_letters:
-                collector.record_events_quarantined(len(dead_letters))
+                # 8. Register transaction-bound metrics to execute strictly post-commit
+                processed_len = len(valid_records)
+                uow.add_post_commit_action(
+                    lambda: collector.record_events_processed(processed_len)
+                )
+                uow.add_post_commit_action(
+                    lambda: collector.record_checkpoint_advance()
+                )
+                if dead_letters:
+                    dl_len = len(dead_letters)
+                    uow.add_post_commit_action(
+                        lambda: collector.record_events_quarantined(dl_len)
+                    )
+
+                uow.commit()
 
             # 9. Save file artifacts outside the transaction (failure does not compromise DB state)
             if incident_dto is not None:

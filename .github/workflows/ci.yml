@@ -11,44 +11,591 @@ permissions:
 jobs:
   quality:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.12"]
+    timeout-minutes: 25
 
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16.8-alpine
         env:
-          POSTGRES_DB: ${{ secrets.CI_POSTGRES_DB }}
-          POSTGRES_USER: ${{ secrets.CI_POSTGRES_USER }}
-          POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD }}
+          POSTGRES_DB: zylar_ci_db
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_ephemeral_pg_admin_password
         ports:
           - 5434:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U postgres -d zylar_ci_db"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
 
     env:
       ZYLAR_ENVIRONMENT: test
+      ZYLAR_DISABLE_ENV_FILE: "1"
       ZYLAR_REQUIRE_POSTGRES: "1"
-      ZYLAR_DATABASE_URL: ${{ secrets.CI_DATABASE_URL }}
+      ZYLAR_ENABLE_INGESTION_SCHEDULER: "false"
+      ZYLAR_ADMIN_DATABASE_URL: postgresql+psycopg://postgres:ci_ephemeral_pg_admin_password@127.0.0.1:5434/zylar_ci_db
+      ZYLAR_DATABASE_URL: postgresql+psycopg://postgres:ci_ephemeral_pg_admin_password@127.0.0.1:5434/zylar_ci_db
+      ZYLAR_MIGRATION_DB_PASSWORD: ci_ephemeral_migration_password_123
+      ZYLAR_APP_DB_PASSWORD: ci_ephemeral_app_password_123
+      ZYLAR_READ_DB_PASSWORD: ci_ephemeral_read_password_123
+      ZYLAR_BOOTSTRAP_ADMIN_USERNAME: ci_admin
+      ZYLAR_BOOTSTRAP_ADMIN_PASSWORD: ci_ephemeral_bootstrap_admin_123
+      ZYLAR_AUTH_SIGNING_KEY: ci-ephemeral-signing-key-minimum-32-chars!
 
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install project and development dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.5"
+          enable-cache: true
+      - name: Install locked Python 3.13 environment
+        run: uv sync --frozen --extra dev --python 3.13
+      - name: Verify lockfile and environment consistency
+        run: |
+          uv lock --check --python 3.13
+          uv pip check --python .venv/bin/python
       - name: Lint
-        run: ruff check src/zylar
+        run: .venv/bin/ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py
       - name: Type check application package
-        run: mypy src/zylar
-      - name: Run database migrations
-        run: python -m alembic upgrade head
-      - name: Test
-        run: pytest
-      - name: Build distribution
-        run: python -m pip wheel --no-deps --wheel-dir dist .
+        run: .venv/bin/mypy src/zylar
+      - name: Verify complete mandatory PostgreSQL test inventory collection
+        run: |
+          FULL_COLLECT=$(.venv/bin/pytest --collect-only -q)
+          echo "$FULL_COLLECT" | tail -n 5
+          echo "$FULL_COLLECT" > "$RUNNER_TEMP/full-collected.txt"
+          PG_COLLECT=$(.venv/bin/pytest -m postgres --collect-only -q)
+          echo "$PG_COLLECT"
+          echo "$PG_COLLECT" > "$RUNNER_TEMP/pg-collected.txt"
+          .venv/bin/python - <<'PY'
+          import os, pathlib, re
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          full_lines = [l.strip() for l in (tmp / "full-collected.txt").read_text(encoding="utf-8").splitlines() if "::" in l and l.strip().startswith("tests/")]
+          pg_lines = [l.strip() for l in (tmp / "pg-collected.txt").read_text(encoding="utf-8").splitlines() if "::" in l and l.strip().startswith("tests/")]
+          if not pg_lines:
+              raise SystemExit("ERROR: Zero mandatory PostgreSQL tests collected.")
+          if len(pg_lines) != len(set(pg_lines)):
+              raise SystemExit("ERROR: Duplicate node IDs detected in -m postgres collection.")
+          required_files = {
+              "tests/integration/test_ingestion_checkpointing.py",
+              "tests/integration/test_persistence_lifecycle.py",
+              "tests/integration/test_postgres_checkpoints.py",
+              "tests/integration/test_postgres_migrations.py",
+              "tests/integration/test_postgres_repositories.py",
+              "tests/integration/test_postgres_role_privileges.py",
+          }
+          seen_files = {l.split("::", 1)[0] for l in pg_lines}
+          missing_files = sorted(required_files - seen_files)
+          if missing_files:
+              raise SystemExit(f"ERROR: Missing mandatory PG files in -m postgres collection: {missing_files}")
+          (tmp / "pg-collected-nodeids.txt").write_text("\n".join(sorted(pg_lines)) + "\n", encoding="utf-8")
+          deselected = 0
+          for l in (tmp / "pg-collected.txt").read_text(encoding="utf-8").splitlines():
+              m = re.search(r"(\d+)\s+deselected", l)
+              if m:
+                  deselected = int(m.group(1))
+          (tmp / "pg-collection-meta.txt").write_text(f"full_collected={len(full_lines)}\npg_collected={len(pg_lines)}\npg_deselected={deselected}\n", encoding="utf-8")
+          print(f"collected-inventory-ok full={len(full_lines)} pg={len(pg_lines)} pg_deselected={deselected}")
+          PY
+      - name: Provision initial CI database roles (before migrations)
+        run: .venv/bin/python scripts/setup_postgres_roles.py
+      - name: Run database migrations as zylar_migration
+        env:
+          ZYLAR_ADMIN_DATABASE_URL: ""
+          ZYLAR_DATABASE_URL: postgresql+psycopg://zylar_migration:ci_ephemeral_migration_password_123@127.0.0.1:5434/zylar_ci_db
+        run: .venv/bin/alembic upgrade head
+      - name: Apply post-migration least-privilege grants
+        run: .venv/bin/python scripts/setup_postgres_roles.py --grants-only
+      - name: Bootstrap CI administrator strictly as non-superuser zylar_migration
+        env:
+          ZYLAR_ADMIN_DATABASE_URL: ""
+          ZYLAR_DATABASE_URL: postgresql+psycopg://zylar_migration:ci_ephemeral_migration_password_123@127.0.0.1:5434/zylar_ci_db
+        run: |
+          .venv/bin/python scripts/bootstrap_admin.py --expected-user zylar_migration --require-non-superuser
+          .venv/bin/python scripts/bootstrap_admin.py --expected-user zylar_migration --require-non-superuser
+          .venv/bin/python -c "
+          import os, psycopg
+          url = os.environ['ZYLAR_DATABASE_URL'].replace('postgresql+psycopg://', 'postgresql://')
+          with psycopg.connect(url) as conn, conn.cursor() as cur:
+              cur.execute('SELECT current_user, r.rolsuper FROM pg_roles r WHERE r.rolname = current_user')
+              user, is_super = cur.fetchone()
+              assert user == 'zylar_migration' and is_super is False, f'Unexpected role: {user}, super={is_super}'
+              cur.execute(\"SELECT count(*) FROM public.users WHERE username = 'ci_admin' AND role = 'admin' AND disabled = false\")
+              assert cur.fetchone()[0] == 1, 'Expected exactly one active ci_admin account'
+          print('bootstrap-identity-and-idempotency-ok')
+          "
+      - name: Run isolated ephemeral PostgreSQL role-privilege and migration tests
+        timeout-minutes: 10
+        run: >-
+          .venv/bin/pytest -m postgres -rs
+          --junitxml="$RUNNER_TEMP/pg-isolated.xml"
+          tests/integration/test_postgres_role_privileges.py
+          tests/integration/test_postgres_migrations.py
+      - name: Run remaining full test suite against CI PostgreSQL (no duplicate ephemeral runs)
+        timeout-minutes: 10
+        run: >-
+          .venv/bin/pytest -rs
+          --junitxml="$RUNNER_TEMP/full-suite.xml"
+          --ignore=tests/integration/test_postgres_role_privileges.py
+          --ignore=tests/integration/test_postgres_migrations.py
+      - name: Enforce exact mandatory PostgreSQL test identity reconciliation and publish counts
+        if: ${{ !cancelled() }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import collections, os, pathlib, xml.etree.ElementTree as ET
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          collected_pg = [
+              l.strip()
+              for l in (tmp / "pg-collected-nodeids.txt").read_text(encoding="utf-8").splitlines()
+              if l.strip()
+          ]
+          meta = {}
+          for l in (tmp / "pg-collection-meta.txt").read_text(encoding="utf-8").splitlines():
+              if "=" in l:
+                  k, v = l.split("=", 1)
+                  meta[k.strip()] = int(v.strip())
+          full_collected = meta["full_collected"]
+          pg_collected_set = set(collected_pg)
+
+          def tc_to_nodeid(tc: ET.Element) -> str:
+              cls = tc.attrib.get("classname", "").strip()
+              name = tc.attrib.get("name", "").strip()
+              # Convert pytest xunit2 classname (tests.integration.foo or tests.integration.foo.Cls) -> path::[Cls::]name
+              parts = cls.split(".")
+              file_candidates = []
+              for i in range(len(parts), 0, -1):
+                  p = "/".join(parts[:i]) + ".py"
+                  if pathlib.Path(p).is_file():
+                      rest = parts[i:]
+                      file_candidates.append("::".join([p, *rest, name]))
+                      break
+              return file_candidates[0] if file_candidates else f"{cls}::{name}"
+
+          total_exec = total_pass = total_fail = total_err = total_skip = 0
+          exec_counts = collections.Counter()
+          pg_skipped = []
+          failures_list = []
+          summary_lines = [
+              "### CI Test Reconciliation Summary",
+              "| XML | Executed | Passed | Failed | Errors | Skipped |",
+              "| :--- | :---: | :---: | :---: | :---: | :---: |",
+          ]
+          for label, p in [
+              ("pg-isolated.xml", tmp / "pg-isolated.xml"),
+              ("full-suite.xml", tmp / "full-suite.xml"),
+          ]:
+              if not p.is_file():
+                  raise SystemExit(f"ERROR: Missing expected JUnit XML report: {p}")
+              root = ET.parse(p).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+              t = f = e = sk = 0
+              for s in suites:
+                  for tc in s.findall("testcase"):
+                      t += 1
+                      nid = tc_to_nodeid(tc)
+                      exec_counts[nid] += 1
+                      if tc.find("failure") is not None:
+                          f += 1
+                          failures_list.append(nid)
+                      elif tc.find("error") is not None:
+                          e += 1
+                          failures_list.append(nid)
+                      elif tc.find("skipped") is not None:
+                          sk += 1
+                          if nid in pg_collected_set:
+                              pg_skipped.append(nid)
+              ps = t - f - e - sk
+              total_exec += t; total_pass += ps; total_fail += f; total_err += e; total_skip += sk
+              summary_lines.append(f"| `{label}` | {t} | {ps} | {f} | {e} | {sk} |")
+
+          summary_lines.append(f"| **Total** | **{total_exec}** | **{total_pass}** | **{total_fail}** | **{total_err}** | **{total_skip}** |")
+          summary_lines.append(
+              f"\n**Inventory:** full_collected=`{full_collected}` | pg_collected=`{len(collected_pg)}` | "
+              f"pg_deselected=`{meta['pg_deselected']}` | total_executed=`{total_exec}`"
+          )
+
+          pg_missing = sorted(nid for nid in pg_collected_set if exec_counts[nid] == 0)
+          pg_dupes = sorted((nid, exec_counts[nid]) for nid in pg_collected_set if exec_counts[nid] > 1)
+          if pg_missing:
+              summary_lines.append(f"\n**ERROR — Missing mandatory PG tests ({len(pg_missing)}):** " + ", ".join(pg_missing))
+          if pg_dupes:
+              summary_lines.append(f"\n**ERROR — Duplicated mandatory PG tests ({len(pg_dupes)}):** " + ", ".join(f"{n}x{c}" for n, c in pg_dupes))
+          if pg_skipped:
+              summary_lines.append(f"\n**ERROR — Skipped mandatory PG tests ({len(pg_skipped)}):** " + ", ".join(pg_skipped))
+          if failures_list:
+              summary_lines.append(f"\n**ERROR — Failed/Errored tests ({len(failures_list)}):** " + ", ".join(failures_list[:30]))
+
+          text = "\n".join(summary_lines)
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(text + "\n")
+
+          assert not pg_missing, f"Missing mandatory PG tests: {pg_missing}"
+          assert not pg_dupes, f"Duplicated mandatory PG tests: {pg_dupes}"
+          assert not pg_skipped, f"Unexpectedly skipped mandatory PG tests: {pg_skipped}"
+          assert total_fail == 0 and total_err == 0, f"Test failures/errors detected: fail={total_fail}, err={total_err}"
+          print(f"mandatory-pg-identity-reconciliation-ok pg={len(collected_pg)} full_exec={total_exec} full_collected={full_collected}")
+          PY
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist --python 3.13
+      - name: Smoke-test built wheel in clean environment outside repository CWD
+        run: |
+          WHEEL_PATH=$(ls -1 "$(pwd)"/dist/zylar-*.whl | head -n 1)
+          test -f "$WHEEL_PATH"
+          uv export --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/wheel-reqs.lock"
+          python3.13 -m venv "$RUNNER_TEMP/wheel-venv" || .venv/bin/python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install --no-cache-dir --require-hashes --no-deps -r "$RUNNER_TEMP/wheel-reqs.lock"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install --no-cache-dir --no-deps "$WHEEL_PATH"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" check
+          mkdir -p "$RUNNER_TEMP/wheel-reports"
+          cd "$RUNNER_TEMP"
+          ZYLAR_DISABLE_ENV_FILE=1 \
+          ZYLAR_ENVIRONMENT=test \
+          ZYLAR_REPORTS_DIR="$RUNNER_TEMP/wheel-reports" \
+          "$RUNNER_TEMP/wheel-venv/bin/python" -c "
+          import importlib, pathlib, sys
+          assert sys.version_info[:2] == (3, 13)
+          for mod in ('api.main', 'agents.classifier_agent', 'agents.mitigation_agent', 'agents.report_agent', 'orchestrator.workflow_graph', 'dashboard.app', 'log_generator', 'zylar.ingestion.runner'):
+              importlib.import_module(mod)
+          from agents.report_agent import get_reports_dir
+          rdir = get_reports_dir()
+          expected = pathlib.Path('$RUNNER_TEMP/wheel-reports').resolve()
+          assert rdir.resolve() == expected, f'Unexpected reports dir: {rdir}'
+          sp_reports = [p / 'reports' for p in sys.path if 'site-packages' in p and (p / 'reports').exists()]
+          assert not sp_reports, f'Unexpected site-packages/reports directory created: {sp_reports}'
+          print('wheel-outside-cwd-smoke-ok')
+          "
+
+  container-smoke:
+    needs: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.12.5"
+          enable-cache: true
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+      - name: Export frozen runtime requirements for image parity verification
+        run: uv export --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/requirements.lock"
+      - name: Build locked Python 3.13 API image (GHA layer cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.api
+          load: true
+          push: false
+          tags: zylar-ci-api:smoke
+          cache-from: type=gha,scope=zylar-api
+          cache-to: type=gha,mode=max,scope=zylar-api
+      - name: Build locked Python 3.13 worker image (GHA layer cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.worker
+          load: true
+          push: false
+          tags: zylar-ci-worker:smoke
+          cache-from: type=gha,scope=zylar-worker
+          cache-to: type=gha,mode=max,scope=zylar-worker
+      - name: Build locked Python 3.13 dashboard image (GHA layer cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.dashboard
+          load: true
+          push: false
+          tags: zylar-ci-dashboard:smoke
+          cache-from: type=gha,scope=zylar-dashboard
+          cache-to: type=gha,mode=max,scope=zylar-dashboard
+      - name: Record built image IDs and verify imports, pip check, and lockfile parity
+        run: |
+          for svc in api worker dashboard; do
+            IMG="zylar-ci-${svc}:smoke"
+            echo "=== IMAGE $IMG ==="
+            docker image inspect --format 'id={{.Id}} created={{.Created}}' "$IMG"
+            docker run --rm --entrypoint /opt/venv/bin/pip "$IMG" check
+            docker run --rm -i -e "CHECK_SVC=${svc}" "$IMG" python -c "
+          import importlib, importlib.metadata as md, os, sys
+          from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
+          assert sys.version_info[:2] == (3, 13), sys.version
+          mods = {
+              'api': ('api.main', 'agents.classifier_agent', 'agents.mitigation_agent', 'agents.report_agent', 'orchestrator.workflow_graph'),
+              'worker': ('agents.report_agent', 'orchestrator.workflow_graph', 'log_generator', 'zylar.ingestion.runner'),
+              'dashboard': ('dashboard.app',),
+          }[os.environ['CHECK_SVC']]
+          for m in mods:
+              importlib.import_module(m)
+          raw = sys.stdin.read()
+          joined = raw.replace('\\\\\\n', ' ')
+          expected_reqs = {}
+          unsupported = []
+          for idx, line in enumerate(joined.splitlines(), 1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith('#'):
+                  continue
+              if stripped.startswith('-'):
+                  unsupported.append(f'L{idx}: unexpected option line: {stripped[:60]}')
+                  continue
+              req_part = stripped.split('--hash=', 1)[0].strip()
+              if not req_part:
+                  unsupported.append(f'L{idx}: empty requirement after stripping hash')
+                  continue
+              try:
+                  req = Requirement(req_part)
+              except InvalidRequirement as exc:
+                  unsupported.append(f'L{idx}: unparseable requirement {req_part!r}: {exc}')
+                  continue
+              if req.url is not None:
+                  unsupported.append(f'L{idx}: unsupported direct URL requirement: {req_part}')
+                  continue
+              if req.marker is not None and not req.marker.evaluate():
+                  continue
+              specs = list(req.specifier)
+              if len(specs) != 1 or specs[0].operator != '==':
+                  unsupported.append(f'L{idx}: non-exact pin {req_part!r}')
+                  continue
+              norm = req.name.lower().replace('_', '-').replace('.', '-')
+              expected_reqs[norm] = (req.name, specs[0].version)
+          assert not unsupported, f'Unsupported/unexpected requirement format(s): {unsupported}'
+          assert len(expected_reqs) > 0, 'Zero applicable requirements resolved from lock export!'
+          missing = []
+          mismatches = []
+          verified = set()
+          for norm, (orig_name, expected_ver) in sorted(expected_reqs.items()):
+              try:
+                  actual_ver = md.version(orig_name)
+              except md.PackageNotFoundError:
+                  missing.append((orig_name, expected_ver))
+                  continue
+              if actual_ver != expected_ver:
+                  mismatches.append((orig_name, expected_ver, actual_ver))
+              else:
+                  verified.add(norm)
+          assert not missing, f'Missing locked runtime packages: {missing}'
+          assert not mismatches, f'Dependency parity mismatches: {mismatches}'
+          assert verified == set(expected_reqs.keys()), f'Parity set mismatch: {len(verified)}/{len(expected_reqs)}'
+          print(f'parity-and-imports-ok svc={os.environ[\"CHECK_SVC\"]} applicable={len(expected_reqs)} verified={len(verified)}')
+          " < "$RUNNER_TEMP/requirements.lock"
+          done
+      - name: Start built images against isolated CI dependencies and verify health endpoints
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          RID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          NET="zylar-ci-net-${RID}"
+          VOL_REPORTS="zylar-ci-reports-${RID}"
+          PG="zylar-ci-pg-${RID}"
+          ES="zylar-ci-es-${RID}"
+          API="zylar-ci-api-${RID}"
+          WORKER="zylar-ci-worker-${RID}"
+          DASH="zylar-ci-dash-${RID}"
+          MIG_PW="ci_mig_pass_${GITHUB_RUN_ID}_x"
+          APP_PW="ci_app_pass_${GITHUB_RUN_ID}_x"
+          READ_PW="ci_read_pass_${GITHUB_RUN_ID}_x"
+          PG_PW="ci_pg_admin_${GITHUB_RUN_ID}_x"
+          ES_PW="ci_es_pass_${GITHUB_RUN_ID}_x"
+          ADMIN_PW="ci_admin_pass_${GITHUB_RUN_ID}_x"
+          JWT_KEY="ci-smoke-signing-key-${GITHUB_RUN_ID}-min32chars!"
+
+          docker network create "$NET"
+          docker volume create "$VOL_REPORTS"
+
+          docker run -d --name "$PG" --network "$NET" --network-alias postgres \
+            -e POSTGRES_DB=zylar_ci_smoke \
+            -e POSTGRES_USER=postgres \
+            -e "POSTGRES_PASSWORD=${PG_PW}" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_MIGRATION_DB_PASSWORD=${MIG_PW}" \
+            -e "ZYLAR_APP_DB_PASSWORD=${APP_PW}" \
+            -e "ZYLAR_READ_DB_PASSWORD=${READ_PW}" \
+            -v "$(pwd)/scripts/sql:/scripts/sql:ro" \
+            -v "$(pwd)/scripts/sql/init-postgres.sh:/docker-entrypoint-initdb.d/init-postgres.sh:ro" \
+            postgres:16.8-alpine
+
+          for i in $(seq 1 30); do
+            if docker exec "$PG" pg_isready -U zylar_migration -d zylar_ci_smoke >/dev/null 2>&1; then
+              echo "postgres-ready"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: PostgreSQL failed to become ready in 60s" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker run -d --name "$ES" --network "$NET" --network-alias elasticsearch \
+            -e node.name=zylar-ci-node \
+            -e cluster.name=zylar-ci-cluster \
+            -e discovery.type=single-node \
+            -e xpack.security.enabled=true \
+            -e xpack.security.http.ssl.enabled=false \
+            -e xpack.security.transport.ssl.enabled=false \
+            -e "ELASTIC_PASSWORD=${ES_PW}" \
+            -e "ES_JAVA_OPTS=-Xms512m -Xmx512m" \
+            docker.elastic.co/elasticsearch/elasticsearch:8.17.2
+
+          for i in $(seq 1 60); do
+            if docker exec -e "ES_PW=${ES_PW}" "$ES" sh -c 'printf "user = \"elastic:%s\"\n" "$ES_PW" | curl -fsS --max-time 3 --config - http://127.0.0.1:9200/_cluster/health >/dev/null 2>&1'; then
+              echo "elasticsearch-ready"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "ERROR: Elasticsearch failed to become ready in 120s" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_migration:${MIG_PW}@postgres:5432/zylar_ci_smoke" \
+            zylar-ci-api:smoke alembic upgrade head
+
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_ADMIN_DATABASE_URL=postgresql+psycopg://postgres:${PG_PW}@postgres:5432/zylar_ci_smoke" \
+            zylar-ci-api:smoke python scripts/setup_postgres_roles.py --grants-only
+
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_migration:${MIG_PW}@postgres:5432/zylar_ci_smoke" \
+            -e ZYLAR_BOOTSTRAP_ADMIN_USERNAME=ci_admin \
+            -e "ZYLAR_BOOTSTRAP_ADMIN_PASSWORD=${ADMIN_PW}" \
+            zylar-ci-api:smoke python scripts/bootstrap_admin.py --expected-user zylar_migration --require-non-superuser
+
+          docker run -d --name "$API" --network "$NET" --network-alias api \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_app:${APP_PW}@postgres:5432/zylar_ci_smoke" \
+            -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
+            -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
+            -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
+            -e ZYLAR_ENABLE_INGESTION_SCHEDULER=false \
+            -e ZYLAR_REPORTS_DIR=/app/reports \
+            -e "ZYLAR_AUTH_SIGNING_KEY=${JWT_KEY}" \
+            -v "${VOL_REPORTS}:/app/reports" \
+            zylar-ci-api:smoke
+
+          docker run -d --name "$WORKER" --network "$NET" --network-alias worker \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_app:${APP_PW}@postgres:5432/zylar_ci_smoke" \
+            -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
+            -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
+            -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
+            -e ZYLAR_WORKER_NAME=ci-worker-1 \
+            -e ZYLAR_REPORTS_DIR=/app/reports \
+            -v "${VOL_REPORTS}:/app/reports" \
+            zylar-ci-worker:smoke
+
+          docker run -d --name "$DASH" --network "$NET" --network-alias dashboard \
+            -e ZYLAR_API_URL=http://api:8000 \
+            zylar-ci-dashboard:smoke
+
+          for i in $(seq 1 30); do
+            if docker exec "$API" curl -fsS --max-time 3 http://127.0.0.1:8000/health/ready >/dev/null 2>&1; then
+              echo "api-health-ready-ok"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: API /health/ready failed after 60s" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          for i in $(seq 1 30); do
+            if docker exec "$WORKER" curl -fsS --max-time 3 http://127.0.0.1:9102/healthz >/dev/null 2>&1; then
+              echo "worker-healthz-ok"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: Worker /healthz failed after 60s" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          for i in $(seq 1 30); do
+            if docker exec "$DASH" curl -fsS --max-time 3 http://127.0.0.1:8501/_stcore/health >/dev/null 2>&1; then
+              echo "dashboard-health-ok"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: Dashboard /_stcore/health failed after 60s" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # Existing-schema upgrade smoke check (0004 -> 0005) on a disposable DB in the same isolated CI Postgres container
+          docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -v ON_ERROR_STOP=1 -U postgres -d zylar_ci_smoke \
+            -c "CREATE DATABASE zylar_ci_upgrade OWNER zylar_migration;"
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_migration:${MIG_PW}@postgres:5432/zylar_ci_upgrade" \
+            zylar-ci-api:smoke alembic upgrade 0004_identity_and_heartbeats
+          docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -v ON_ERROR_STOP=1 -U postgres -d zylar_ci_upgrade \
+            -c "INSERT INTO public.users (id, username, hashed_password, role, disabled, created_at, updated_at) VALUES (gen_random_uuid(), 'LegacyAdmin', 'hash_placeholder', 'admin', false, NOW(), NOW());"
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_migration:${MIG_PW}@postgres:5432/zylar_ci_upgrade" \
+            zylar-ci-api:smoke alembic upgrade head
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e "ZYLAR_ADMIN_DATABASE_URL=postgresql+psycopg://postgres:${PG_PW}@postgres:5432/zylar_ci_upgrade" \
+            zylar-ci-api:smoke python scripts/setup_postgres_roles.py --grants-only
+          docker run --rm -i --network "$NET" \
+            -e "ZYLAR_UPGRADE_URL=postgresql://zylar_migration:${MIG_PW}@postgres:5432/zylar_ci_upgrade" \
+            zylar-ci-api:smoke python - <<'PY'
+          import os, psycopg
+          from psycopg import errors
+          with psycopg.connect(os.environ["ZYLAR_UPGRADE_URL"], autocommit=False) as conn:
+              with conn.cursor() as cur:
+                  cur.execute("SELECT username FROM public.users")
+                  rows = [r[0] for r in cur.fetchall()]
+                  assert rows == ["legacyadmin"], f"Expected ['legacyadmin'], got {rows}"
+                  try:
+                      cur.execute(
+                          "INSERT INTO public.users (id, username, hashed_password, role, disabled, created_at, updated_at) "
+                          "VALUES (gen_random_uuid(), 'BadUpper', 'hash_placeholder', 'viewer', false, NOW(), NOW())"
+                      )
+                  except errors.CheckViolation as exc:
+                      assert exc.sqlstate == "23514", f"Expected SQLSTATE 23514, got {exc.sqlstate}"
+                      assert exc.diag.constraint_name == "chk_users_username_lowercase", (
+                          f"Expected constraint 'chk_users_username_lowercase', got {exc.diag.constraint_name!r}"
+                      )
+                      conn.rollback()
+                      print(f"schema-upgrade-constraint-ok sqlstate={exc.sqlstate} constraint={exc.diag.constraint_name}")
+                  else:
+                      conn.rollback()
+                      raise AssertionError("Uppercase username insert unexpectedly succeeded after 0005 upgrade!")
+          PY
+          echo "schema-upgrade-0004-to-0005-ok"
+      - name: Capture smoke-stack diagnostics on failure
+        if: failure()
+        run: |
+          RID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker ps -a --filter "name=zylar-ci-" || true
+          for c in "zylar-ci-pg-${RID}" "zylar-ci-es-${RID}" "zylar-ci-api-${RID}" "zylar-ci-worker-${RID}" "zylar-ci-dash-${RID}"; do
+            echo "=== LOGS $c ==="
+            docker logs --tail 80 "$c" 2>&1 || true
+          done
+      - name: Unconditionally clean up isolated CI smoke resources
+        if: always()
+        run: |
+          RID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for c in "zylar-ci-dash-${RID}" "zylar-ci-worker-${RID}" "zylar-ci-api-${RID}" "zylar-ci-es-${RID}" "zylar-ci-pg-${RID}"; do
+            docker rm -f -v "$c" >/dev/null 2>&1 || true
+          done
+          docker network rm "zylar-ci-net-${RID}" >/dev/null 2>&1 || true
+          docker volume rm "zylar-ci-reports-${RID}" >/dev/null 2>&1 || true

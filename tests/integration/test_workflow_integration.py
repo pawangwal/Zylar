@@ -99,7 +99,7 @@ def test_workflow_integration_attack_logs_with_controlled_dependencies(
                     )
                 }
             }
-        elif "Autonomous Cybersecurity Responder" in content_prompt:
+        elif "advisory mitigation" in content_prompt or "Autonomous Cybersecurity Responder" in content_prompt:
             return {
                 "message": {
                     "content": json.dumps(
@@ -111,7 +111,7 @@ def test_workflow_integration_attack_logs_with_controlled_dependencies(
                     )
                 }
             }
-        elif "Attack Classification" in content_prompt:
+        elif "Classify the security scenario" in content_prompt or "Attack Classification" in content_prompt:
             return {"message": {"content": json.dumps({"category": "Brute Force"})}}
         return {"message": {"content": "{}"}}
 

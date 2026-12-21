@@ -408,6 +408,15 @@ class OffenderHistoryRepository:
 MAX_DEAD_LETTER_PAYLOAD_BYTES = 64 * 1024  # 64 KiB (65,536 bytes)
 
 
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    """Ensures datetime is timezone-aware UTC, normalizing offset-naive SQLite timestamps."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
+
+
 class CheckpointRepository:
     """Repository managing persistent ingestion watermarks, lease state, and dead-letter quarantine."""
 
@@ -508,7 +517,8 @@ class CheckpointRepository:
             return True, 1
 
         # 1. Enforce scheduled retry cooldown deadline
-        if checkpoint.next_retry_at is not None and checkpoint.next_retry_at > now:
+        retry_at = _ensure_utc(checkpoint.next_retry_at)
+        if retry_at is not None and retry_at > now:
             return False, checkpoint.lease_generation
 
         # 2. Check current lease ownership and active expiry
@@ -516,7 +526,8 @@ class CheckpointRepository:
             # Another worker has this lease.
             # Cannot acquire unless lease is explicitly expired.
             # Invariant 3: A missing lease expiry must not authorize stealing a lease with an owner.
-            if checkpoint.lease_expires_at is None or checkpoint.lease_expires_at > now:
+            expires_at = _ensure_utc(checkpoint.lease_expires_at)
+            if expires_at is None or expires_at > now:
                 return False, checkpoint.lease_generation
 
         # Eligible to acquire (new stream, owned by this worker, unowned, or previous lease expired)
@@ -546,12 +557,13 @@ class CheckpointRepository:
         )
         checkpoint = self._session.execute(stmt).scalar_one_or_none()
         now = datetime.now(UTC)
+        expires_at = _ensure_utc(checkpoint.lease_expires_at) if checkpoint else None
         if (
             checkpoint is not None
             and checkpoint.lease_owner == worker_id
             and checkpoint.lease_generation == lease_generation
-            and checkpoint.lease_expires_at is not None
-            and checkpoint.lease_expires_at > now
+            and expires_at is not None
+            and expires_at > now
         ):
             checkpoint.lease_expires_at = now + timedelta(seconds=lease_seconds)
             checkpoint.updated_at = now
@@ -633,9 +645,10 @@ class CheckpointRepository:
                 f"(generation {lease_generation})."
             )
 
-        if checkpoint.lease_expires_at is None or checkpoint.lease_expires_at <= now:
+        expires_at = _ensure_utc(checkpoint.lease_expires_at)
+        if expires_at is None or expires_at <= now:
             expiry_str = (
-                checkpoint.lease_expires_at.isoformat() if checkpoint.lease_expires_at else "None"
+                expires_at.isoformat() if expires_at else "None"
             )
             raise FencedLeaseError(
                 f"Cannot advance checkpoint for stream '{stream_id}': "
@@ -705,9 +718,10 @@ class CheckpointRepository:
                 f"(generation {lease_generation})."
             )
 
-        if checkpoint.lease_expires_at is None or checkpoint.lease_expires_at <= current_now:
+        expires_at = _ensure_utc(checkpoint.lease_expires_at)
+        if expires_at is None or expires_at <= current_now:
             expiry_str = (
-                checkpoint.lease_expires_at.isoformat() if checkpoint.lease_expires_at else "None"
+                expires_at.isoformat() if expires_at else "None"
             )
             raise StaleLeaseError(
                 f"Cannot record failure for stream '{stream_id}': "
@@ -882,8 +896,11 @@ class UserRepository:
         return self._session.get(UserModel, user_id)
 
     def get_by_username(self, username: str) -> UserModel | None:
-        """Retrieves a user by unique username (case-sensitive)."""
-        stmt = select(UserModel).where(UserModel.username == username.strip())
+        """Retrieves a user by canonical lowercase username (uses ix_users_username index)."""
+        clean_user = username.strip().lower() if username else ""
+        if not clean_user:
+            return None
+        stmt = select(UserModel).where(UserModel.username == clean_user)
         return self._session.execute(stmt).scalar_one_or_none()
 
     def create_user(
@@ -896,9 +913,10 @@ class UserRepository:
         """Creates a user identity.
 
         Validates username, password hash, and allowed roles.
+        Normalizes username to canonical lowercase.
         Raises ConstraintViolationError on invalid inputs or unique username collision.
         """
-        clean_username = username.strip() if username else ""
+        clean_username = username.strip().lower() if username else ""
         if not clean_username:
             raise ConstraintViolationError("Username cannot be empty or whitespace.")
 

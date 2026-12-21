@@ -101,32 +101,30 @@ def test_token_tampering_rejected():
     assert exc.value.status_code == 401
 
 
-def test_user_store_bootstrap_and_authentication():
-    from zylar.core.settings import get_settings
+def test_user_store_requires_authoritative_session_factory():
+    """Validates that UserStore refuses in-memory fallback across all environments."""
+    from unittest.mock import patch
 
-    settings = get_settings()
-    store = UserStore()
-    # Bootstrap admin should exist
-    admin_principal = store.authenticate(
-        settings.bootstrap_admin_username,
-        settings.bootstrap_admin_password.get_secret_value(),
-    )
-    assert admin_principal is not None
-    assert admin_principal.subject == settings.bootstrap_admin_username
-    assert admin_principal.role == Role.ADMIN
-
-    # Non-existent user
-    assert store.authenticate("nobody", "password") is None
-
-    # Bad password
-    assert store.authenticate("admin", "wrong-password") is None
+    with patch("zylar.persistence.database.get_database_manager", side_effect=RuntimeError("no db")):
+        with pytest.raises(RuntimeError, match="silent in-memory fallback is strictly forbidden"):
+            UserStore()
 
 
 def test_user_store_user_provisioning_lifecycle():
-    import uuid
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
 
-    store = UserStore()
-    username = f"analyst_bob_{uuid.uuid4().hex[:8]}"
+    from zylar.persistence.models import Base
+
+    engine = create_engine(
+        "sqlite:///file:memuser1?mode=memory&cache=shared&uri=true",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine, tables=[Base.metadata.tables["users"]])
+    session_factory = sessionmaker(bind=engine)
+
+    store = UserStore(session_factory=session_factory)
+    username = "analyst_bob_test"
 
     # Create new analyst user
     analyst_record = store.create_user(
@@ -143,13 +141,15 @@ def test_user_store_user_provisioning_lifecycle():
     assert bob_principal.role == Role.ANALYST
 
     # Cannot create duplicate username
-    with pytest.raises(ValueError) as exc:
-        store.create_user(username, "AnotherPass", Role.ANALYST)
-    assert "already exists" in str(exc.value)
+    with pytest.raises(ValueError, match="already exists"):
+        store.create_user(username, "AnotherPass123!", Role.ANALYST)
 
-    # Disabled user cannot authenticate
+    # Disable user
     store.disable_user(username)
     assert store.authenticate(username, "BobSecurePassword2026!") is None
+
+    Base.metadata.drop_all(engine, tables=[Base.metadata.tables["users"]])
+    engine.dispose()
 
 
 def test_require_roles_dependency():
@@ -346,10 +346,8 @@ def test_user_store_with_database_session_factory():
     from sqlalchemy.orm import sessionmaker
 
     from zylar.core.security import Role, UserStore, reset_user_store
-    from zylar.core.settings import get_settings
     from zylar.persistence.models import Base
 
-    settings = get_settings()
     reset_user_store()
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine, tables=[Base.metadata.tables["users"]])
@@ -357,15 +355,7 @@ def test_user_store_with_database_session_factory():
 
     store = UserStore(session_factory=session_factory)
 
-    # Admin is automatically bootstrapped into DB using configured settings
-    admin = store.authenticate(
-        settings.bootstrap_admin_username,
-        settings.bootstrap_admin_password.get_secret_value(),
-    )
-    assert admin is not None
-    assert admin.role == Role.ADMIN
-
-    # Create new analyst user via store backed by DB
+    # Provision user via store backed by DB
     user = store.create_user("analyst_durable", "pass123456", Role.ANALYST)
     assert user.username == "analyst_durable"
 
@@ -387,48 +377,23 @@ def test_user_store_with_database_session_factory():
     reset_user_store()
 
 
-def test_user_store_production_fails_closed_without_database(monkeypatch: pytest.MonkeyPatch):
+def test_user_store_fails_closed_without_database(monkeypatch: pytest.MonkeyPatch):
     from unittest.mock import MagicMock
 
-    from sqlalchemy.exc import OperationalError
-
     from zylar.core.security import UserStore, reset_user_store
-    from zylar.core.settings import get_settings
     from zylar.persistence.database import reset_database_manager
 
     reset_user_store()
     reset_database_manager()
-    monkeypatch.setenv("ZYLAR_ENVIRONMENT", "production")
-    monkeypatch.setenv("ZYLAR_AUTH_SIGNING_KEY", "prod_signing_key_at_least_32_characters_long_for_test")
-    monkeypatch.setenv("ZYLAR_BOOTSTRAP_ADMIN_PASSWORD", "SuperSecureAdminPassword123!")
-    monkeypatch.setenv("ZYLAR_ELASTICSEARCH_URL", "https://synthetic.internal:9200")
-    monkeypatch.setenv("ZYLAR_ELASTICSEARCH_USERNAME", "elastic_admin")
-    monkeypatch.setenv("ZYLAR_ELASTICSEARCH_PASSWORD", "elastic_pass_123456")
-    get_settings.cache_clear()
 
-    # Case 1: get_database_manager fails during initialization
     failing_db_manager = MagicMock(side_effect=RuntimeError("Cannot connect to DB cluster"))
     monkeypatch.setattr("zylar.persistence.database.get_database_manager", failing_db_manager)
 
     try:
         with pytest.raises(RuntimeError) as exc_info:
             UserStore()
-        assert "in-memory fallback is strictly forbidden" in str(exc_info.value)
+        assert "silent in-memory fallback is strictly forbidden" in str(exc_info.value)
     finally:
-        reset_user_store()
-
-    # Case 2: session_factory raises OperationalError during admin bootstrap
-    mock_session = MagicMock()
-    mock_session.begin.side_effect = OperationalError("connection refused", params=None, orig=Exception("refused"))
-    mock_factory = MagicMock(return_value=mock_session)
-    mock_session.__enter__.return_value = mock_session
-
-    try:
-        with pytest.raises(RuntimeError) as exc_info:
-            UserStore(session_factory=mock_factory)
-        assert "Failed to bootstrap administrator account into PostgreSQL" in str(exc_info.value)
-    finally:
-        get_settings.cache_clear()
         reset_user_store()
         reset_database_manager()
 

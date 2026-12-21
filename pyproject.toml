@@ -7,9 +7,13 @@ name = "zylar"
 version = "0.1.0"
 description = "Local AI-assisted security operations centre prototype"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13,<3.14"
 license = { text = "MIT" }
 authors = [{ name = "Zylar contributors" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.13",
+]
 dependencies = [
   "alembic==1.15.1",
   "apscheduler==3.11.3",
@@ -45,13 +49,28 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/zylar"]
+packages = [
+  "src/zylar",
+  "agents",
+  "api",
+  "dashboard",
+  "log_generator",
+  "orchestrator",
+]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = "-ra --strict-markers --cov=zylar --cov-report=term-missing --cov-report=xml"
+markers = [
+  "unit: fast isolated unit tests without external services",
+  "api: FastAPI endpoint and RBAC tests",
+  "integration: cross-component integration tests",
+  "postgres: tests requiring live PostgreSQL (fail-closed when ZYLAR_REQUIRE_POSTGRES=1)",
+  "slow: longer-running soak, drill, or build checks",
+  "evaluation: AI/ML offline evaluation tests",
+]
 
 [tool.coverage.run]
 branch = true
@@ -62,7 +81,7 @@ fail_under = 0
 show_missing = true
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py313"
 line-length = 100
 src = ["src", "tests"]
 
@@ -71,7 +90,7 @@ select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.13"
 files = ["src/zylar"]
 warn_unused_configs = true
 warn_redundant_casts = true
@@ -90,5 +109,5 @@ ignore_missing_imports = true
 
 [tool.pyright]
 include = ["src/zylar"]
-pythonVersion = "3.12"
+pythonVersion = "3.13"
 typeCheckingMode = "basic"

@@ -170,23 +170,44 @@ def test_api_ingestion_status_reports_worker_liveness(db_manager: DatabaseManage
                 status="ACTIVE",
             )
 
-    token = create_access_token(subject="admin", role=Role.ADMIN)
+    from zylar.core.security import get_user_store, hash_password, reset_user_store
+    from zylar.persistence.repositories import UserRepository
 
-    with TestClient(app) as client:
-        resp = client.get(
-            "/api/ingestion/status",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 200
-        data = resp.json()
+    reset_user_store()
+    get_user_store(session_factory=session_factory)
+    subject = f"status_admin_{uuid.uuid4().hex[:8]}"
+    with session_factory() as session:
+        with session.begin():
+            UserRepository(session).create_user(
+                username=subject,
+                hashed_password=hash_password("StatusAdminPass!123"),
+                role="admin",
+                disabled=False,
+            )
 
-        assert "active_workers" in data
-        assert "workers_count" in data
-        assert data["workers_count"] >= 1
+    token = create_access_token(subject=subject, role=Role.ADMIN)
 
-        active = [w for w in data["active_workers"] if w["worker_instance_id"] == worker_id]
-        assert len(active) == 1
-        assert active[0]["worker_name"] == worker_name
-        assert active[0]["status"] == "ACTIVE"
-        assert active[0]["heartbeat_lag_seconds"] is not None
-        assert active[0]["heartbeat_lag_seconds"] < 10.0
+    try:
+        with TestClient(app) as client:
+            resp = client.get(
+                "/api/ingestion/status",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+
+            assert "active_workers" in data
+            assert "workers_count" in data
+            assert data["workers_count"] >= 1
+
+            active = [w for w in data["active_workers"] if w["worker_instance_id"] == worker_id]
+            assert len(active) == 1
+            assert active[0]["worker_name"] == worker_name
+            assert active[0]["status"] == "ACTIVE"
+            assert active[0]["heartbeat_lag_seconds"] is not None
+            assert active[0]["heartbeat_lag_seconds"] < 10.0
+    finally:
+        with session_factory() as session:
+            with session.begin():
+                session.execute(text("DELETE FROM users WHERE username = :u"), {"u": subject})
+        reset_user_store()

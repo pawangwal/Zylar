@@ -59,13 +59,15 @@ def test_production_rejects_short_signing_key():
 
 
 def test_production_rejects_default_admin_password():
-    with pytest.raises(ValidationError, match="ZYLAR_BOOTSTRAP_ADMIN_PASSWORD"):
-        Settings(
-            _env_file=None,
+    """Bootstrap admin password validation is owned by scripts/bootstrap_admin.py, not API/worker Settings."""
+    from scripts.bootstrap_admin import validate_bootstrap_config
+
+    with pytest.raises(ValueError, match="ZYLAR_BOOTSTRAP_ADMIN_PASSWORD"):
+        validate_bootstrap_config(
             environment="production",
-            auth_signing_key=SYNTHETIC_KEY_32,
-            database_url=SYNTHETIC_DB_URL,
-            bootstrap_admin_password="change-admin-password-in-production",
+            conn_url=SYNTHETIC_DB_URL,
+            admin_username="admin",
+            admin_password="change-admin-password-in-production",
         )
 
 

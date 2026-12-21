@@ -123,7 +123,7 @@ class DatabaseManager:
             ) from None
 
     @contextmanager
-    def get_session(self) -> Generator[Session, None, None]:
+    def get_session(self) -> Generator[Session]:
         """Provides a managed SQLAlchemy session with guaranteed rollback on error and closure."""
         session = self.session_factory()
         try:
@@ -201,7 +201,7 @@ def reset_database_manager() -> None:
 
 
 @contextmanager
-def get_session(settings: Settings | None = None) -> Generator[Session, None, None]:
+def get_session(settings: Settings | None = None) -> Generator[Session]:
     """Convenience context manager yielding a managed session from the singleton manager."""
     manager = get_database_manager(settings)
     with manager.get_session() as session:

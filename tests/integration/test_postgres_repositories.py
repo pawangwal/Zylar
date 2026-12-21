@@ -49,10 +49,13 @@ _IS_STRICT = os.environ.get("ZYLAR_REQUIRE_POSTGRES", "").strip().lower() in (
 ) or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
 _PG_AVAILABLE, _PG_ERROR = check_postgres_availability()
 
-pytestmark = pytest.mark.skipif(
-    not _IS_STRICT and not _PG_AVAILABLE,
-    reason=f"PostgreSQL not reachable at configured ZYLAR_DATABASE_URL ({_PG_ERROR})",
-)
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(
+        not _IS_STRICT and not _PG_AVAILABLE,
+        reason=f"PostgreSQL not reachable at configured ZYLAR_DATABASE_URL ({_PG_ERROR})",
+    ),
+]
 
 
 @pytest.fixture(scope="module", autouse=True)

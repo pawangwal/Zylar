@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import urllib.parse
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from pydantic import AnyHttpUrl, Field, PositiveInt, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 KNOWN_PLACEHOLDER_KEYS: frozenset[str] = frozenset(
     {
@@ -18,6 +19,7 @@ KNOWN_PLACEHOLDER_KEYS: frozenset[str] = frozenset(
         "default",
         "jwt-secret",
         "replace-me",
+        "dev_jwt_secret_key_minimum_32_chars_long!",
     }
 )
 
@@ -33,6 +35,12 @@ KNOWN_PLACEHOLDER_PASSWORDS: frozenset[str] = frozenset(
         "replace-me",
         "123456",
         "test",
+        "dev_admin_password_123",
+        "postgres_dev_password_123",
+        "dev_migration_pass_123",
+        "dev_app_pass_123",
+        "dev_read_pass_123",
+        "elastic_password_123",
     }
 )
 
@@ -51,10 +59,39 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    environment: Literal["development", "test", "production"] = "development"
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Omits implicit `.env` loading when `ZYLAR_DISABLE_ENV_FILE` is truthy (e.g., pytest / CI).
+
+        Explicitly supplied non-`.env` paths (e.g. `Settings(_env_file=custom_path)`) remain honored.
+        """
+        disable = os.environ.get("ZYLAR_DISABLE_ENV_FILE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if disable:
+            env_file = getattr(dotenv_settings, "env_file", None)
+            is_default_dotenv = env_file in (None, ".env", Path(".env"))
+            if is_default_dotenv:
+                return (init_settings, env_settings, file_secret_settings)
+        return (init_settings, env_settings, dotenv_settings, file_secret_settings)
+
+    environment: Literal["development", "test", "staging", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     api_host: str = "127.0.0.1"
     api_port: PositiveInt = 8000
+    api_url: AnyHttpUrl | None = Field(
+        default=None,
+        description="Explicit client-facing API base URL (e.g., http://api:8000); distinct from server bind host.",
+    )
     request_timeout_seconds: PositiveInt = 10
     max_batch_size: PositiveInt = 500
     max_query_window_minutes: PositiveInt = 60
@@ -122,6 +159,11 @@ class Settings(BaseSettings):
         default=5,
         description="Process-local maximum concurrent LangGraph workflow runs in API process.",
     )
+    reports_dir: str = Field(
+        default="reports",
+        min_length=1,
+        description="Filesystem root directory for generated incident report artifacts.",
+    )
 
     ollama_url: AnyHttpUrl = cast(AnyHttpUrl, "http://127.0.0.1:11434")
     ollama_model: str = Field(default="mistral", min_length=1, max_length=128)
@@ -133,6 +175,14 @@ class Settings(BaseSettings):
         default_factory=lambda: ["127.0.0.1", "::1"],
         description="Trusted reverse proxy IP addresses allowed to provide forwarded headers",
     )
+
+    @property
+    def effective_api_url(self) -> str:
+        """Returns explicit client-facing API URL when configured, else loopback/host URL from bind settings."""
+        if self.api_url is not None:
+            return str(self.api_url).rstrip("/")
+        host = "127.0.0.1" if self.api_host in ("0.0.0.0", "::") else self.api_host
+        return f"http://{host}:{self.api_port}"
 
     @property
     def redacted_database_url(self) -> str:
@@ -220,55 +270,50 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
-        """Enforces that production deployments do not use placeholder or weak secrets."""
-        if self.environment == "production":
+        """Enforces that staging and production deployments do not use placeholder or weak secrets."""
+        if self.environment in ("production", "staging"):
+            env_name = self.environment
             key_val = self.auth_signing_key.get_secret_value().strip()
             if key_val in KNOWN_PLACEHOLDER_KEYS or len(key_val) < 32:
                 raise ValueError(
-                    "In production, ZYLAR_AUTH_SIGNING_KEY must be a cryptographically strong "
+                    f"In {env_name}, ZYLAR_AUTH_SIGNING_KEY must be a cryptographically strong "
                     "secret at least 32 characters long."
-                )
-            pwd_val = self.bootstrap_admin_password.get_secret_value().strip()
-            if pwd_val in KNOWN_PLACEHOLDER_PASSWORDS or len(pwd_val) < 12:
-                raise ValueError(
-                    "In production, ZYLAR_BOOTSTRAP_ADMIN_PASSWORD must be changed from the "
-                    "default placeholder and be at least 12 characters long."
                 )
 
             try:
                 parsed = urllib.parse.urlsplit(self.database_url)
             except Exception as exc:
                 raise ValueError(
-                    "In production, ZYLAR_DATABASE_URL is not a valid RFC-3986 URL."
+                    f"In {env_name}, ZYLAR_DATABASE_URL is not a valid RFC-3986 URL."
                 ) from exc
 
             scheme = parsed.scheme.lower()
             if not (scheme == "postgresql" or scheme.startswith("postgresql+")):
                 raise ValueError(
-                    "In production, ZYLAR_DATABASE_URL must use a PostgreSQL scheme (e.g., postgresql+psycopg://)."
+                    f"In {env_name}, ZYLAR_DATABASE_URL must use a PostgreSQL scheme (e.g., postgresql+psycopg://)."
                 )
 
             if not parsed.hostname:
-                raise ValueError("In production, ZYLAR_DATABASE_URL must specify a database host.")
+                raise ValueError(f"In {env_name}, ZYLAR_DATABASE_URL must specify a database host.")
 
             if not parsed.username or parsed.username.strip() in KNOWN_PLACEHOLDER_PASSWORDS:
                 raise ValueError(
-                    "In production, ZYLAR_DATABASE_URL must specify a non-empty, non-placeholder username."
+                    f"In {env_name}, ZYLAR_DATABASE_URL must specify a non-empty, non-placeholder username."
                 )
 
             if not parsed.password:
                 raise ValueError(
-                    "In production, ZYLAR_DATABASE_URL must specify a non-empty database password."
+                    f"In {env_name}, ZYLAR_DATABASE_URL must specify a non-empty database password."
                 )
 
             raw_db_password = urllib.parse.unquote(parsed.password).strip()
             if raw_db_password in KNOWN_PLACEHOLDER_PASSWORDS:
                 raise ValueError(
-                    "In production, ZYLAR_DATABASE_URL password must not use a known placeholder value."
+                    f"In {env_name}, ZYLAR_DATABASE_URL password must not use a known placeholder value."
                 )
             if len(raw_db_password) < 8:
                 raise ValueError(
-                    "In production, ZYLAR_DATABASE_URL password must be at least 8 characters long."
+                    f"In {env_name}, ZYLAR_DATABASE_URL password must be at least 8 characters long."
                 )
 
             # Single-instance database connection budget validation (1 API instance + 1 Worker instance + 5 reserved)
@@ -281,7 +326,7 @@ class Settings(BaseSettings):
             )
             if total_budget > 50:
                 raise ValueError(
-                    f"In production, total database connection budget ({total_budget}) exceeds "
+                    f"In {env_name}, total database connection budget ({total_budget}) exceeds "
                     "safe single-instance capacity limit of 50 connections."
                 )
 
@@ -289,63 +334,63 @@ class Settings(BaseSettings):
                 es_pwd = self.elasticsearch_password.get_secret_value().strip()
                 if es_pwd in KNOWN_PLACEHOLDER_PASSWORDS or len(es_pwd) < 8:
                     raise ValueError(
-                        "In production, ZYLAR_ELASTICSEARCH_PASSWORD must not use a known placeholder "
+                        f"In {env_name}, ZYLAR_ELASTICSEARCH_PASSWORD must not use a known placeholder "
                         "and must be at least 8 characters long."
                     )
 
             try:
                 parsed_es = urllib.parse.urlsplit(str(self.elasticsearch_url))
             except Exception as exc:
-                raise ValueError("In production, ZYLAR_ELASTICSEARCH_URL is not a valid RFC-3986 URL.") from exc
+                raise ValueError(f"In {env_name}, ZYLAR_ELASTICSEARCH_URL is not a valid RFC-3986 URL.") from exc
 
             if parsed_es and parsed_es.password:
                 raw_es_pwd = urllib.parse.unquote(parsed_es.password).strip()
                 if raw_es_pwd in KNOWN_PLACEHOLDER_PASSWORDS or len(raw_es_pwd) < 8:
                     raise ValueError(
-                        "In production, ZYLAR_ELASTICSEARCH_PASSWORD in URL must not use a known placeholder "
+                        f"In {env_name}, ZYLAR_ELASTICSEARCH_PASSWORD in URL must not use a known placeholder "
                         "and must be at least 8 characters long."
                     )
 
             if parsed_es and (parsed_es.username or parsed_es.password):
                 raise ValueError(
-                    "In production, ZYLAR_ELASTICSEARCH_URL must not embed credentials. "
+                    f"In {env_name}, ZYLAR_ELASTICSEARCH_URL must not embed credentials. "
                     "Configure credentials via ZYLAR_ELASTICSEARCH_USERNAME and ZYLAR_ELASTICSEARCH_PASSWORD "
                     "or ZYLAR_ELASTICSEARCH_API_KEY."
                 )
 
             if parsed_es and parsed_es.scheme.lower() != "https":
                 raise ValueError(
-                    "In production, ZYLAR_ELASTICSEARCH_URL must use HTTPS (e.g., https://elasticsearch:9200)."
+                    f"In {env_name}, ZYLAR_ELASTICSEARCH_URL must use HTTPS (e.g., https://elasticsearch:9200)."
                 )
 
             if not self.elasticsearch_verify_certs:
                 raise ValueError(
-                    "In production, ZYLAR_ELASTICSEARCH_VERIFY_CERTS must not be disabled."
+                    f"In {env_name}, ZYLAR_ELASTICSEARCH_VERIFY_CERTS must not be disabled."
                 )
 
             if self.elasticsearch_ca_certs is not None:
                 ca_path = Path(self.elasticsearch_ca_certs)
                 if not ca_path.exists() or not ca_path.is_file():
                     raise ValueError(
-                        f"In production, configured CA certificate bundle file does not exist: {self.elasticsearch_ca_certs}"
+                        f"In {env_name}, configured CA certificate bundle file does not exist: {self.elasticsearch_ca_certs}"
                     )
 
             if self.elasticsearch_api_key and self.elasticsearch_password:
                 raise ValueError(
-                    "In production, cannot configure both ZYLAR_ELASTICSEARCH_PASSWORD and "
+                    f"In {env_name}, cannot configure both ZYLAR_ELASTICSEARCH_PASSWORD and "
                     "ZYLAR_ELASTICSEARCH_API_KEY. Choose one authentication method."
                 )
 
             if not self.elasticsearch_api_key and not self.elasticsearch_password:
                 raise ValueError(
-                    "In production, Elasticsearch authentication is required. Provide either "
+                    f"In {env_name}, Elasticsearch authentication is required. Provide either "
                     "ZYLAR_ELASTICSEARCH_PASSWORD (with ZYLAR_ELASTICSEARCH_USERNAME) or ZYLAR_ELASTICSEARCH_API_KEY."
                 )
 
             if self.elasticsearch_password:
                 if not self.elasticsearch_username or not self.elasticsearch_username.strip():
                     raise ValueError(
-                        "In production, ZYLAR_ELASTICSEARCH_USERNAME must be explicitly specified "
+                        f"In {env_name}, ZYLAR_ELASTICSEARCH_USERNAME must be explicitly specified "
                         "when using password authentication."
                     )
 
@@ -353,7 +398,7 @@ class Settings(BaseSettings):
                 api_key_val = self.elasticsearch_api_key.get_secret_value().strip()
                 if len(api_key_val) < 8:
                     raise ValueError(
-                        "In production, ZYLAR_ELASTICSEARCH_API_KEY must be at least 8 characters long."
+                        f"In {env_name}, ZYLAR_ELASTICSEARCH_API_KEY must be at least 8 characters long."
                     )
         return self
 

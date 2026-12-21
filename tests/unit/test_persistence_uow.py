@@ -132,3 +132,146 @@ def test_persist_incident_lifecycle_does_not_increment_offenders_on_duplicate():
         mock_inc.create_incident.assert_called_once_with(mock_data)
         # MUST NOT increment offender history on duplicate replay!
         mock_off.record_offenses.assert_not_called()
+
+
+def test_uow_post_commit_actions_execute_strictly_after_successful_commit():
+    mock_session = MagicMock(spec=Session)
+    mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
+
+    executed: list[str] = []
+
+    uow = UnitOfWork(session_factory=mock_factory)
+    with uow:
+        uow.add_post_commit_action(lambda: executed.append("action_1"))
+        uow.add_post_commit_action(lambda: executed.append("action_2"))
+        assert len(executed) == 0  # Not executed before commit
+        uow.commit()
+        assert executed == ["action_1", "action_2"]
+
+    # Exit should not duplicate post-commit action execution
+    assert executed == ["action_1", "action_2"]
+
+
+def test_uow_post_commit_actions_discarded_on_rollback():
+    mock_session = MagicMock(spec=Session)
+    mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
+
+    executed: list[str] = []
+
+    uow = UnitOfWork(session_factory=mock_factory)
+    with pytest.raises(ValueError, match="forced error"):
+        with uow:
+            uow.add_post_commit_action(lambda: executed.append("never_run"))
+            raise ValueError("forced error")
+
+    mock_session.rollback.assert_called_once()
+    assert executed == []
+
+
+def test_persist_incident_lifecycle_emits_metric_only_on_commit():
+    from zylar.core.metrics import get_metrics_collector
+
+    collector = get_metrics_collector()
+    collector.reset()
+
+    mock_session = MagicMock(spec=Session)
+    mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
+
+    uow = UnitOfWork(session_factory=mock_factory)
+    with uow:
+        mock_inc = MagicMock()
+        mock_off = MagicMock()
+        uow.incidents = mock_inc
+        uow.offenders = mock_off
+
+        dummy_incident = MagicMock(spec=IncidentModel)
+        mock_inc.create_incident.return_value = PersistIncidentResult(
+            incident=dummy_incident,
+            created=True,
+            idempotency_key="key-created",
+        )
+
+        mock_data = MagicMock(spec=IncidentCreate)
+        mock_data.risk_score = 75
+        mock_data.timestamp = MagicMock()
+        mock_data.event_refs = []
+
+        result = uow.persist_incident_lifecycle(mock_data)
+        assert result.created is True
+
+        # In-flight transaction: metric MUST NOT be incremented yet
+        assert collector._incidents_persisted == 0
+        uow.commit()
+
+        # Post-commit: metric incremented exactly once
+        assert collector._incidents_persisted == 1
+
+
+def test_persist_incident_lifecycle_rollback_does_not_increment_metric():
+    from zylar.core.metrics import get_metrics_collector
+
+    collector = get_metrics_collector()
+    collector.reset()
+
+    mock_session = MagicMock(spec=Session)
+    mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
+
+    uow = UnitOfWork(session_factory=mock_factory)
+    with uow:
+        mock_inc = MagicMock()
+        mock_off = MagicMock()
+        uow.incidents = mock_inc
+        uow.offenders = mock_off
+
+        dummy_incident = MagicMock(spec=IncidentModel)
+        mock_inc.create_incident.return_value = PersistIncidentResult(
+            incident=dummy_incident,
+            created=True,
+            idempotency_key="key-created",
+        )
+
+        mock_data = MagicMock(spec=IncidentCreate)
+        mock_data.risk_score = 75
+        mock_data.timestamp = MagicMock()
+        mock_data.event_refs = []
+
+        result = uow.persist_incident_lifecycle(mock_data)
+        assert result.created is True
+        assert collector._incidents_persisted == 0
+
+        uow.rollback()
+        assert collector._incidents_persisted == 0
+
+
+def test_persist_incident_lifecycle_replay_does_not_emit_metric():
+    from zylar.core.metrics import get_metrics_collector
+
+    collector = get_metrics_collector()
+    collector.reset()
+
+    mock_session = MagicMock(spec=Session)
+    mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
+
+    uow = UnitOfWork(session_factory=mock_factory)
+    with uow:
+        mock_inc = MagicMock()
+        mock_off = MagicMock()
+        uow.incidents = mock_inc
+        uow.offenders = mock_off
+
+        dummy_incident = MagicMock(spec=IncidentModel)
+        mock_inc.create_incident.return_value = PersistIncidentResult(
+            incident=dummy_incident,
+            created=False,  # Replay duplicate
+            idempotency_key="key-duplicate",
+        )
+
+        mock_data = MagicMock(spec=IncidentCreate)
+        mock_data.event_refs = []
+
+        result = uow.persist_incident_lifecycle(mock_data)
+        assert result.created is False
+        uow.commit()
+
+        # Duplicate replay must not increment persisted incidents counter
+        assert collector._incidents_persisted == 0

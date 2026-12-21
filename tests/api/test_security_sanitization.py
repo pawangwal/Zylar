@@ -122,7 +122,21 @@ def test_validation_exception_handler_scrubs_raw_input():
 
 def test_login_throttler_blocks_abusive_logins():
     """Verifies that repeated failed login attempts trigger HTTP 429 Too Many Requests."""
-    from zylar.core.security import get_login_throttler
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from zylar.core.security import get_login_throttler, get_user_store, reset_user_store
+    from zylar.persistence.models import Base
+
+    reset_user_store()
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=[Base.metadata.tables["users"]])
+    get_user_store(session_factory=sessionmaker(bind=engine))
 
     throttler = get_login_throttler()
     throttler.reset()
@@ -147,46 +161,68 @@ def test_login_throttler_blocks_abusive_logins():
         assert "Retry-After" in res_locked.headers
     finally:
         throttler.reset()
+        Base.metadata.drop_all(engine, tables=[Base.metadata.tables["users"]])
+        engine.dispose()
+        reset_user_store()
 
 
 def test_ingestion_status_masks_raw_internal_exception():
     """Verifies that /api/ingestion/status redacts passwords from checkpoint last_error."""
     from unittest.mock import MagicMock, patch
 
-    from zylar.core.security import Role, create_access_token
-    from zylar.persistence.models import IngestionCheckpointModel
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
 
-    raw_error = (
-        "Connection failed to postgresql://zylar_user:super_secret_db_pass@127.0.0.1:5432/zylar_db"
+    from zylar.core.security import Role, create_access_token, get_user_store, reset_user_store
+    from zylar.persistence.models import Base, IngestionCheckpointModel
+
+    reset_user_store()
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
     )
-    mock_cp = IngestionCheckpointModel(
-        stream_id="elasticsearch-soc-events",
-        status="RETRYING",
-        last_processed_timestamp=datetime(2026, 10, 28, 12, 0, tzinfo=UTC),
-        last_processed_id="doc-123",
-        batch_sequence=1,
-        events_processed_count=10,
-        retry_count=2,
-        last_error=raw_error,
-    )
+    Base.metadata.create_all(engine, tables=[Base.metadata.tables["users"]])
+    store = get_user_store(session_factory=sessionmaker(bind=engine))
+    store.create_user("analyst_test", "AnalystTestPass!123", Role.ANALYST)
 
-    token = create_access_token("analyst_test", role=Role.ANALYST)
-    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        raw_error = (
+            "Connection failed to postgresql://zylar_user:super_secret_db_pass@127.0.0.1:5432/zylar_db"
+        )
+        mock_cp = IngestionCheckpointModel(
+            stream_id="elasticsearch-soc-events",
+            status="RETRYING",
+            last_processed_timestamp=datetime(2026, 10, 28, 12, 0, tzinfo=UTC),
+            last_processed_id="doc-123",
+            batch_sequence=1,
+            events_processed_count=10,
+            retry_count=2,
+            last_error=raw_error,
+        )
 
-    with patch("api.main.UnitOfWork") as mock_uow_cls:
-        mock_uow = MagicMock()
-        mock_uow.checkpoints.get.return_value = mock_cp
-        mock_uow.checkpoints.get_checkpoint_lag_seconds.return_value = 15.0
-        mock_uow.checkpoints.get_dead_letter_count.return_value = 0
-        mock_uow_cls.return_value.__enter__.return_value = mock_uow
+        token = create_access_token("analyst_test", role=Role.ANALYST)
+        headers = {"Authorization": f"Bearer {token}"}
 
-        res = client.get("/api/ingestion/status", headers=headers)
+        with patch("api.main.UnitOfWork") as mock_uow_cls:
+            mock_uow = MagicMock()
+            mock_uow.checkpoints.get.return_value = mock_cp
+            mock_uow.checkpoints.get_checkpoint_lag_seconds.return_value = 15.0
+            mock_uow.checkpoints.get_dead_letter_count.return_value = 0
+            mock_uow_cls.return_value.__enter__.return_value = mock_uow
 
-    assert res.status_code == 200
-    data = res.json()
-    assert "super_secret_db_pass" not in res.text
-    assert "super_secret_db_pass" not in data.get("last_error", "")
-    assert "postgresql://zylar_user:***@127.0.0.1:5432/zylar_db" in data["last_error"]
+            res = client.get("/api/ingestion/status", headers=headers)
+
+        assert res.status_code == 200
+        data = res.json()
+        assert "super_secret_db_pass" not in res.text
+        assert "super_secret_db_pass" not in data.get("last_error", "")
+        assert "postgresql://zylar_user:***@127.0.0.1:5432/zylar_db" in data["last_error"]
+    finally:
+        Base.metadata.drop_all(engine, tables=[Base.metadata.tables["users"]])
+        engine.dispose()
+        reset_user_store()
 
 
 def test_trusted_proxy_client_ip_resolution():

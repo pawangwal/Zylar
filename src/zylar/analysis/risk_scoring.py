@@ -179,6 +179,16 @@ class RiskPolicy(BaseModel):
                 return v
         return 40  # Default severity for unknown classifications
 
+    def get_category_for_score(self, score: int | float) -> str:
+        """Maps a numeric risk score [0-100] to its canonical severity category."""
+        if score >= self.threshold_critical:
+            return "Critical"
+        if score >= self.threshold_high:
+            return "High"
+        if score >= self.threshold_medium:
+            return "Medium"
+        return "Low"
+
 
 class RiskScoreResult(BaseModel):
     """Immutable outcome of deterministic risk evaluation."""
@@ -294,14 +304,7 @@ def evaluate_risk(
     total_weighted = weighted_vol + weighted_sev + weighted_rec + weighted_cen + weighted_crit
     final_score = int(min(100, max(0, round(total_weighted))))
 
-    if final_score >= active_policy.threshold_critical:
-        cat = "Critical"
-    elif final_score >= active_policy.threshold_high:
-        cat = "High"
-    elif final_score >= active_policy.threshold_medium:
-        cat = "Medium"
-    else:
-        cat = "Low"
+    cat = active_policy.get_category_for_score(final_score)
 
     raw_factors = {
         "volume": volume_conf,

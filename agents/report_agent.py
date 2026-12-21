@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -13,13 +14,60 @@ from fpdf import FPDF, XPos, YPos
 
 from agents.state import AgentState
 from zylar.analysis.risk_scoring import parse_valid_port
+from zylar.core.settings import get_settings
 from zylar.persistence.dtos import EventRefData, IncidentCreate
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-ReportAgent")
 
-REPORTS_DIR = Path(os.path.join(os.path.dirname(__file__), "..", "reports")).resolve()
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+# Sentinel default; resolved dynamically from Settings.reports_dir so wheel imports
+# never create or write directories inside site-packages.
+REPORTS_DIR: Path | None = None
+
+_SAFE_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_ALLOWED_REPORT_EXTS = frozenset({"json", "pdf"})
+
+
+def get_reports_dir() -> Path:
+    """Returns the resolved report root directory (Settings.reports_dir unless overridden)."""
+    if REPORTS_DIR is not None:
+        return Path(REPORTS_DIR).resolve()
+    return Path(get_settings().reports_dir).resolve()
+
+
+def resolve_safe_report_path(
+    report_id: str,
+    extension: str,
+    base_dir: Path | None = None,
+) -> Path:
+    """Validates report identifier and resolves a contained, non-symlink path under base_dir."""
+    if not isinstance(report_id, str) or not _SAFE_REPORT_ID_RE.fullmatch(report_id):
+        raise ValueError("Invalid report identifier; must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$.")
+    ext = extension.strip().lower().lstrip(".")
+    if ext not in _ALLOWED_REPORT_EXTS:
+        raise ValueError(f"Unsupported report extension '{extension}'.")
+
+    root = (base_dir if base_dir is not None else get_reports_dir()).resolve()
+    candidate = root / f"{report_id}.{ext}"
+    if candidate.is_symlink():
+        raise ValueError("Refusing to access symlink report target.")
+    resolved = candidate.resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("Report target escapes REPORTS_DIR containment boundary.") from exc
+    return resolved
+
+
+def _write_bytes_safely(target: Path, data: bytes) -> None:
+    """Writes report bytes without following a final symlink when supported by the OS."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    if target.is_symlink():
+        raise ValueError("Refusing to overwrite symlink report target.")
+    fd = os.open(str(target), flags, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
 
 
 def log_incident(incident_data: dict[str, Any]) -> None:
@@ -171,16 +219,19 @@ def save_report_artifacts(
     risk_category = str(report_content.get("risk_category", ""))
     steps = mitigation_plan or report_content.get("mitigation_plan") or []
 
-    # 1. Save JSON report artifact
+    # 1. Save JSON report artifact (strict ID allowlist + containment + no symlink follow)
     try:
-        json_path = REPORTS_DIR / f"{authoritative_id}.json"
-        with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(report_content, f, indent=4)
+        json_path = resolve_safe_report_path(str(authoritative_id), "json")
+        _write_bytes_safely(json_path, json.dumps(report_content, indent=4).encode("utf-8"))
     except Exception as exc:
-        logger.warning("Failed to write JSON report artifact for %s: %s", authoritative_id, exc)
+        logger.warning(
+            "Failed to write JSON report artifact (%s).",
+            type(exc).__name__,
+        )
 
     # 2. Save PDF report artifact (failures do not compromise database state)
     try:
+        pdf_path = resolve_safe_report_path(str(authoritative_id), "pdf")
         pdf = FPDF()
         pdf.add_page()
         pdf.set_font("helvetica", size=12)
@@ -220,12 +271,11 @@ def save_report_artifacts(
         for step in steps:
             pdf.cell(200, 10, text=f"- {step}", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="L")
 
-        pdf_path = REPORTS_DIR / f"{authoritative_id}.pdf"
-        pdf.output(str(pdf_path))
+        pdf_bytes = bytes(pdf.output())
+        _write_bytes_safely(pdf_path, pdf_bytes)
     except Exception as exc:
         logger.warning(
-            "Failed to render PDF report artifact for %s: %s",
-            authoritative_id,
+            "Failed to render PDF report artifact (%s).",
             type(exc).__name__,
         )
 
