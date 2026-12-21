@@ -318,7 +318,7 @@ jobs:
           rdir = get_reports_dir()
           expected = pathlib.Path('$RUNNER_TEMP/wheel-reports').resolve()
           assert rdir.resolve() == expected, f'Unexpected reports dir: {rdir}'
-          sp_reports = [p / 'reports' for p in sys.path if 'site-packages' in p and (p / 'reports').exists()]
+          sp_reports = [pathlib.Path(p) / 'reports' for p in sys.path if 'site-packages' in p and (pathlib.Path(p) / 'reports').exists()]
           assert not sp_reports, f'Unexpected site-packages/reports directory created: {sp_reports}'
           print('wheel-outside-cwd-smoke-ok')
           "
