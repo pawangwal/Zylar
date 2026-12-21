@@ -457,3 +457,27 @@ def test_tcp_readiness_does_not_retry_non_transient_error(
             timeout_seconds=30.0,
         )
     assert calls["connect"] == 1
+
+
+def test_shell_scripts_use_lf_line_endings_and_clean_shebang():
+    """Reject CRLF bytes in shell scripts so Linux containers execute shebangs reliably."""
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    sh_files = sorted(repo_root.rglob("*.sh"))
+    # Exclude virtualenvs, caches, or .git internals if present locally
+    sh_files = [
+        p
+        for p in sh_files
+        if not any(part in {".venv", ".git", "node_modules", "__pycache__"} for part in p.parts)
+    ]
+    assert repo_root / "scripts" / "sql" / "init-postgres.sh" in sh_files
+    for sh_file in sh_files:
+        raw = sh_file.read_bytes()
+        rel = sh_file.relative_to(repo_root).as_posix()
+        assert b"\r" not in raw, f"{rel} contains CR/CRLF bytes; shell scripts must use LF"
+        first_line = raw.splitlines(keepends=True)[0] if raw else b""
+        if first_line.startswith(b"#!"):
+            assert first_line.endswith(b"\n") and not first_line.endswith(b"\r\n"), (
+                f"{rel} shebang must end with LF only"
+            )
