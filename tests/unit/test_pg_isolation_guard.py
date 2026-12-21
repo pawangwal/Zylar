@@ -313,3 +313,147 @@ def test_validate_no_libpq_env_overrides_blocks_pg_env_vars(pg_env_var: str):
 
     with pytest.raises(RuntimeError, match=pg_env_var):
         validate_no_libpq_env_overrides({pg_env_var: "override-value"})
+
+
+@pytest.mark.parametrize("module_name", ["roles", "migrations"])
+def test_tcp_readiness_retries_transient_error_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch, module_name: str
+):
+    if module_name == "roles":
+        from tests.integration import test_postgres_role_privileges as mod
+    else:
+        from tests.integration import test_postgres_migrations as mod
+
+    attempts = {"n": 0}
+
+    def _fake_connect(url: str, connect_timeout: int = 2):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise mod.psycopg.OperationalError("server closed the connection unexpectedly")
+        cur = MagicMock()
+        cur.fetchone.return_value = (1,)
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.cursor.return_value.__enter__.return_value = cur
+        return conn
+
+    monkeypatch.setattr(mod.psycopg, "connect", _fake_connect)
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="running\n", stderr=""),
+    )
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    mod._wait_for_postgres_tcp_ready(
+        "cid-ready",
+        "postgresql://u:secret_pw@127.0.0.1:55432/zylar_ephemeral_test",
+        admin_pass="secret_pw",
+        timeout_seconds=5.0,
+        retry_interval_seconds=0.01,
+    )
+    assert attempts["n"] == 3
+
+
+@pytest.mark.parametrize("module_name", ["roles", "migrations"])
+def test_tcp_readiness_timeout_scrubs_password_and_includes_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, module_name: str
+):
+    if module_name == "roles":
+        from tests.integration import test_postgres_role_privileges as mod
+    else:
+        from tests.integration import test_postgres_migrations as mod
+
+    def _always_fail(url: str, connect_timeout: int = 2):
+        raise mod.psycopg.OperationalError("auth failed for super_secret_token_99")
+
+    monkeypatch.setattr(mod.psycopg, "connect", _always_fail)
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda cmd, *a, **kw: MagicMock(
+            returncode=0,
+            stdout="running\n" if "inspect" in cmd else "init line super_secret_token_99\n",
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    with pytest.raises(RuntimeError, match="failed authenticated TCP readiness") as exc_info:
+        mod._wait_for_postgres_tcp_ready(
+            "cid-timeout",
+            "postgresql://u:super_secret_token_99@127.0.0.1:55432/zylar_ephemeral_test",
+            admin_pass="super_secret_token_99",
+            timeout_seconds=0.05,
+            retry_interval_seconds=0.01,
+        )
+    assert "super_secret_token_99" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("module_name", ["roles", "migrations"])
+def test_tcp_readiness_fails_fast_on_unexpected_container_exit(
+    monkeypatch: pytest.MonkeyPatch, module_name: str
+):
+    if module_name == "roles":
+        from tests.integration import test_postgres_role_privileges as mod
+    else:
+        from tests.integration import test_postgres_migrations as mod
+
+    calls = {"connect": 0}
+
+    def _fail_once(url: str, connect_timeout: int = 2):
+        calls["connect"] += 1
+        raise mod.psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(mod.psycopg, "connect", _fail_once)
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda cmd, *a, **kw: MagicMock(
+            returncode=0,
+            stdout="exited\n" if "inspect" in cmd else "fatal crash detail\n",
+            stderr="",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="terminated unexpectedly"):
+        mod._wait_for_postgres_tcp_ready(
+            "cid-dead",
+            "postgresql://u:pw@127.0.0.1:55432/zylar_ephemeral_test",
+            admin_pass="pw",
+            timeout_seconds=30.0,
+        )
+    assert calls["connect"] == 1
+
+
+@pytest.mark.parametrize("module_name", ["roles", "migrations"])
+def test_tcp_readiness_does_not_retry_non_transient_error(
+    monkeypatch: pytest.MonkeyPatch, module_name: str
+):
+    if module_name == "roles":
+        from tests.integration import test_postgres_role_privileges as mod
+    else:
+        from tests.integration import test_postgres_migrations as mod
+
+    calls = {"connect": 0}
+
+    def _config_err(url: str, connect_timeout: int = 2):
+        calls["connect"] += 1
+        raise ValueError("invalid DSN")
+
+    monkeypatch.setattr(mod.psycopg, "connect", _config_err)
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *a, **kw: MagicMock(returncode=0, stdout="", stderr=""),
+    )
+
+    with pytest.raises(RuntimeError, match="ValueError"):
+        mod._wait_for_postgres_tcp_ready(
+            "cid-bad",
+            "postgresql://invalid",
+            admin_pass="",
+            timeout_seconds=30.0,
+        )
+    assert calls["connect"] == 1

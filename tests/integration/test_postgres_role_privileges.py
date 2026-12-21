@@ -82,6 +82,106 @@ def _cleanup_owned_container(container_id: str, expected_run_id: str) -> None:
         pass
 
 
+def _sanitized_container_diagnostics(
+    container_id: str, secrets_to_scrub: tuple[str, ...] = ()
+) -> str:
+    """Returns bounded, secret-scrubbed status and tail logs for a test-owned container."""
+    parts: list[str] = []
+    try:
+        st = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}}|{{.State.ExitCode}}",
+                container_id,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if st.returncode == 0 and st.stdout.strip():
+            parts.append(f"state={st.stdout.strip()}")
+    except Exception:
+        pass
+    try:
+        lg = subprocess.run(
+            ["docker", "logs", "--tail", "30", container_id],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        combined = f"{lg.stdout}\n{lg.stderr}".strip()
+        if combined:
+            for secret in secrets_to_scrub:
+                if secret:
+                    combined = combined.replace(secret, "[REDACTED]")
+            parts.append(f"logs={combined[-1200:]}")
+    except Exception:
+        pass
+    return "; ".join(parts) if parts else "no diagnostics available"
+
+
+def _wait_for_postgres_tcp_ready(
+    container_id: str,
+    admin_psycopg_url: str,
+    *,
+    admin_pass: str = "",
+    timeout_seconds: float = 45.0,
+    retry_interval_seconds: float = 0.5,
+) -> None:
+    """Waits for authenticated TCP readiness (`SELECT 1`) against the host-mapped port.
+
+    Does not rely on Unix-socket `pg_isready`, retries only transient startup
+    `psycopg.OperationalError`, checks container liveness to fail fast on unexpected
+    termination, and uses bounded connection timeouts and a monotonic deadline.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    last_error = ""
+    while True:
+        try:
+            with psycopg.connect(admin_psycopg_url, connect_timeout=2) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    if cur.fetchone() == (1,):
+                        return
+        except psycopg.OperationalError as exc:
+            last_error = f"{type(exc).__name__}: {str(exc).replace(admin_pass, '[REDACTED]') if admin_pass else str(exc)}"
+        except Exception as exc:
+            # Non-transient / configuration error: fail immediately without retrying
+            diag = _sanitized_container_diagnostics(container_id, (admin_pass,))
+            raise RuntimeError(
+                f"Ephemeral PostgreSQL readiness failed ({type(exc).__name__}): {diag}"
+            ) from exc
+
+        # Detect unexpected container exit immediately instead of waiting until deadline
+        try:
+            st = subprocess.run(
+                ["docker", "inspect", "--format", "{{.State.Status}}", container_id],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if st.returncode == 0 and st.stdout.strip() in {"exited", "dead", "removing"}:
+                diag = _sanitized_container_diagnostics(container_id, (admin_pass,))
+                raise RuntimeError(
+                    f"Ephemeral PostgreSQL container terminated unexpectedly ({st.stdout.strip()}): {diag}"
+                )
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            diag = _sanitized_container_diagnostics(container_id, (admin_pass,))
+            raise RuntimeError(
+                f"Ephemeral PostgreSQL container failed authenticated TCP readiness within "
+                f"{timeout_seconds:.1f}s (last_error={last_error[:300]}): {diag}"
+            )
+        time.sleep(min(retry_interval_seconds, remaining))
+
+
 def _start_ephemeral_pg_container(run_id: str) -> dict[str, Any]:
     """Starts a dedicated single-use PostgreSQL 16 container on an OS-assigned loopback port."""
     admin_user = "ephemeral_pg_admin"
@@ -134,24 +234,19 @@ def _start_ephemeral_pg_container(run_id: str) -> dict[str, Any]:
             )
         host_port = int(port_res.stdout.strip().splitlines()[0].rsplit(":", 1)[1])
 
-        deadline = time.monotonic() + 45.0
-        ready = False
-        while time.monotonic() < deadline:
-            chk = subprocess.run(
-                ["docker", "exec", container_id, "pg_isready", "-U", admin_user, "-d", db_name],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if chk.returncode == 0:
-                ready = True
-                break
-            time.sleep(0.5)
-        if not ready:
-            raise RuntimeError("Ephemeral PostgreSQL container did not become ready in time.")
-
         encoded_pass = urllib.parse.quote(admin_pass, safe="")
-        admin_url = f"postgresql+psycopg://{admin_user}:{encoded_pass}@127.0.0.1:{host_port}/{db_name}"
+        admin_url = (
+            f"postgresql+psycopg://{admin_user}:{encoded_pass}@127.0.0.1:{host_port}/{db_name}"
+        )
+        admin_psycopg_url = (
+            f"postgresql://{admin_user}:{encoded_pass}@127.0.0.1:{host_port}/{db_name}"
+        )
+        _wait_for_postgres_tcp_ready(
+            container_id,
+            admin_psycopg_url,
+            admin_pass=admin_pass,
+            timeout_seconds=45.0,
+        )
         return {
             "container_id": container_id,
             "run_id": run_id,
@@ -197,10 +292,10 @@ def _provision_isolated_roles_db(
     mig_override_fn: Any | None = None,
 ) -> dict[str, Any]:
     """Provisions a dedicated test-owned ephemeral PostgreSQL cluster mirroring fresh Compose order:
-      1. Create roles & passwords (before tables exist)
-      2. Run Alembic upgrade head as zylar_migration
-      3. Apply post-migration least-privilege grants (--grants-only equivalent)
-      4. Run advisory-locked bootstrap_admin as zylar_migration
+    1. Create roles & passwords (before tables exist)
+    2. Run Alembic upgrade head as zylar_migration
+    3. Apply post-migration least-privilege grants (--grants-only equivalent)
+    4. Run advisory-locked bootstrap_admin as zylar_migration
     """
     run_id = uuid.uuid4().hex[:12]
     container_info: dict[str, Any] | None = None
@@ -382,10 +477,17 @@ def test_postgres_role_privileges_matrix(disposable_roles_test_db):
             {"id": inc_uuid, "cid": f"corr-{inc_uuid[:8]}"},
         )
         assert (
-            conn.execute(text("SELECT status FROM public.incidents WHERE id = :id"), {"id": inc_uuid}).scalar()
+            conn.execute(
+                text("SELECT status FROM public.incidents WHERE id = :id"), {"id": inc_uuid}
+            ).scalar()
             == "TRIAGED"
         )
-        assert conn.execute(text("SELECT count(*) FROM public.users WHERE username = 'admin'")).scalar() == 1
+        assert (
+            conn.execute(
+                text("SELECT count(*) FROM public.users WHERE username = 'admin'")
+            ).scalar()
+            == 1
+        )
 
     app_engine.dispose()
     read_engine.dispose()

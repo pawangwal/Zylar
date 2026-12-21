@@ -23,7 +23,7 @@ jobs:
         ports:
           - 5434:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d zylar_ci_db"
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d zylar_ci_db"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -89,6 +89,7 @@ jobs:
           missing_files = sorted(required_files - seen_files)
           if missing_files:
               raise SystemExit(f"ERROR: Missing mandatory PG files in -m postgres collection: {missing_files}")
+          (tmp / "full-collected-nodeids.txt").write_text("\n".join(sorted(full_lines)) + "\n", encoding="utf-8")
           (tmp / "pg-collected-nodeids.txt").write_text("\n".join(sorted(pg_lines)) + "\n", encoding="utf-8")
           deselected = 0
           for l in (tmp / "pg-collected.txt").read_text(encoding="utf-8").splitlines():
@@ -145,6 +146,11 @@ jobs:
           .venv/bin/python - <<'PY'
           import collections, os, pathlib, xml.etree.ElementTree as ET
           tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          collected_full = [
+              l.strip()
+              for l in (tmp / "full-collected-nodeids.txt").read_text(encoding="utf-8").splitlines()
+              if l.strip()
+          ]
           collected_pg = [
               l.strip()
               for l in (tmp / "pg-collected-nodeids.txt").read_text(encoding="utf-8").splitlines()
@@ -155,88 +161,138 @@ jobs:
               if "=" in l:
                   k, v = l.split("=", 1)
                   meta[k.strip()] = int(v.strip())
-          full_collected = meta["full_collected"]
+          full_collected_set = set(collected_full)
           pg_collected_set = set(collected_pg)
 
           def tc_to_nodeid(tc: ET.Element) -> str:
               cls = tc.attrib.get("classname", "").strip()
               name = tc.attrib.get("name", "").strip()
-              # Convert pytest xunit2 classname (tests.integration.foo or tests.integration.foo.Cls) -> path::[Cls::]name
               parts = cls.split(".")
-              file_candidates = []
               for i in range(len(parts), 0, -1):
                   p = "/".join(parts[:i]) + ".py"
                   if pathlib.Path(p).is_file():
                       rest = parts[i:]
-                      file_candidates.append("::".join([p, *rest, name]))
-                      break
-              return file_candidates[0] if file_candidates else f"{cls}::{name}"
+                      return "::".join([p, *rest, name])
+              return f"{cls}::{name}"
 
-          total_exec = total_pass = total_fail = total_err = total_skip = 0
-          exec_counts = collections.Counter()
+          total_pass = total_fail = total_err = total_skip = total_xfail = total_reported = 0
+          exec_body_counts = collections.Counter()
+          error_counts = collections.Counter()
+          all_seen_counts = collections.Counter()
+          missing_reports = []
           pg_skipped = []
           failures_list = []
+          errors_list = []
           summary_lines = [
               "### CI Test Reconciliation Summary",
-              "| XML | Executed | Passed | Failed | Errors | Skipped |",
-              "| :--- | :---: | :---: | :---: | :---: | :---: |",
+              "| XML | Reported | Passed | Failed | Errored | Skipped | XFail |",
+              "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
           ]
           for label, p in [
               ("pg-isolated.xml", tmp / "pg-isolated.xml"),
               ("full-suite.xml", tmp / "full-suite.xml"),
           ]:
               if not p.is_file():
-                  raise SystemExit(f"ERROR: Missing expected JUnit XML report: {p}")
+                  missing_reports.append(label)
+                  summary_lines.append(f"| `{label}` | MISSING | - | - | - | - | - |")
+                  continue
               root = ET.parse(p).getroot()
               suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
-              t = f = e = sk = 0
+              rep = ps = fl = er = sk = xf = 0
               for s in suites:
                   for tc in s.findall("testcase"):
-                      t += 1
+                      rep += 1
                       nid = tc_to_nodeid(tc)
-                      exec_counts[nid] += 1
+                      all_seen_counts[nid] += 1
+                      skipped_el = tc.find("skipped")
                       if tc.find("failure") is not None:
-                          f += 1
+                          fl += 1
+                          exec_body_counts[nid] += 1
                           failures_list.append(nid)
                       elif tc.find("error") is not None:
-                          e += 1
-                          failures_list.append(nid)
-                      elif tc.find("skipped") is not None:
-                          sk += 1
-                          if nid in pg_collected_set:
-                              pg_skipped.append(nid)
-              ps = t - f - e - sk
-              total_exec += t; total_pass += ps; total_fail += f; total_err += e; total_skip += sk
-              summary_lines.append(f"| `{label}` | {t} | {ps} | {f} | {e} | {sk} |")
+                          er += 1
+                          error_counts[nid] += 1
+                          errors_list.append(nid)
+                      elif skipped_el is not None:
+                          if skipped_el.attrib.get("type") == "pytest.xfail":
+                              xf += 1
+                          else:
+                              sk += 1
+                              if nid in pg_collected_set:
+                                  pg_skipped.append(nid)
+                      else:
+                          ps += 1
+                          exec_body_counts[nid] += 1
+              total_reported += rep; total_pass += ps; total_fail += fl; total_err += er; total_skip += sk; total_xfail += xf
+              summary_lines.append(f"| `{label}` | {rep} | {ps} | {fl} | {er} | {sk} | {xf} |")
 
-          summary_lines.append(f"| **Total** | **{total_exec}** | **{total_pass}** | **{total_fail}** | **{total_err}** | **{total_skip}** |")
           summary_lines.append(
-              f"\n**Inventory:** full_collected=`{full_collected}` | pg_collected=`{len(collected_pg)}` | "
-              f"pg_deselected=`{meta['pg_deselected']}` | total_executed=`{total_exec}`"
+              f"| **Total** | **{total_reported}** | **{total_pass}** | **{total_fail}** | **{total_err}** | **{total_skip}** | **{total_xfail}** |"
           )
 
-          pg_missing = sorted(nid for nid in pg_collected_set if exec_counts[nid] == 0)
-          pg_dupes = sorted((nid, exec_counts[nid]) for nid in pg_collected_set if exec_counts[nid] > 1)
+          # Distinguish passed/failed body execution vs fixture/setup errors vs not-executed
+          full_not_executed = sorted(nid for nid in full_collected_set if all_seen_counts[nid] == 0)
+          pg_missing = sorted(nid for nid in pg_collected_set if exec_body_counts[nid] == 0 and error_counts[nid] == 0)
+          pg_errored_setup = sorted(nid for nid in pg_collected_set if error_counts[nid] > 0)
+          pg_dupes = sorted((nid, all_seen_counts[nid]) for nid in pg_collected_set if all_seen_counts[nid] > 1)
+          full_dupes = sorted((nid, all_seen_counts[nid]) for nid in full_collected_set if all_seen_counts[nid] > 1)
+
+          summary_lines.append(
+              f"\n**Inventory:** full_collected=`{len(collected_full)}` | pg_collected=`{len(collected_pg)}` | "
+              f"pg_deselected=`{meta['pg_deselected']}` | not_executed=`{len(full_not_executed)}` | "
+              f"body_executed=`{sum(exec_body_counts.values())}`"
+          )
+
+          if missing_reports:
+              summary_lines.append(f"\n**ERROR — Missing JUnit XML report(s):** " + ", ".join(missing_reports))
+          if full_not_executed:
+              summary_lines.append(f"\n**ERROR — Not executed from full inventory ({len(full_not_executed)}):** " + ", ".join(full_not_executed[:30]))
           if pg_missing:
               summary_lines.append(f"\n**ERROR — Missing mandatory PG tests ({len(pg_missing)}):** " + ", ".join(pg_missing))
+          if pg_errored_setup:
+              summary_lines.append(f"\n**ERROR — Mandatory PG setup/teardown errors ({len(pg_errored_setup)}):** " + ", ".join(pg_errored_setup))
           if pg_dupes:
               summary_lines.append(f"\n**ERROR — Duplicated mandatory PG tests ({len(pg_dupes)}):** " + ", ".join(f"{n}x{c}" for n, c in pg_dupes))
+          if full_dupes:
+              summary_lines.append(f"\n**ERROR — Duplicated tests in full inventory ({len(full_dupes)}):** " + ", ".join(f"{n}x{c}" for n, c in full_dupes[:30]))
           if pg_skipped:
-              summary_lines.append(f"\n**ERROR — Skipped mandatory PG tests ({len(pg_skipped)}):** " + ", ".join(pg_skipped))
+              summary_lines.append(f"\n**ERROR — Unexpectedly skipped mandatory PG tests ({len(pg_skipped)}):** " + ", ".join(pg_skipped))
           if failures_list:
-              summary_lines.append(f"\n**ERROR — Failed/Errored tests ({len(failures_list)}):** " + ", ".join(failures_list[:30]))
+              summary_lines.append(f"\n**ERROR — Failed tests ({len(failures_list)}):** " + ", ".join(failures_list[:30]))
+          if errors_list:
+              summary_lines.append(f"\n**ERROR — Errored tests ({len(errors_list)}):** " + ", ".join(errors_list[:30]))
 
           text = "\n".join(summary_lines)
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
               fh.write(text + "\n")
+          (tmp / "test-reconciliation-summary.md").write_text(text + "\n", encoding="utf-8")
 
+          assert not missing_reports, f"Missing JUnit XML report(s): {missing_reports}"
+          assert not full_not_executed, f"Tests not executed from full inventory: {len(full_not_executed)}"
           assert not pg_missing, f"Missing mandatory PG tests: {pg_missing}"
+          assert not pg_errored_setup, f"Mandatory PG setup/teardown errors: {pg_errored_setup}"
           assert not pg_dupes, f"Duplicated mandatory PG tests: {pg_dupes}"
+          assert not full_dupes, f"Duplicated tests in full inventory: {full_dupes}"
           assert not pg_skipped, f"Unexpectedly skipped mandatory PG tests: {pg_skipped}"
           assert total_fail == 0 and total_err == 0, f"Test failures/errors detected: fail={total_fail}, err={total_err}"
-          print(f"mandatory-pg-identity-reconciliation-ok pg={len(collected_pg)} full_exec={total_exec} full_collected={full_collected}")
+          print(f"full-and-pg-identity-reconciliation-ok pg={len(collected_pg)} full_collected={len(collected_full)} passed={total_pass} skipped={total_skip} xfail={total_xfail}")
           PY
+      - name: Upload test reports and collection inventories
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-test-evidence
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/pg-isolated.xml
+            ${{ runner.temp }}/full-suite.xml
+            ${{ runner.temp }}/full-collected.txt
+            ${{ runner.temp }}/full-collected-nodeids.txt
+            ${{ runner.temp }}/pg-collected-nodeids.txt
+            ${{ runner.temp }}/pg-collection-meta.txt
+            ${{ runner.temp }}/test-reconciliation-summary.md
       - name: Build wheel and sdist
         run: uv build --out-dir dist --python 3.13
       - name: Smoke-test built wheel in clean environment outside repository CWD
@@ -399,13 +455,16 @@ jobs:
           API="zylar-ci-api-${RID}"
           WORKER="zylar-ci-worker-${RID}"
           DASH="zylar-ci-dash-${RID}"
-          MIG_PW="ci_mig_pass_${GITHUB_RUN_ID}_x"
-          APP_PW="ci_app_pass_${GITHUB_RUN_ID}_x"
-          READ_PW="ci_read_pass_${GITHUB_RUN_ID}_x"
-          PG_PW="ci_pg_admin_${GITHUB_RUN_ID}_x"
-          ES_PW="ci_es_pass_${GITHUB_RUN_ID}_x"
-          ADMIN_PW="ci_admin_pass_${GITHUB_RUN_ID}_x"
-          JWT_KEY="ci-smoke-signing-key-${GITHUB_RUN_ID}-min32chars!"
+          MIG_PW="$(openssl rand -hex 16)"
+          APP_PW="$(openssl rand -hex 16)"
+          READ_PW="$(openssl rand -hex 16)"
+          PG_PW="$(openssl rand -hex 16)"
+          ES_PW="$(openssl rand -hex 16)"
+          ADMIN_PW="$(openssl rand -hex 16)"
+          JWT_KEY="$(openssl rand -hex 24)"
+          for secret_val in "$MIG_PW" "$APP_PW" "$READ_PW" "$PG_PW" "$ES_PW" "$ADMIN_PW" "$JWT_KEY"; do
+            echo "::add-mask::${secret_val}"
+          done
 
           docker network create "$NET"
           docker volume create "$VOL_REPORTS"
@@ -423,12 +482,13 @@ jobs:
             postgres:16.8-alpine
 
           for i in $(seq 1 30); do
-            if docker exec "$PG" pg_isready -U zylar_migration -d zylar_ci_smoke >/dev/null 2>&1; then
-              echo "postgres-ready"
+            if docker exec "$PG" pg_isready -h 127.0.0.1 -p 5432 -U zylar_migration -d zylar_ci_smoke >/dev/null 2>&1 \
+               && docker exec -e "PGPASSWORD=${MIG_PW}" "$PG" psql -h 127.0.0.1 -p 5432 -U zylar_migration -d zylar_ci_smoke -tAc "SELECT 1" >/dev/null 2>&1; then
+              echo "postgres-tcp-auth-ready"
               break
             fi
             if [ "$i" -eq 30 ]; then
-              echo "ERROR: PostgreSQL failed to become ready in 60s" >&2
+              echo "ERROR: PostgreSQL failed authenticated TCP readiness in 60s" >&2
               exit 1
             fi
             sleep 2

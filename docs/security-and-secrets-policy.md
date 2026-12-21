@@ -17,10 +17,11 @@ Zylar enforces a strict separation between configuration, credentials, and sourc
 
 | Value | Local Development (`.env`) | GitHub Actions CI | Production Deployment | Source Code |
 | --- | --- | --- | --- | --- |
-| **PostgreSQL Password / Connection URL** | Local `.env` | Disposable CI Secret (`CI_POSTGRES_PASSWORD`, `CI_DATABASE_URL`) | Production Secrets Vault / Runtime Injection | **Never** |
-| **JWT Signing Key (`ZYLAR_AUTH_SIGNING_KEY`)** | Local `.env` (randomly generated) | Disposable CI Secret if signing tests require | Key Management Service / Injected Secret | **Never** |
-| **Bootstrap Admin Password (`ZYLAR_BOOTSTRAP_ADMIN_PASSWORD`)** | Local `.env` | Ephemeral test fixture account only | Securely bootstrapped / Injected Secret | **Never** |
-| **Elasticsearch Credentials** | Local `.env` (if auth enabled) | Disposable CI Secret | Vault / Managed secret injection | **Never** |
+| **PostgreSQL Password / Connection URL** | Local `.env` | Disposable CI credentials only (service container or `secrets.token_hex()` / `openssl rand -hex`, masked; **no GitHub Secret required**) | Production Secrets Vault / Runtime Injection | **Never** *(except explicitly disposable CI service-container init creds)* |
+| **JWT Signing Key (`ZYLAR_AUTH_SIGNING_KEY`)** | Local `.env` (randomly generated) | Disposable per-run generated key (masked; **no GitHub Secret required**) | Key Management Service / Injected Secret | **Never** |
+| **Bootstrap Admin Password (`ZYLAR_BOOTSTRAP_ADMIN_PASSWORD`)** | Local `.env` | Ephemeral disposable test fixture account only (masked) | Securely bootstrapped / Injected Secret | **Never** |
+| **Elasticsearch Credentials** | Local `.env` (if auth enabled) | Disposable per-run generated password (masked; **no GitHub Secret required**) | Vault / Managed secret injection | **Never** |
+| **External API / Registry / Deployment Credentials** | Local `.env` (if applicable) | **GitHub Actions Secrets / Environment Secrets / OIDC** *(none required for Phase 9 PR CI)* | Production Secrets Vault / OIDC | **Never** |
 | **Ollama URL & Model Name** | Configuration default / `.env` | Workflow Variable / `.env` | Environment Variable | Defaults permitted |
 | **Public Service Hosts & Ports** | Configuration default / `.env` | Workflow Variable | Environment Variable | Defaults permitted |
 | **Test Fixture Credentials** | In-memory dummy fixtures (`test_security.py`) | Ephemeral disposable accounts | Never used in production | Acceptable if unmistakably non-production |
