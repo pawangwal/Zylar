@@ -103,6 +103,7 @@ jobs:
               "tests/integration/test_postgres_migrations.py",
               "tests/integration/test_postgres_repositories.py",
               "tests/integration/test_postgres_role_privileges.py",
+              "tests/integration/test_worker_concurrency_and_lifecycle.py",
           }
           seen_files = {l.split("::", 1)[0] for l in pg_lines}
           missing_files = sorted(required_files - seen_files)
@@ -672,7 +673,7 @@ jobs:
           done
 
           # Live containerized timestamp-collision ingestion smoke check (3 events across same ms + next sec)
-          docker run --rm --network "$NET" \
+          docker run --rm -i --network "$NET" \
             -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
             -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
             -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
@@ -680,68 +681,102 @@ jobs:
           import os
           from datetime import UTC, datetime, timedelta
           from elasticsearch import Elasticsearch
+          from elasticsearch.helpers import bulk
 
+          print("starting-ci-collision-fixture-seeder", flush=True)
           es = Elasticsearch(
               hosts=[os.environ["ZYLAR_ELASTICSEARCH_URL"]],
               basic_auth=(os.environ["ZYLAR_ELASTICSEARCH_USERNAME"], os.environ["ZYLAR_ELASTICSEARCH_PASSWORD"]),
           )
-          base = datetime.now(UTC).replace(microsecond=0)
-          docs = [
-              {
-                  "event_id": "ci-coll-a",
-                  "timestamp": base.replace(microsecond=123900).isoformat().replace("+00:00", "Z"),
-                  "event_type": "web_access",
-                  "source": "ci-smoke",
-                  "source_ip": "198.51.100.10",
-                  "user": "ci_probe",
-                  "status": "success",
-                  "destination_port": 443,
-                  "details": "ci collision event a",
-              },
-              {
-                  "event_id": "ci-coll-b",
-                  "timestamp": base.replace(microsecond=123100).isoformat().replace("+00:00", "Z"),
-                  "event_type": "web_access",
-                  "source": "ci-smoke",
-                  "source_ip": "198.51.100.11",
-                  "user": "ci_probe",
-                  "status": "success",
-                  "destination_port": 443,
-                  "details": "ci collision event b",
-              },
-              {
-                  "event_id": "ci-coll-c",
-                  "timestamp": (base + timedelta(seconds=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-                  "event_type": "web_access",
-                  "source": "ci-smoke",
-                  "source_ip": "198.51.100.12",
-                  "user": "ci_probe",
-                  "status": "success",
-                  "destination_port": 443,
-                  "details": "ci collision event c",
-              },
-          ]
-          for d in docs:
-              es.index(index="zylar-logs", id=d["event_id"], document=d, refresh="wait_for")
-          es.close()
-          print("indexed-ci-collision-events-ok")
+          try:
+              base = datetime.now(UTC).replace(microsecond=0)
+              docs = [
+                  {
+                      "event_id": "ci-coll-a",
+                      "timestamp": base.replace(microsecond=123900).isoformat().replace("+00:00", "Z"),
+                      "event_type": "web_access",
+                      "source": "ci-smoke",
+                      "source_ip": "198.51.100.10",
+                      "user": "ci_probe",
+                      "status": "success",
+                      "destination_port": 443,
+                      "details": "ci collision event a",
+                  },
+                  {
+                      "event_id": "ci-coll-b",
+                      "timestamp": base.replace(microsecond=123100).isoformat().replace("+00:00", "Z"),
+                      "event_type": "web_access",
+                      "source": "ci-smoke",
+                      "source_ip": "198.51.100.11",
+                      "user": "ci_probe",
+                      "status": "success",
+                      "destination_port": 443,
+                      "details": "ci collision event b",
+                  },
+                  {
+                      "event_id": "ci-coll-c",
+                      "timestamp": (base + timedelta(seconds=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                      "event_type": "web_access",
+                      "source": "ci-smoke",
+                      "source_ip": "198.51.100.12",
+                      "user": "ci_probe",
+                      "status": "success",
+                      "destination_port": 443,
+                      "details": "ci collision event c",
+                  },
+              ]
+              actions = [{"_index": "zylar-logs", "_id": d["event_id"], "_source": d} for d in docs]
+              ok_count, errors = bulk(es, actions, refresh="wait_for", raise_on_error=True)
+              assert ok_count == 3 and not errors, f"Unexpected bulk result: ok={ok_count}, errors={errors}"
+
+              search_res = es.search(
+                  index="zylar-logs",
+                  body={
+                      "query": {"ids": {"values": ["ci-coll-a", "ci-coll-b", "ci-coll-c"]}},
+                      "sort": [
+                          {"timestamp": {"order": "asc"}},
+                          {"event_id.keyword": {"order": "asc", "unmapped_type": "keyword"}},
+                      ],
+                      "size": 10,
+                  },
+              )
+              hits = search_res.get("hits", {}).get("hits", [])
+              found_ids = [h["_source"]["event_id"] for h in hits]
+              assert found_ids == ["ci-coll-a", "ci-coll-b", "ci-coll-c"], f"Unexpected searchable order: {found_ids}"
+              assert hits[0]["sort"][0] == hits[1]["sort"][0], f"Expected ms collision sort[0], got {hits[0]['sort']} vs {hits[1]['sort']}"
+              print(f"indexed-and-verified-ci-collision-events-ok ids={found_ids}", flush=True)
+          finally:
+              es.close()
           PY
 
           for i in $(seq 1 25); do
             ING_STATE=$(docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -U postgres -d zylar_ci_smoke -tAc \
               "SELECT status || ':' || events_processed_count || ':' || COALESCE(last_processed_id, 'NONE') FROM public.ingestion_checkpoints WHERE stream_id='elasticsearch-soc-events';" 2>/dev/null || true)
             WK_SUCC=$(docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -U postgres -d zylar_ci_smoke -tAc \
-              "SELECT CASE WHEN last_successful_cycle_at IS NOT NULL THEN 'OK' ELSE 'NULL' END FROM public.worker_instances ORDER BY started_at DESC LIMIT 1;" 2>/dev/null || true)
-            if [ "$ING_STATE" = "IDLE:3:ci-coll-c" ] && [ "$WK_SUCC" = "OK" ]; then
-              echo "worker-live-collision-ingestion-ok state=$ING_STATE cycle=$WK_SUCC"
+              "SELECT status || ':' || CASE WHEN last_successful_cycle_at IS NOT NULL THEN 'OK' ELSE 'NULL' END FROM public.worker_instances ORDER BY started_at DESC LIMIT 1;" 2>/dev/null || true)
+            if [ "$ING_STATE" = "IDLE:3:ci-coll-c" ] && [ "$WK_SUCC" = "ACTIVE:OK" ]; then
+              echo "worker-live-collision-ingestion-ok state=$ING_STATE worker=$WK_SUCC"
               break
             fi
             if [ "$i" -eq 25 ]; then
-              echo "ERROR: Worker failed live collision ingestion check (state=$ING_STATE, cycle=$WK_SUCC)" >&2
+              echo "ERROR: Worker failed live collision ingestion check (state=$ING_STATE, worker=$WK_SUCC)" >&2
               exit 1
             fi
             sleep 2
           done
+
+          # Verify zero worker registration UniqueViolation errors and confirm worker metrics
+          DUP_ERRS=$(docker logs "$PG" 2>&1 | grep -c 'worker_instances_pkey' || true)
+          if [ "$DUP_ERRS" -ne 0 ]; then
+            echo "ERROR: Detected $DUP_ERRS worker_instances_pkey UniqueViolation error(s) in Postgres logs" >&2
+            exit 1
+          fi
+          WK_METRICS=$(docker exec "$WORKER" curl -fsS --max-time 3 http://127.0.0.1:9102/metrics)
+          echo "$WK_METRICS" | grep -q '^zylar_events_processed_total 3$' || {
+            echo "ERROR: Expected zylar_events_processed_total 3 in worker metrics" >&2
+            exit 1
+          }
+          echo "worker-zero-registration-errors-and-metrics-ok"
 
           # Existing-schema upgrade smoke check (0004 -> 0005) on a disposable DB in the same isolated CI Postgres container
           docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -v ON_ERROR_STOP=1 -U postgres -d zylar_ci_smoke \

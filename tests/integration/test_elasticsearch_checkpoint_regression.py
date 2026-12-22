@@ -610,3 +610,71 @@ def test_real_es_transaction_failure_and_lease_fencing_preserved(
     ok_res = contender.poll_and_process_batch()
     assert ok_res.status == "SUCCESS"
     assert ok_res.checkpoint_id == "ev-b"
+
+
+def test_real_es_poison_pill_uses_own_sort_timestamp_never_hybrid_cursor(
+    es_client: Elasticsearch,
+    session_factory,
+    isolated_env: dict[str, Any],
+):
+    """Poison event with integer timestamp at 18:10:00 must not combine with 18:10:05 valid cursor."""
+    index_name = isolated_env["index_name"]
+    stream_id = isolated_env["stream_id"]
+    test_ip = isolated_env["test_ip"]
+    test_user = isolated_env["test_user"]
+    test_settings = isolated_env["settings"]
+
+    t_poison_ms = int(datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    poison_doc = {
+        "timestamp": t_poison_ms,  # Valid ES date (epoch ms), rejected by parse_event_timestamp
+        "event_id": "ev-zz-poison",
+        "event_type": "authentication",
+        "source": "ssh-auth",
+        "source_ip": test_ip,
+        "destination_port": 22,
+        "user": test_user,
+        "status": "failed",
+        "details": "Integer timestamp poison event",
+    }
+    valid_1 = _make_event("ev-01", "2026-12-21T18:10:05.000000Z", source_ip=test_ip, user=test_user)
+    valid_2 = _make_event("ev-02", "2026-12-21T18:10:05.000000Z", source_ip=test_ip, user=test_user)
+    _index_events(es_client, index_name, [poison_doc, valid_1, valid_2])
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(
+            stream_id, default_start_time=datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+        )
+        uow.commit()
+
+    processed: list[str] = []
+
+    def _capture(payload: dict[str, Any]) -> dict[str, Any]:
+        for r in payload["raw_logs"]:
+            processed.append(r["event_id"])
+        return {}
+
+    worker = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-poison-worker",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=_capture,
+        batch_size=2,
+    )
+
+    b1 = worker.poll_and_process_batch()
+    b2 = worker.poll_and_process_batch()
+    b3 = worker.poll_and_process_batch()
+
+    assert b1.status == "SUCCESS"
+    assert b1.dead_letters_count == 1
+    assert b1.events_processed == 1
+    assert b1.checkpoint_id == "ev-01"
+    assert b1.checkpoint_timestamp == datetime(2026, 12, 21, 18, 10, 5, 0, tzinfo=UTC)
+    assert b2.status == "SUCCESS"
+    assert b2.events_processed == 1
+    assert b2.checkpoint_id == "ev-02"
+    assert b3.status == "IDLE"
+    assert processed == ["ev-01", "ev-02"]

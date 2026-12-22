@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, literal, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -1021,7 +1021,14 @@ class WorkerInstanceRepository:
         hostname: str | None = None,
         status: str = "ACTIVE",
     ) -> WorkerInstanceModel:
-        """Registers a new worker instance or refreshes heartbeat on an existing instance."""
+        """Registers a new worker instance or refreshes heartbeat on an existing instance.
+
+        Uses atomic PostgreSQL INSERT ... ON CONFLICT DO UPDATE to eliminate first-registration
+        races while preserving started_at, cycle telemetry, and terminal/degraded status rules:
+        - STOPPED is terminal and cannot be resurrected or mutated by delayed heartbeats.
+        - STOPPING cannot revert to ACTIVE, STARTING, or DEGRADED via heartbeats.
+        - DEGRADED is preserved across routine STARTING/ACTIVE heartbeats (only record_cycle_success recovers).
+        """
         clean_id = worker_instance_id.strip()
         if not clean_id:
             raise ConstraintViolationError("worker_instance_id cannot be blank.")
@@ -1041,9 +1048,79 @@ class WorkerInstanceRepository:
             )
 
         now = datetime.now(UTC)
-        worker = self._session.get(WorkerInstanceModel, clean_id)
-        if worker is None:
-            worker = WorkerInstanceModel(
+
+        bind = None
+        try:
+            bind = self._session.get_bind()
+        except Exception:
+            pass
+        is_pg = (
+            bind is not None
+            and getattr(bind, "dialect", None) is not None
+            and bind.dialect.name == "postgresql"
+        )
+
+        if is_pg:
+            next_status_expr = case(
+                (WorkerInstanceModel.status == "STOPPED", WorkerInstanceModel.status),
+                (
+                    WorkerInstanceModel.status == "STOPPING",
+                    literal("STOPPED") if clean_status == "STOPPED" else WorkerInstanceModel.status,
+                ),
+                (
+                    WorkerInstanceModel.status == "DEGRADED",
+                    literal(clean_status)
+                    if clean_status in ("STOPPING", "STOPPED", "DEGRADED")
+                    else WorkerInstanceModel.status,
+                ),
+                (
+                    (WorkerInstanceModel.status == "ACTIVE") & (literal(clean_status) == "STARTING"),
+                    WorkerInstanceModel.status,
+                ),
+                else_=literal(clean_status),
+            )
+            stmt = (
+                pg_insert(WorkerInstanceModel)
+                .values(
+                    worker_instance_id=clean_id,
+                    worker_name=clean_name,
+                    hostname=clean_host,
+                    started_at=now,
+                    last_heartbeat_at=now,
+                    status=clean_status,
+                )
+                .on_conflict_do_update(
+                    index_elements=[WorkerInstanceModel.worker_instance_id],
+                    set_={
+                        "worker_name": case(
+                            (WorkerInstanceModel.status == "STOPPED", WorkerInstanceModel.worker_name),
+                            else_=literal(clean_name),
+                        ),
+                        "hostname": case(
+                            (WorkerInstanceModel.status == "STOPPED", WorkerInstanceModel.hostname),
+                            else_=literal(clean_host),
+                        ),
+                        "last_heartbeat_at": case(
+                            (
+                                WorkerInstanceModel.status == "STOPPED",
+                                WorkerInstanceModel.last_heartbeat_at,
+                            ),
+                            else_=literal(now),
+                        ),
+                        "status": next_status_expr,
+                    },
+                )
+                .returning(WorkerInstanceModel)
+            )
+            worker = self._session.execute(
+                stmt, execution_options={"populate_existing": True}
+            ).scalar_one()
+            self._session.flush()
+            return worker
+
+        worker_row = self._session.get(WorkerInstanceModel, clean_id)
+        if worker_row is None:
+            worker_row = WorkerInstanceModel(
                 worker_instance_id=clean_id,
                 worker_name=clean_name,
                 hostname=clean_host,
@@ -1051,43 +1128,59 @@ class WorkerInstanceRepository:
                 last_heartbeat_at=now,
                 status=clean_status,
             )
-            self._session.add(worker)
-        else:
-            worker.worker_name = clean_name
-            worker.hostname = clean_host
-            worker.last_heartbeat_at = now
-            if worker.status != "STOPPED" or clean_status != "STOPPED":
-                worker.status = clean_status
+            self._session.add(worker_row)
+        elif worker_row.status != "STOPPED":
+            worker_row.worker_name = clean_name
+            worker_row.hostname = clean_host
+            worker_row.last_heartbeat_at = now
+            if worker_row.status == "STOPPING":
+                if clean_status == "STOPPED":
+                    worker_row.status = "STOPPED"
+            elif worker_row.status == "DEGRADED":
+                if clean_status in ("STOPPING", "STOPPED", "DEGRADED"):
+                    worker_row.status = clean_status
+            elif worker_row.status == "ACTIVE" and clean_status == "STARTING":
+                pass
+            else:
+                worker_row.status = clean_status
 
         self._session.flush()
-        return worker
+        return worker_row
 
     def record_cycle_success(self, worker_instance_id: str, processed_count: int = 0) -> None:
-        """Updates last_successful_cycle_at, refreshes heartbeat, and resets error status."""
+        """Updates last_successful_cycle_at, refreshes heartbeat, and recovers DEGRADED -> ACTIVE."""
         worker = self.get(worker_instance_id)
         if worker is None:
             raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
 
+        if worker.status == "STOPPED":
+            return
+
         now = datetime.now(UTC)
         worker.last_heartbeat_at = now
         worker.last_successful_cycle_at = now
-        worker.status = "ACTIVE"
         worker.last_error_code = None
+        if worker.status != "STOPPING":
+            worker.status = "ACTIVE"
         self._session.flush()
 
     record_successful_cycle = record_cycle_success
 
     def record_cycle_failure(self, worker_instance_id: str, error_code: str) -> None:
-        """Updates last_failed_cycle_at, sets DEGRADED status, and records last_error_code."""
+        """Updates last_failed_cycle_at, sets DEGRADED status (unless draining/stopped), and records last_error_code."""
         worker = self.get(worker_instance_id)
         if worker is None:
             raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
 
+        if worker.status == "STOPPED":
+            return
+
         now = datetime.now(UTC)
         worker.last_heartbeat_at = now
         worker.last_failed_cycle_at = now
-        worker.status = "DEGRADED"
         worker.last_error_code = error_code[:64] if error_code else "UNKNOWN_ERROR"
+        if worker.status != "STOPPING":
+            worker.status = "DEGRADED"
         self._session.flush()
 
     def record_shutdown(self, worker_instance_id: str) -> None:

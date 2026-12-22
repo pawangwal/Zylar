@@ -268,3 +268,59 @@ def test_unit_of_work_manages_users_and_workers(in_memory_db):
     with uow:
         assert uow.users.get_by_id(user_id) is not None
         assert uow.workers.get("uow-worker") is not None
+
+
+def test_worker_heartbeat_does_not_conceal_degraded_or_resurrect_stopped(in_memory_db):
+    session = in_memory_db()
+    repo = WorkerInstanceRepository(session)
+
+    # 1. Register and fail cycle -> DEGRADED
+    w = repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="ACTIVE")
+    started_at = w.started_at
+    repo.record_cycle_failure("worker-lc", "PERMANENT_FAILURE")
+    session.commit()
+
+    # Routine ACTIVE / STARTING heartbeats must NOT conceal DEGRADED or overwrite started_at
+    repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="ACTIVE")
+    repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="STARTING")
+    session.commit()
+    w = repo.get("worker-lc")
+    assert w is not None
+    assert w.status == "DEGRADED"
+    assert w.last_error_code == "PERMANENT_FAILURE"
+    assert w.started_at.replace(tzinfo=None) == started_at.replace(tzinfo=None)
+
+    # 2. Successful cycle recovers DEGRADED -> ACTIVE and clears error code
+    repo.record_cycle_success("worker-lc", processed_count=2)
+    session.commit()
+    w = repo.get("worker-lc")
+    assert w is not None
+    assert w.status == "ACTIVE"
+    assert w.last_error_code is None
+    assert w.last_successful_cycle_at is not None
+
+    # 3. STOPPING cannot revert to ACTIVE or DEGRADED via heartbeat or in-flight cycle
+    repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="STOPPING")
+    repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="ACTIVE")
+    repo.record_cycle_success("worker-lc", processed_count=1)
+    repo.record_cycle_failure("worker-lc", "LATE_ERR")
+    session.commit()
+    w = repo.get("worker-lc")
+    assert w is not None
+    assert w.status == "STOPPING"
+
+    # 4. STOPPED is terminal: delayed heartbeats or cycle callbacks cannot resurrect it
+    repo.record_shutdown("worker-lc")
+    session.commit()
+    stopped_hb = repo.get("worker-lc").last_heartbeat_at  # type: ignore[union-attr]
+
+    repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="ACTIVE")
+    repo.register_or_heartbeat("worker-lc", "ingestion-worker", "host-1", status="STOPPING")
+    repo.record_cycle_success("worker-lc", processed_count=1)
+    repo.record_cycle_failure("worker-lc", "AFTER_STOP")
+    session.commit()
+    w = repo.get("worker-lc")
+    assert w is not None
+    assert w.status == "STOPPED"
+    assert w.last_heartbeat_at == stopped_hb
+    session.close()

@@ -119,10 +119,11 @@ class IngestionRunner:
             self.worker_instance_id,
         )
         self._is_draining = True
+        self._stop_event.set()
 
     def _heartbeat_tick(self) -> None:
         """Emits a single heartbeat to PostgreSQL worker_instances with independent session."""
-        if self._session_factory is None:
+        if self._session_factory is None or self._stop_heartbeat_event.is_set():
             return
         status = "STOPPING" if self._is_draining else "ACTIVE"
         try:
@@ -146,8 +147,10 @@ class IngestionRunner:
     def _heartbeat_loop(self) -> None:
         """Continuous background loop emitting periodic heartbeats."""
         while not self._stop_heartbeat_event.is_set() and not self._stop_event.is_set():
-            self._heartbeat_tick()
             self._stop_heartbeat_event.wait(self._heartbeat_interval)
+            if self._stop_heartbeat_event.is_set() or self._stop_event.is_set():
+                break
+            self._heartbeat_tick()
 
     def start_heartbeat(self) -> None:
         """Starts the dedicated background heartbeat thread."""
@@ -357,8 +360,8 @@ class IngestionRunner:
             self.worker_instance_id,
         )
         self.start_metrics_server()
-        self.start_heartbeat()
         self._heartbeat_tick()
+        self.start_heartbeat()
 
         try:
             while self.should_continue_polling():

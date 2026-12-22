@@ -60,6 +60,27 @@ def _extract_sort_id(hit: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_sort_ts(hit: dict[str, Any], *, event_id: str) -> datetime | None:
+    """Extracts a validated UTC millisecond timestamp from Elasticsearch `hit['sort'][0]`, if present."""
+    hit_sort = hit.get("sort")
+    if not isinstance(hit_sort, list) or len(hit_sort) < 1 or hit_sort[0] is None:
+        return None
+    raw_sort_ts = hit_sort[0]
+    if isinstance(raw_sort_ts, (int, float)) and not isinstance(raw_sort_ts, bool):
+        if math.isfinite(raw_sort_ts):
+            ms = int(raw_sort_ts)
+            if _MIN_VALID_EPOCH_MS <= ms <= _MAX_VALID_EPOCH_MS:
+                return _EPOCH_UTC + timedelta(milliseconds=ms)
+    elif isinstance(raw_sort_ts, str) and raw_sort_ts.strip():
+        try:
+            return normalize_cursor_timestamp(
+                parse_event_timestamp(raw_sort_ts, event_id=event_id)
+            )
+        except Exception:
+            return None
+    return None
+
+
 def _extract_hit_cursor(
     hit: dict[str, Any],
     *,
@@ -67,28 +88,10 @@ def _extract_hit_cursor(
     default_id: str,
 ) -> tuple[datetime, str]:
     """Derives the normalized (timestamp, id) cursor for a valid hit, preferring ES sort values."""
-    hit_sort = hit.get("sort")
     cursor_id = _extract_sort_id(hit) or default_id
-    cursor_ts: datetime | None = None
-
-    if isinstance(hit_sort, list) and len(hit_sort) >= 1 and hit_sort[0] is not None:
-        raw_sort_ts = hit_sort[0]
-        if isinstance(raw_sort_ts, (int, float)) and not isinstance(raw_sort_ts, bool):
-            if math.isfinite(raw_sort_ts):
-                ms = int(raw_sort_ts)
-                if _MIN_VALID_EPOCH_MS <= ms <= _MAX_VALID_EPOCH_MS:
-                    cursor_ts = _EPOCH_UTC + timedelta(milliseconds=ms)
-        elif isinstance(raw_sort_ts, str) and raw_sort_ts.strip():
-            try:
-                cursor_ts = normalize_cursor_timestamp(
-                    parse_event_timestamp(raw_sort_ts, event_id=cursor_id)
-                )
-            except Exception:
-                cursor_ts = None
-
+    cursor_ts = _extract_sort_ts(hit, event_id=cursor_id)
     if cursor_ts is None:
         cursor_ts = normalize_cursor_timestamp(parsed_ts)
-
     return cursor_ts, cursor_id
 
 
@@ -354,8 +357,16 @@ class CheckpointedIngestionWorker:
                     }
                 )
                 cursor_id = es_sort_id or doc_id
-                # Advance cursor tie-breaker past unparseable source
-                if latest_event_id is None or cursor_id > latest_event_id:
+                sort_ts = _extract_sort_ts(hit, event_id=cursor_id)
+                if sort_ts is not None:
+                    if sort_ts > latest_event_ts or (
+                        sort_ts == latest_event_ts
+                        and (latest_event_id is None or cursor_id > latest_event_id)
+                    ):
+                        latest_event_ts = sort_ts
+                        latest_event_id = cursor_id
+                elif not valid_records and (latest_event_id is None or cursor_id > latest_event_id):
+                    # Pure poison batch without ES sort timestamp: advance tie-breaker at watermark_ts
                     latest_event_id = cursor_id
                 continue
 
@@ -372,8 +383,16 @@ class CheckpointedIngestionWorker:
                         "error_details": str(exc),
                     }
                 )
-                # Advance cursor past malformed event without fabricating timestamp
-                if latest_event_id is None or cursor_id > latest_event_id:
+                sort_ts = _extract_sort_ts(hit, event_id=cursor_id)
+                if sort_ts is not None:
+                    if sort_ts > latest_event_ts or (
+                        sort_ts == latest_event_ts
+                        and (latest_event_id is None or cursor_id > latest_event_id)
+                    ):
+                        latest_event_ts = sort_ts
+                        latest_event_id = cursor_id
+                elif not valid_records and (latest_event_id is None or cursor_id > latest_event_id):
+                    # Pure poison batch without ES sort timestamp: advance tie-breaker at watermark_ts
                     latest_event_id = cursor_id
                 continue
 
