@@ -826,3 +826,150 @@ def test_worker_default_es_client_uses_settings_kwargs():
         assert client == mock_es_cls.return_value
 
 
+def test_normalize_cursor_timestamp_aligns_to_utc_milliseconds():
+    from datetime import timezone
+
+    from zylar.ingestion.engine import normalize_cursor_timestamp
+
+    aware_utc = datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC)
+    assert normalize_cursor_timestamp(aware_utc) == datetime(
+        2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC
+    )
+
+    naive = datetime(2026, 12, 21, 18, 10, 0, 999999)
+    assert normalize_cursor_timestamp(naive) == datetime(
+        2026, 12, 21, 18, 10, 0, 999000, tzinfo=UTC
+    )
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    non_utc = datetime(2026, 12, 21, 23, 40, 0, 456789, tzinfo=ist)
+    assert normalize_cursor_timestamp(non_utc) == datetime(
+        2026, 12, 21, 18, 10, 0, 456000, tzinfo=UTC
+    )
+
+
+def test_worker_normalizes_microsecond_checkpoint_across_query_and_comparison(mock_uow_ctx):
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    # Legacy microsecond checkpoint: 18:10:00.123900, id="ev-a"
+    micro_watermark = datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC)
+    expected_ms_watermark = datetime(2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=micro_watermark,
+        last_processed_id="ev-a",
+        lease_generation=1,
+    )
+
+    es_epoch_ms = int(expected_ms_watermark.timestamp() * 1000)
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "es-doc-a",
+                    "_source": {
+                        "event_id": "ev-a",
+                        "timestamp": "2026-12-21T18:10:00.123900Z",
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.10",
+                    },
+                    "sort": [es_epoch_ms, "ev-a"],
+                },
+                {
+                    "_id": "es-doc-b",
+                    "_source": {
+                        "event_id": "ev-b",
+                        "timestamp": "2026-12-21T18:10:00.123100Z",
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.10",
+                    },
+                    "sort": [es_epoch_ms, "ev-b"],
+                },
+            ]
+        }
+    }
+
+    captured_batches: list[list[dict]] = []
+
+    def _invoker(payload: dict) -> dict:
+        captured_batches.append(payload["raw_logs"])
+        return {}
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=_invoker,
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.events_processed == 1
+    assert result.checkpoint_id == "ev-b"
+    assert result.checkpoint_timestamp == expected_ms_watermark
+
+    # Verify ES query used normalized millisecond cursor in both range and search_after
+    _, kwargs = mock_es.search.call_args
+    body = kwargs["body"]
+    assert body["query"]["range"]["timestamp"]["gte"] == expected_ms_watermark.isoformat()
+    assert body["search_after"] == [expected_ms_watermark.isoformat(), "ev-a"]
+
+    # Verify original microsecond precision preserved in downstream payload
+    assert len(captured_batches) == 1
+    assert captured_batches[0][0]["event_id"] == "ev-b"
+    assert captured_batches[0][0]["timestamp"] == "2026-12-21T18:10:00.123100Z"
+
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_called_once_with(
+        stream_id="test-stream",
+        new_timestamp=expected_ms_watermark,
+        last_id="ev-b",
+        processed_count=1,
+        worker_id="test-worker",
+        lease_generation=1,
+        lease_seconds=60,
+    )
+
+
+def test_worker_ignores_out_of_range_sort_sentinel_and_uses_normalized_source_ts(mock_uow_ctx):
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    watermark = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=watermark,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-sentinel",
+                    "_source": {
+                        "event_id": "ev-sentinel",
+                        "timestamp": "2026-12-21T18:10:00.456789Z",
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.11",
+                    },
+                    "sort": [9223372036854775807, "ev-sentinel"],
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=lambda payload: {},
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.checkpoint_timestamp == datetime(2026, 12, 21, 18, 10, 0, 456000, tzinfo=UTC)
+    assert result.checkpoint_id == "ev-sentinel"
+
+

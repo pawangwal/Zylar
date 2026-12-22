@@ -18,13 +18,11 @@ es = Elasticsearch(**settings.elasticsearch_client_kwargs)
 
 
 def setup_index():
-    """Create the index if it doesn't exist."""
-    try:
-        es.indices.create(index=INDEX_NAME)
-        print(f"Created index: {INDEX_NAME}")
-    except Exception:
-        # Index already exists or error
-        pass
+    """Verify the pre-provisioned Zylar index exists with valid mappings."""
+    from zylar.ingestion.elasticsearch_index import ensure_elasticsearch_index
+
+    status = ensure_elasticsearch_index(es, INDEX_NAME, verify_only=True)
+    print(f"Verified index: {INDEX_NAME} ({status})")
 
 
 def generate_log(

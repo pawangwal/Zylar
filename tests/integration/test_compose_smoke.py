@@ -38,6 +38,14 @@ def test_compose_config_validates_cleanly():
     assert grant_roles["depends_on"]["migration"].get("condition") == "service_completed_successfully"
     assert "--grants-only" in grant_roles["command"]
 
+    # Explicit Elasticsearch initialization/verification one-shot contract
+    assert "init-elasticsearch" in services, "compose must define init-elasticsearch service"
+    init_es = services["init-elasticsearch"]
+    assert str(init_es.get("restart", "")).lower() in ("no", "never")
+    assert init_es["depends_on"]["elasticsearch"].get("condition") == "service_healthy"
+    assert "--verify-only" in init_es["command"]
+    assert "--allow-create" not in init_es["command"]
+
     # Auth signing key, probes, ES auth healthcheck, dedicated Kibana secret, shared reports volume
     api_env = services["api"]["environment"]
     assert "ZYLAR_AUTH_SIGNING_KEY" in api_env

@@ -45,6 +45,7 @@ from zylar.persistence.database import (
     get_database_manager,
     get_session,
 )
+from zylar.persistence.exceptions import IdempotencyConflictError
 from zylar.persistence.repositories import OffenderHistoryRepository
 from zylar.persistence.unit_of_work import UnitOfWork
 
@@ -589,6 +590,19 @@ async def run_workflow(
             "risk_category": final_state.get("risk_category"),
             "mitigation_plan": final_state.get("mitigation_plan"),
         }
+    except IdempotencyConflictError as exc:
+        duration_sec = (datetime.now(UTC) - t0).total_seconds()
+        collector.record_workflow_execution("failed", duration_sec)
+        corr_id = getattr(request.state, "correlation_id", "unknown")
+        logger.warning(
+            "Workflow idempotency conflict [%s]: %s",
+            corr_id,
+            sanitize_audit_details(str(exc)),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The workflow conflicts with an existing request.",
+        ) from exc
     except Exception as exc:
         duration_sec = (datetime.now(UTC) - t0).total_seconds()
         collector.record_workflow_execution("failed", duration_sec)

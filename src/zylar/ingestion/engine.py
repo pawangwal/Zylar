@@ -8,6 +8,7 @@ and atomic single-transaction persistence in PostgreSQL.
 from __future__ import annotations
 
 import logging
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -32,6 +33,63 @@ from zylar.persistence.exceptions import StaleLeaseError
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-IngestionEngine")
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_MIN_VALID_EPOCH_MS = -62135596800000
+_MAX_VALID_EPOCH_MS = 253402300799999
+
+
+def normalize_cursor_timestamp(timestamp: datetime) -> datetime:
+    """Normalizes a cursor timestamp to UTC with millisecond precision matching ES `date`."""
+    if timestamp.tzinfo is None or timestamp.tzinfo.utcoffset(timestamp) is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    else:
+        timestamp = timestamp.astimezone(UTC)
+    return timestamp.replace(microsecond=(timestamp.microsecond // 1000) * 1000)
+
+
+def _extract_sort_id(hit: dict[str, Any]) -> str | None:
+    hit_sort = hit.get("sort")
+    if (
+        isinstance(hit_sort, list)
+        and len(hit_sort) > 1
+        and hit_sort[1] is not None
+        and str(hit_sort[1]).strip()
+    ):
+        return str(hit_sort[1])
+    return None
+
+
+def _extract_hit_cursor(
+    hit: dict[str, Any],
+    *,
+    parsed_ts: datetime,
+    default_id: str,
+) -> tuple[datetime, str]:
+    """Derives the normalized (timestamp, id) cursor for a valid hit, preferring ES sort values."""
+    hit_sort = hit.get("sort")
+    cursor_id = _extract_sort_id(hit) or default_id
+    cursor_ts: datetime | None = None
+
+    if isinstance(hit_sort, list) and len(hit_sort) >= 1 and hit_sort[0] is not None:
+        raw_sort_ts = hit_sort[0]
+        if isinstance(raw_sort_ts, (int, float)) and not isinstance(raw_sort_ts, bool):
+            if math.isfinite(raw_sort_ts):
+                ms = int(raw_sort_ts)
+                if _MIN_VALID_EPOCH_MS <= ms <= _MAX_VALID_EPOCH_MS:
+                    cursor_ts = _EPOCH_UTC + timedelta(milliseconds=ms)
+        elif isinstance(raw_sort_ts, str) and raw_sort_ts.strip():
+            try:
+                cursor_ts = normalize_cursor_timestamp(
+                    parse_event_timestamp(raw_sort_ts, event_id=cursor_id)
+                )
+            except Exception:
+                cursor_ts = None
+
+    if cursor_ts is None:
+        cursor_ts = normalize_cursor_timestamp(parsed_ts)
+
+    return cursor_ts, cursor_id
 
 
 @dataclass(frozen=True)
@@ -170,19 +228,18 @@ class CheckpointedIngestionWorker:
                 events_processed=0,
             )
 
-        # 2. Read current committed checkpoint
+        # 2. Read current committed checkpoint and align cursor to ES millisecond granularity
         with UnitOfWork(self._session_factory) as uow:
             assert uow.checkpoints is not None
             cp = uow.checkpoints.get(self.stream_id)
             if cp is None:
-                watermark_ts = datetime.now(UTC) - timedelta(minutes=15)
+                raw_watermark_ts = datetime.now(UTC) - timedelta(minutes=15)
                 watermark_id = None
             else:
-                watermark_ts = cp.last_processed_timestamp
+                raw_watermark_ts = cp.last_processed_timestamp
                 watermark_id = cp.last_processed_id
 
-        if watermark_ts.tzinfo is None:
-            watermark_ts = watermark_ts.replace(tzinfo=UTC)
+        watermark_ts = normalize_cursor_timestamp(raw_watermark_ts)
 
         # 3. Query Elasticsearch with stable ascending order and search_after cursor
         es = self._get_es_client()
@@ -236,13 +293,6 @@ class CheckpointedIngestionWorker:
             doc_id = str(hit.get("_id", ""))
             src = hit.get("_source") or {}
             event_id = str(src.get("event_id") or doc_id) if isinstance(src, dict) else doc_id
-            hit_sort = hit.get("sort")
-            es_sort_id = (
-                str(hit_sort[1])
-                if isinstance(hit_sort, list) and len(hit_sort) > 1 and hit_sort[1] is not None and str(hit_sort[1]).strip()
-                else None
-            )
-            cursor_id = es_sort_id or event_id
             raw_ts = src.get("timestamp") if isinstance(src, dict) else None
 
             try:
@@ -252,10 +302,14 @@ class CheckpointedIngestionWorker:
                 eligible_hits.append(hit)
                 continue
 
+            cursor_ts, cursor_id = _extract_hit_cursor(
+                hit, parsed_ts=event_ts, default_id=event_id
+            )
+
             # Defensive tie-breaker skip for records already committed in previous batches
-            if event_ts < watermark_ts:
+            if cursor_ts < watermark_ts:
                 continue
-            if event_ts == watermark_ts and watermark_id is not None and cursor_id <= watermark_id:
+            if cursor_ts == watermark_ts and watermark_id is not None and cursor_id <= watermark_id:
                 continue
 
             eligible_hits.append(hit)
@@ -288,12 +342,7 @@ class CheckpointedIngestionWorker:
         for hit in eligible_hits:
             doc_id = str(hit.get("_id", ""))
             src = hit.get("_source")
-            hit_sort = hit.get("sort")
-            es_sort_id = (
-                str(hit_sort[1])
-                if isinstance(hit_sort, list) and len(hit_sort) > 1 and hit_sort[1] is not None and str(hit_sort[1]).strip()
-                else None
-            )
+            es_sort_id = _extract_sort_id(hit)
 
             if not isinstance(src, dict):
                 dead_letters.append(
@@ -328,7 +377,7 @@ class CheckpointedIngestionWorker:
                     latest_event_id = cursor_id
                 continue
 
-            # Ensure event carries deterministic ID
+            # Preserve full-precision original event timestamp in record for downstream incidents/reports
             record = dict(src)
             if "_id" not in record:
                 record["_id"] = doc_id
@@ -337,11 +386,14 @@ class CheckpointedIngestionWorker:
 
             valid_records.append(record)
 
-            if parsed_ts > latest_event_ts or (
-                parsed_ts == latest_event_ts
+            cursor_ts, cursor_id = _extract_hit_cursor(
+                hit, parsed_ts=parsed_ts, default_id=event_id
+            )
+            if cursor_ts > latest_event_ts or (
+                cursor_ts == latest_event_ts
                 and (latest_event_id is None or cursor_id > latest_event_id)
             ):
-                latest_event_ts = parsed_ts
+                latest_event_ts = cursor_ts
                 latest_event_id = cursor_id
 
         # 6. If all hits were poisoned (no valid records), advance checkpoint and quarantine in one transaction

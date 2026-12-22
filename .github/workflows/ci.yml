@@ -27,6 +27,24 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.17.2
+        env:
+          node.name: zylar-ci-quality-es
+          cluster.name: zylar-ci-quality-cluster
+          discovery.type: single-node
+          xpack.security.enabled: "true"
+          xpack.security.http.ssl.enabled: "false"
+          xpack.security.transport.ssl.enabled: "false"
+          ELASTIC_PASSWORD: ci_ephemeral_es_password_123
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd "sh -c 'printf \"user = \\\"elastic:ci_ephemeral_es_password_123\\\"\\n\" | curl -fsS --max-time 3 --config - http://127.0.0.1:9200/_cluster/health >/dev/null'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
 
     env:
       ZYLAR_ENVIRONMENT: test
@@ -78,6 +96,7 @@ jobs:
           if len(pg_lines) != len(set(pg_lines)):
               raise SystemExit("ERROR: Duplicate node IDs detected in -m postgres collection.")
           required_files = {
+              "tests/integration/test_elasticsearch_checkpoint_regression.py",
               "tests/integration/test_ingestion_checkpointing.py",
               "tests/integration/test_persistence_lifecycle.py",
               "tests/integration/test_postgres_checkpoints.py",
@@ -133,6 +152,17 @@ jobs:
           --junitxml="$RUNNER_TEMP/pg-isolated.xml"
           tests/integration/test_postgres_role_privileges.py
           tests/integration/test_postgres_migrations.py
+      - name: Run mandatory real Elasticsearch and PostgreSQL checkpoint regression tests
+        timeout-minutes: 10
+        env:
+          ZYLAR_REQUIRE_ELASTICSEARCH: "1"
+          ZYLAR_ELASTICSEARCH_URL: http://127.0.0.1:9200
+          ZYLAR_ELASTICSEARCH_USERNAME: elastic
+          ZYLAR_ELASTICSEARCH_PASSWORD: ci_ephemeral_es_password_123
+        run: >-
+          .venv/bin/pytest -m postgres -rs
+          --junitxml="$RUNNER_TEMP/es-pg-regression.xml"
+          tests/integration/test_elasticsearch_checkpoint_regression.py
       - name: Run remaining full test suite against CI PostgreSQL (no duplicate ephemeral runs)
         timeout-minutes: 10
         run: >-
@@ -140,6 +170,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/full-suite.xml"
           --ignore=tests/integration/test_postgres_role_privileges.py
           --ignore=tests/integration/test_postgres_migrations.py
+          --ignore=tests/integration/test_elasticsearch_checkpoint_regression.py
       - name: Enforce exact mandatory PostgreSQL test identity reconciliation and publish counts
         if: ${{ !cancelled() }}
         run: |
@@ -190,6 +221,7 @@ jobs:
           ]
           for label, p in [
               ("pg-isolated.xml", tmp / "pg-isolated.xml"),
+              ("es-pg-regression.xml", tmp / "es-pg-regression.xml"),
               ("full-suite.xml", tmp / "full-suite.xml"),
           ]:
               if not p.is_file():
@@ -287,6 +319,7 @@ jobs:
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/pg-isolated.xml
+            ${{ runner.temp }}/es-pg-regression.xml
             ${{ runner.temp }}/full-suite.xml
             ${{ runner.temp }}/full-collected.txt
             ${{ runner.temp }}/full-collected-nodeids.txt
@@ -312,7 +345,7 @@ jobs:
           "$RUNNER_TEMP/wheel-venv/bin/python" -c "
           import importlib, pathlib, sys
           assert sys.version_info[:2] == (3, 13)
-          for mod in ('api.main', 'agents.classifier_agent', 'agents.mitigation_agent', 'agents.report_agent', 'orchestrator.workflow_graph', 'dashboard.app', 'log_generator', 'zylar.ingestion.runner'):
+          for mod in ('api.main', 'agents.classifier_agent', 'agents.mitigation_agent', 'agents.report_agent', 'orchestrator.workflow_graph', 'dashboard.app', 'log_generator', 'log_generator.simulate_attacks', 'zylar.ingestion.elasticsearch_index', 'zylar.ingestion.runner'):
               importlib.import_module(mod)
           from agents.report_agent import get_reports_dir
           rdir = get_reports_dir()
@@ -385,8 +418,8 @@ jobs:
           from pip._vendor.packaging.requirements import InvalidRequirement, Requirement
           assert sys.version_info[:2] == (3, 13), sys.version
           mods = {
-              'api': ('api.main', 'agents.classifier_agent', 'agents.mitigation_agent', 'agents.report_agent', 'orchestrator.workflow_graph'),
-              'worker': ('agents.report_agent', 'orchestrator.workflow_graph', 'log_generator', 'zylar.ingestion.runner'),
+              'api': ('api.main', 'agents.classifier_agent', 'agents.mitigation_agent', 'agents.report_agent', 'orchestrator.workflow_graph', 'zylar.ingestion.elasticsearch_index'),
+              'worker': ('agents.report_agent', 'orchestrator.workflow_graph', 'log_generator', 'log_generator.simulate_attacks', 'zylar.ingestion.elasticsearch_index', 'zylar.ingestion.runner'),
               'dashboard': ('dashboard.app',),
           }[os.environ['CHECK_SVC']]
           for m in mods:
@@ -534,6 +567,29 @@ jobs:
             -e "ZYLAR_BOOTSTRAP_ADMIN_PASSWORD=${ADMIN_PW}" \
             zylar-ci-api:smoke python scripts/bootstrap_admin.py --expected-user zylar_migration --require-non-superuser
 
+          # Provision and verify Elasticsearch index before starting API and worker
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
+            -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
+            -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
+            zylar-ci-api:smoke python scripts/setup_elasticsearch_index.py --allow-create
+
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
+            -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
+            -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
+            zylar-ci-api:smoke python scripts/setup_elasticsearch_index.py --verify-only
+
+          # Verify worker image simulator index check works without top-level scripts/
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ENVIRONMENT=test \
+            -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
+            -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
+            -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
+            zylar-ci-worker:smoke python -c "from log_generator.simulate_attacks import setup_index; setup_index()"
+
           docker run -d --name "$API" --network "$NET" --network-alias api \
             -e ZYLAR_ENVIRONMENT=test \
             -e "ZYLAR_DATABASE_URL=postgresql+psycopg://zylar_app:${APP_PW}@postgres:5432/zylar_ci_smoke" \
@@ -592,6 +648,96 @@ jobs:
             fi
             if [ "$i" -eq 30 ]; then
               echo "ERROR: Dashboard /_stcore/health failed after 60s" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # Verify worker completes at least one real empty-index polling cycle (lease_generation >= 1, IDLE, ACTIVE)
+          for i in $(seq 1 25); do
+            CP_STATE=$(docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -U postgres -d zylar_ci_smoke -tAc \
+              "SELECT status || ':' || retry_count || ':' || CASE WHEN lease_generation >= 1 THEN 'GE1' ELSE '0' END || ':' || COALESCE(lease_owner, 'NONE') FROM public.ingestion_checkpoints WHERE stream_id='elasticsearch-soc-events';" 2>/dev/null || true)
+            WK_STATE=$(docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -U postgres -d zylar_ci_smoke -tAc \
+              "SELECT status || ':' || COALESCE(last_error_code, 'NONE') FROM public.worker_instances ORDER BY started_at DESC LIMIT 1;" 2>/dev/null || true)
+            ES_POLL_LOG=$(docker logs "$WORKER" 2>&1 | grep -c '/zylar-logs/_search \[status:200' || true)
+            if [ "$CP_STATE" = "IDLE:0:GE1:NONE" ] && [ "$WK_STATE" = "ACTIVE:NONE" ] && [ "$ES_POLL_LOG" -ge 1 ]; then
+              echo "worker-empty-index-poll-cycle-ok cp=$CP_STATE worker=$WK_STATE es_polls=$ES_POLL_LOG"
+              break
+            fi
+            if [ "$i" -eq 25 ]; then
+              echo "ERROR: Worker failed empty-index polling cycle check (cp=$CP_STATE, worker=$WK_STATE, es_polls=$ES_POLL_LOG)" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # Live containerized timestamp-collision ingestion smoke check (3 events across same ms + next sec)
+          docker run --rm --network "$NET" \
+            -e ZYLAR_ELASTICSEARCH_URL=http://elasticsearch:9200 \
+            -e ZYLAR_ELASTICSEARCH_USERNAME=elastic \
+            -e "ZYLAR_ELASTICSEARCH_PASSWORD=${ES_PW}" \
+            zylar-ci-worker:smoke python - <<'PY'
+          import os
+          from datetime import UTC, datetime, timedelta
+          from elasticsearch import Elasticsearch
+
+          es = Elasticsearch(
+              hosts=[os.environ["ZYLAR_ELASTICSEARCH_URL"]],
+              basic_auth=(os.environ["ZYLAR_ELASTICSEARCH_USERNAME"], os.environ["ZYLAR_ELASTICSEARCH_PASSWORD"]),
+          )
+          base = datetime.now(UTC).replace(microsecond=0)
+          docs = [
+              {
+                  "event_id": "ci-coll-a",
+                  "timestamp": base.replace(microsecond=123900).isoformat().replace("+00:00", "Z"),
+                  "event_type": "web_access",
+                  "source": "ci-smoke",
+                  "source_ip": "198.51.100.10",
+                  "user": "ci_probe",
+                  "status": "success",
+                  "destination_port": 443,
+                  "details": "ci collision event a",
+              },
+              {
+                  "event_id": "ci-coll-b",
+                  "timestamp": base.replace(microsecond=123100).isoformat().replace("+00:00", "Z"),
+                  "event_type": "web_access",
+                  "source": "ci-smoke",
+                  "source_ip": "198.51.100.11",
+                  "user": "ci_probe",
+                  "status": "success",
+                  "destination_port": 443,
+                  "details": "ci collision event b",
+              },
+              {
+                  "event_id": "ci-coll-c",
+                  "timestamp": (base + timedelta(seconds=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                  "event_type": "web_access",
+                  "source": "ci-smoke",
+                  "source_ip": "198.51.100.12",
+                  "user": "ci_probe",
+                  "status": "success",
+                  "destination_port": 443,
+                  "details": "ci collision event c",
+              },
+          ]
+          for d in docs:
+              es.index(index="zylar-logs", id=d["event_id"], document=d, refresh="wait_for")
+          es.close()
+          print("indexed-ci-collision-events-ok")
+          PY
+
+          for i in $(seq 1 25); do
+            ING_STATE=$(docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -U postgres -d zylar_ci_smoke -tAc \
+              "SELECT status || ':' || events_processed_count || ':' || COALESCE(last_processed_id, 'NONE') FROM public.ingestion_checkpoints WHERE stream_id='elasticsearch-soc-events';" 2>/dev/null || true)
+            WK_SUCC=$(docker exec -e "PGPASSWORD=${PG_PW}" "$PG" psql -U postgres -d zylar_ci_smoke -tAc \
+              "SELECT CASE WHEN last_successful_cycle_at IS NOT NULL THEN 'OK' ELSE 'NULL' END FROM public.worker_instances ORDER BY started_at DESC LIMIT 1;" 2>/dev/null || true)
+            if [ "$ING_STATE" = "IDLE:3:ci-coll-c" ] && [ "$WK_SUCC" = "OK" ]; then
+              echo "worker-live-collision-ingestion-ok state=$ING_STATE cycle=$WK_SUCC"
+              break
+            fi
+            if [ "$i" -eq 25 ]; then
+              echo "ERROR: Worker failed live collision ingestion check (state=$ING_STATE, cycle=$WK_SUCC)" >&2
               exit 1
             fi
             sleep 2

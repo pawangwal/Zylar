@@ -125,6 +125,26 @@ services:
     networks:
       - zylar-backend
 
+  init-elasticsearch:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: zylar-init-elasticsearch
+    restart: "no"
+    # Verification-only by default so existing deployments never recreate a missing index silently.
+    # For a brand-new local stack, run once: docker compose run --rm init-elasticsearch python scripts/setup_elasticsearch_index.py --allow-create
+    command: ["python", "scripts/setup_elasticsearch_index.py", "--verify-only"]
+    environment:
+      ZYLAR_ENVIRONMENT: ${ZYLAR_ENVIRONMENT:-development}
+      ZYLAR_ELASTICSEARCH_URL: ${ZYLAR_ELASTICSEARCH_URL:-http://elasticsearch:9200}
+      ZYLAR_ELASTICSEARCH_USERNAME: ${ZYLAR_ELASTICSEARCH_USERNAME:-elastic}
+      ZYLAR_ELASTICSEARCH_PASSWORD: ${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - zylar-backend
+
   api:
     build:
       context: .
@@ -150,6 +170,8 @@ services:
       grant-roles:
         condition: service_completed_successfully
       bootstrap-admin:
+        condition: service_completed_successfully
+      init-elasticsearch:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
@@ -192,6 +214,8 @@ services:
       grant-roles:
         condition: service_completed_successfully
       bootstrap-admin:
+        condition: service_completed_successfully
+      init-elasticsearch:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
@@ -261,6 +285,8 @@ services:
       - ELASTICSEARCH_USERNAME=kibana_system
       - ELASTICSEARCH_PASSWORD=${ZYLAR_KIBANA_PASSWORD:-kibana_dev_password_123}
     depends_on:
+      init-elasticsearch:
+        condition: service_completed_successfully
       elasticsearch:
         condition: service_healthy
     networks:
@@ -280,6 +306,8 @@ services:
       ZYLAR_ELASTICSEARCH_USERNAME: ${ZYLAR_ELASTICSEARCH_USERNAME:-elastic}
       ZYLAR_ELASTICSEARCH_PASSWORD: ${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
     depends_on:
+      init-elasticsearch:
+        condition: service_completed_successfully
       elasticsearch:
         condition: service_healthy
     networks:
