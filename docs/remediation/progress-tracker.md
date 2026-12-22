@@ -1,10 +1,10 @@
 # Zylar — Remediation Progress Tracker
 
-**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (dirty tree preserved; `docs.zip` preserved)  
-**Last Updated:** 2026-12-21 (**Phase 8 CLOSED; Phase 9 qualification remediation applied `[WT]` — CI workflow hardened, destructive migration isolation upgraded to dedicated ephemeral container, bootstrap identity check enforced, two Phase 12 deferrals recorded conditionally; awaiting Git authorization & hosted CI**)
+**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (preserved) | **Qualified Implementation SHA:** `209499c1ee805e1c5698da97ba079842499c7c84` (`phase-9-ci-qualification`)  
+**Last Updated:** 2026-12-22 (**Phase 8 CLOSED; Phase 9 `VERIFIED — AWAITING FINAL APPROVAL` (`9/9` Phase 9 WPs verified against hosted CI run `51046265395` + local `zylar_p9_recovery` runtime qualification on `209499c`; `0/9 CLOSED` pending human exit approval); Phases 10–13 not started; two Phase 12 deferrals retained conditionally**)
 
 > [!IMPORTANT]
-> Separate states are tracked explicitly: **Authored/Implemented** ≠ **Technically Verified** ≠ **Human Approved** ≠ **Closed** (`definition-of-done.md` §1). Closing documentation (`P8.*`) never remediates any `ZYL-SUP-*` application finding — all **26** supplementary findings remain `OPEN`.
+> Separate states are tracked explicitly: **Authored/Implemented** ≠ **Technically Verified** ≠ **Human Approved** ≠ **Closed** (`definition-of-done.md` §1). Phase 9 is **Verified — Awaiting Final Approval** (`0/9 CLOSED` until human sign-off). All **11** purely-Phase-9 `ZYL-SUP-*` parent findings are `VERIFIED` (or `DEFERRED` for `024`), **4** multi-child parents remain `OPEN` with their Phase 9 children verified (`013-A`, `014-A`, `015-A`, `016-A`, `023-A`, `026-A`), and **10** Phase 10–13 parent findings remain `OPEN`.
 
 ---
 
@@ -16,14 +16,14 @@
 | **Phase 8 docs authored (`IMPLEMENTED`)** | **12 / 12** | Formerly Phase 0; includes Findings A–D corrections + Phase 8–13 continuous numbering migration |
 | **Phase 8 structural & pattern checks** | **12 / 12** | Automated structural checks + selected hazard-pattern scans passed (*does **not** establish operational safety or runtime correctness*) |
 | **Phase 8 independent semantic review** | **ACCEPTED** | Final Phase 8 acceptance review accepted Findings A–D corrections and Phase 8–13 renumbering (with `statement_timeout` vs whole-tx deadline noted for `P10.03`) |
-| **Phase 8 runtime verification** | **NOT EXECUTED** | Out of scope for documentation-only Phase 8 |
 | **Phase 8 human approved & closed** | **12 / 12 (`CLOSED`)** | Explicit human exit approval recorded 2026-12-20 |
-| **Phase 9–13 work packages (`OPEN`)** | **40 / 40** | Phase 9 (`P9.01`–`P9.09`) authorized to begin; Phases 10–13 not authorized |
-| **Overall closed work packages (`CLOSED`)** | **12 / 52 (23.1%)** | Phase 8 closed (`12/12`); Phases 9–13 (`0/40`) |
+| **Phase 9 work packages (`VERIFIED`)** | **9 / 9 (`VERIFIED`)** | Qualified on implementation SHA `209499c1ee805e1c5698da97ba079842499c7c84` (hosted CI run `51046265395`: `quality` `643/643` + `container-smoke` PASS; local `zylar_p9_recovery` rebuild & live runtime checks PASS); **`0/9 CLOSED`** pending final human approval; `P12.04` Kibana & `P12.05` Playwright explicitly deferred |
+| **Phase 10–13 work packages (`OPEN`)** | **31 / 31** | Not started / not authorized (`P10`–`P13`) |
+| **Overall closed work packages (`CLOSED`)** | **12 / 52 (23.1%)** | Phase 8 closed (`12/12`); Phase 9 (`9/9 VERIFIED`, `0/9 CLOSED`); Phases 10–13 (`0/31`) |
 | **Original finding allocations (`ZYL-001`–`038`)** | **38 *(unverified metadata)*** | Source audit unavailable — not verified defects |
-| **Confirmed supplementary findings (`ZYL-SUP-*`)** | **26 OPEN / 0 CLOSED** | **2 Critical, 18 High, 6 Medium** (`Source-confirmed`, 0 `Runtime-confirmed`) |
-| **Production qualification** | **Not qualified** | See [production-readiness.md](production-readiness.md) |
-| **CodeRabbit review (Phase 8)** | **`NOT PERFORMED`** | Pending / non-blocking for Phase 8 |
+| **Confirmed supplementary findings (`ZYL-SUP-*`)** | **14 OPEN / 1 DEFERRED / 11 VERIFIED / 0 CLOSED** | **11** Phase-9-owned findings (`001`, `002`, `004`–`010`, `012`, `025`) `VERIFIED` awaiting approval; `024` `DEFERRED` (`P12.04`); **14** `OPEN` (`003`, `013`–`016`, `023`, `026` with Phase 9 child criteria verified + `011`, `017`–`022` Phases 10–13). Plus `ZYL-P9-001`–`005` (`VERIFIED`). |
+| **Production qualification** | **Not qualified** | See [production-readiness.md](production-readiness.md) (Phase 9 functional baseline verified; Phases 10–13 release gates remain open) |
+| **CodeRabbit review** | **`NOT PERFORMED`** | Deferred / non-blocking pending human Phase 9 exit review |
 
 ---
 
@@ -46,19 +46,19 @@
 | `P8.11` | Definition of Done | [definition-of-done.md](../engineering/definition-of-done.md) | `CLOSED` | 12-item doc checklist (tier-separated) + 15-item impl checklist + exclusion rules; approved 2026-12-20 |
 | `P8.12` | Doc reconciliation | [docs/README.md](../README.md), [production-readiness.md](production-readiness.md), [security-and-secrets-policy.md](../security-and-secrets-policy.md), 7 runbooks | `CLOSED` | All 7 runbooks hardened (incl. Finding A `DRILL_ID`); root `README.md` untouched (authorized exclusion); runbooks `UNVERIFIED` until `P12.08`; approved 2026-12-20 |
 
-### Phase 9 — Security & Functional Correctness (0/9 CLOSED — qualification remediation complete `[WT]`, awaiting Git authorization & hosted CI)
+### Phase 9 — Security & Functional Correctness (`9/9 VERIFIED — AWAITING FINAL APPROVAL`, `0/9 CLOSED`; implementation SHA `209499c1ee805e1c5698da97ba079842499c7c84`)
 
-| ID | Work Package | Primary Findings Owned / Supported | State | Evidence |
+| ID | Work Package | Primary Findings Owned / Supported | State | Evidence (`209499c` Hosted CI `51046265395` + Local `zylar_p9_recovery`) |
 | :--- | :--- | :--- | :---: | :--- |
-| `P9.01` | Config & secret management + Py 3.13 runtime | **Owns:** `001`; supports `007`, `009-A` | `VERIFIED` | `[WT]` `staging`/`production` drop `bootstrap_admin_password` from `Settings` (kept in `bootstrap_admin.py`), `ZYLAR_DISABLE_ENV_FILE=1` omits implicit `.env` (custom `_env_file` still works), `ZYLAR_REPORTS_DIR`, `uv.lock` (`LOCK_EXIT=0`, `PIP_CHECK_EXIT=0`); `test_settings*.py` 45/45 pass |
-| `P9.02` | Docker & Compose startup + Py 3.13 images | **Owns:** `002`, `003`, `004`, `024`, `025` | `PARTIAL` | `[WT]` `.dockerignore` excludes `*.zip`; `zylar_p9_rev` booted healthy (`REV_UP_EXIT=0`), `0004→0005` upgrade verified, Dockerfiles/CI/uv.lock aligned; **remaining:** hosted CI locked build + parity + health smoke (`NOT VERIFIED`); Kibana monitoring profile recorded as `NOT EXECUTED — APPROVED DEFERRAL TO PHASE 12` (§5) |
-| `P9.03` | Auth, RBAC & identity | **Owns:** `010` | `VERIFIED` | `[WT]` Required JWT claims, immediate DB-backed disablement/role lookup (`503` on store error), canonical login throttler; `test_auth_rbac.py` 32/32 + live `viewer=403`/`analyst=200`/disabled `401` |
-| `P9.04` | PG privileges & bootstrap | **Owns:** `005`, `009` | `VERIFIED` | `[WT]` Dedicated ephemeral PG 16 container isolation for BOTH role-privilege tests AND destructive migration tests; `bootstrap_admin.py` enforces `--expected-user`/`--require-non-superuser` identity check; `init-postgres.sh` rejects CR/LF/TAB/ASCII control chars + escapes quotes/backslashes over stdin `\set`; guard tests passing; prior live PG role & 5 concurrent `bootstrap-admin` (`count=1`) retained |
-| `P9.05` | Dashboard security & UX | **Owns:** `006`, `007`, `008`, `026` | `VERIFIED` | `[WT]` Auto-login & bootstrap creds removed, live auth journey verified against isolated stack (anonymous no secret, bad creds rejected, admin/viewer/analyst login, live RBAC, disabled `401` clears flag, expiry & logout); Playwright/browser visual test recorded as `NOT EXECUTED — APPROVED DEFERRAL TO PHASE 12` (§5) |
-| `P9.06` | API, domain & concurrency cap | Supports `015-A`, `016-A` | `VERIFIED` | `[WT]` `threading.BoundedSemaphore` (`429` + `Retry-After: 1`), `GET /api/logs/recent` & `/api/threat-graph` return `200` on missing ES index (`test_logs_recent.py` 6/6 incl. ES auth failure → `502`, live missing-index `200 {"logs":[]}` & hit `count=1`) |
-| `P9.07` | Deterministic detection | **Owns:** `014` (`014-A`) | `VERIFIED` | `[WT]` Event-ID dedup, reject-only port scans, auth-only brute force, `RULE_PASSWORD_SPRAY`, contextual ransomware, missing-entity guards; `RULES_VERSION=2026.12.1`; merged hardening tests 10/10 pass |
-| `P9.08` | LLM & report containment | **Owns:** `012`; supports `013-A` | `VERIFIED` | `[WT]` Prompt bounds, `<untrusted_telemetry>`, strict Pydantic output validation, configurable `ZYLAR_REPORTS_DIR` (`WHEEL_REPORTS_OK`, zero `site-packages/reports`), report ID allowlist + containment + Linux symlink read/write rejection verified |
-| `P9.09` | Minimum CI, markers & Py 3.13 lock/gate | Supports `005`, `023-A` | `IMPLEMENTED` | `[WT]` Complete `-m postgres` marker coverage (all 6 files), `ZYLAR_ADMIN_DATABASE_URL: ""` + identity check on bootstrap, `needs: quality` on `container-smoke`, GHA scoped layer cache, lock-parity + `pip check` + health-endpoint smoke, wheel-outside-CWD smoke, `persist-credentials: false`, `timeout-minutes`; **hosted GitHub Actions CI `NOT VERIFIED`** |
+| `P9.01` | Config & secret management + Py 3.13 runtime | **Owns:** `001`; supports `007`, `009-A` | `VERIFIED` | `staging`/`production` drop `bootstrap_admin_password` from `Settings`; `ZYLAR_AUTH_SIGNING_KEY` enforced; `ZYLAR_DISABLE_ENV_FILE=1` & `ZYLAR_REPORTS_DIR`; `uv lock --check` (0) & `pip check` (0) on Python `3.13.18` locally + hosted CI `quality` (`51046265395`). |
+| `P9.02` | Docker & Compose startup + Py 3.13 images | **Owns:** `002`, `003`, `004`, `024`, `025`; `ZYL-P9-001` | `VERIFIED` | `.dockerignore` excludes `*.zip`; clean worktree builds at `209499c` (`api` `3611c68d62d9`, `worker` `42fffe7f4680`, `dashboard` `0cd1607b16f6`) passed Python `3.13.18`, `pip check`, package imports (`zylar.ingestion.elasticsearch_index`, `log_generator.simulate_attacks`); hosted `container-smoke` (`51046265395`) passed end-to-end; local `zylar_p9_recovery` rebuilt with `init-elasticsearch --verify-only` preserving `pg`/`es`/`reports` volumes and verified `/health/ready`, `/metrics`, `:9102/{healthz,livez,metrics}`, `/_stcore/health`; **Kibana monitoring profile remains `NOT EXECUTED — APPROVED DEFERRAL TO PHASE 12` (`P12.04`)**. |
+| `P9.03` | Auth, RBAC & identity | **Owns:** `010` | `VERIFIED` | Required JWT claims (`exp`, `iat`, `sub`, `iss`, `aud`), DB-backed immediate disablement & role verification (`503` on store error), canonical throttler; `tests/api/test_auth_rbac.py` passed in CI `643/643` + local live recovery runtime verified anonymous (`401`), invalid/expired/malformed JWT (`401`), disabled-user token/login (`401`), canonical login (`200`), viewer/analyst/admin RBAC (`viewer` `POST /api/workflow/run` → `403`). |
+| `P9.04` | PG privileges & bootstrap | **Owns:** `005`, `009` | `VERIFIED` | Isolated ephemeral PG 16 role-privilege & migration tests (`4/4` passed CI + local); `0004→0005` upgrade verified in CI `container-smoke` (`chk_users_username_lowercase` sqlstate `23514`); `bootstrap_admin.py` `--expected-user zylar_migration --require-non-superuser` & `setup_postgres_roles.py --grants-only` passed on local `zylar_p9_recovery` recovery; live `zylar_app` confirmed denied `INSERT` on `users` and `SELECT` on `alembic_version`. |
+| `P9.05` | Dashboard security & UX | **Owns:** `006`, `007`, `008`, `026` (`026-A`) | `VERIFIED` | Auto-login & bootstrap creds removed (`tests/unit/test_dashboard.py` passed incl. `test_dashboard_source_has_no_bootstrap_secret_or_auto_login`, `test_dashboard_session_validity_and_clear`, `test_sanitize_markdown_and_missing_risk_category`); live `zylar-p9-rec-dashboard` healthy (`/_stcore/health` 200) on `209499c` image using `ZYLAR_API_URL`; **Playwright/browser visual verification remains `NOT EXECUTED — APPROVED DEFERRAL TO PHASE 12` (`P12.05`)**. |
+| `P9.06` | API, domain & concurrency cap | Supports `015-A`, `016-A`; `ZYL-P9-003` | `VERIFIED` | `threading.BoundedSemaphore` (`429`), `200` on missing ES index (`test_logs_recent.py`), sanitized `IdempotencyConflictError` → `HTTP 409` (`detail="The workflow conflicts with an existing request."`) verified in `test_api_workflow_conflict.py` & live `/api/workflow/run` (`409` with `correlation_id=req-fe67182f9d7d`), `422` input scrubbing verified live, live `/api/logs/recent`, `/api/threat-graph`, `/api/reports`, `/api/offenders`, `/api/ingestion/status` `200`. |
+| `P9.07` | Deterministic detection | **Owns:** `014` (`014-A`) | `VERIFIED` | `RULES_VERSION=2026.12.1`; unit/regression tests passed (`643/643` CI); live worker ingested 5-event synthetic `p9-rt-209499c-bf-000..004` batch -> persisted `Brute Force` incident `ZYLAR-INC-434536E1` (`risk_score=50`, `Medium`, `5` refs) & report files. |
+| `P9.08` | LLM & report containment | **Owns:** `012`; supports `013-A` | `VERIFIED` | Prompt `<untrusted_telemetry>` bounds, strict Pydantic schema + deterministic Ollama fallback (observed live with Ollama absent -> degraded `200`), `ZYLAR_REPORTS_DIR`, incident ID allowlist & symlink rejection verified (`test_report_agent.py` note: 1 Windows OS symlink creation skip locally, executed & passed `0`-skip on Linux hosted CI `643/643`), cross-container report visibility verified live (`5` JSON+PDF report pairs in `/app/reports` served via `/api/reports`). |
+| `P9.09` | Minimum CI, markers & Py 3.13 lock/gate | Supports `005`, `023-A`; `ZYL-P9-002`, `ZYL-P9-004`, `ZYL-P9-005` | `VERIFIED` | Hosted CI run `51046265395` (`209499c`) passed both `quality` (`643/643`: `4` isolated PG, `6` real ES+PG checkpoint/poison-cursor regression, `633` main suite, `0` skipped, `0` not_executed; wheel build & outside-CWD smoke OK) and `container-smoke` (`worker-empty-index-poll-cycle-ok`, bulk collision fixture `indexed-and-verified-ci-collision-events-ok`, `worker-live-collision-ingestion-ok state=IDLE:3:ci-coll-c worker=ACTIVE:OK`, `worker-zero-registration-errors-and-metrics-ok`, `schema-upgrade-0004-to-0005-ok`); local recovery worker confirmed atomic `worker_instances` registration, clean restart `STOPPED`→`ACTIVE`, live `3/3` same-ms collision ingestion (`16→19`), and post-restart continuation (`19→24`). |
 
 ### Phase 10 — Reliability & Data Integrity (0/8)
 
@@ -115,13 +115,15 @@
 
 ## 3. Supplementary Findings Summary (`ZYL-SUP-*`, Recalibrated)
 
-| Severity | Open | In Progress | Implemented | Verified | Approved | Closed | Total |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Critical | 2 | 0 | 0 | 0 | 0 | 0 | 2 |
-| High | 18 | 0 | 0 | 0 | 0 | 0 | 18 |
-| Medium | 6 | 0 | 0 | 0 | 0 | 0 | 6 |
-| Low | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| **Total** | **26** | **0** | **0** | **0** | **0** | **0** | **26** |
+| Severity | Open | In Progress | Implemented | Verified | Deferred | Approved | Closed | Total |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Critical | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 2 |
+| High | 10 | 0 | 0 | 8 | 0 | 0 | 0 | 18 |
+| Medium | 4 | 0 | 0 | 1 | 1 | 0 | 0 | 6 |
+| Low | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| **Total** | **14** | **0** | **0** | **11** | **1** | **0** | **0** | **26** |
+
+*Count reconciliation (`26` total): Verified (`11`) = Critical `001, 006`; High `002, 004, 005, 007, 008, 009, 010, 012`; Medium `025`. Deferred (`1`) = Medium `024` (`P12.04`). Open (`14`) = High `003` (`003-A` verified, `003-B` Kibana deferred), `011`, `013` (`013-A` verified), `014` (`014-A` verified), `015` (`015-A` verified), `016` (`016-A` verified), `017`, `019`, `021`, `023` (`023-A` verified); Medium `018`, `020`, `022`, `026` (`026-A` verified). Phase 9 discoveries `ZYL-P9-001`–`005` are `VERIFIED` awaiting exit approval.*
 
 ---
 

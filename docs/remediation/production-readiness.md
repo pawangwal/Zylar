@@ -2,12 +2,12 @@
 
 **Current Qualification Status:** **NOT QUALIFIED FOR PRODUCTION**  
 **Historical Phase 7 Status:** Substantially implemented in part; formal acceptance **not** independently verified (`docs/plans/phase-7-secure-deployment-and-portfolio-readiness.md` has 45 unchecked tasks, 0 checked).  
-**Stage:** Phase 8 `CLOSED (12/12)`; Phase 9 `OPEN (0/9 CLOSED)` — qualification remediation applied `[WT]`, awaiting Git authorization & hosted CI  
-**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (dirty tree preserved; staged `README.md` held untouched)  
-**Last Updated:** 2026-12-21 *(historical Phase 8 baseline sections preserved; Phase 9 statuses tracked in [progress-tracker.md](progress-tracker.md))*
+**Stage:** Phase 8 `CLOSED (12/12)`; Phase 9 **`VERIFIED — AWAITING FINAL APPROVAL`** (`9/9 VERIFIED`, `0/9 CLOSED`; implementation SHA `209499c1ee805e1c5698da97ba079842499c7c84`); Phases 10–13 `OPEN`  
+**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (preserved; root `README.md` held untouched)  
+**Last Updated:** 2026-12-22 *(updated with hosted CI run `51046265395` and local `zylar_p9_recovery` qualification evidence on `209499c`; Phase 9 closure requires explicit human approval, and Phases 10–13 release gates remain open)*
 
 > [!CAUTION]
-> Zylar currently has **2 source-confirmed Critical** (`ZYL-SUP-001`, `006`), **18 High** (incl. deployment startup blockers `002`–`005`, DR defects `011`, idempotency `017`, migration verification `019`), and **6 Medium** findings (`OPEN`, 0 `Runtime-confirmed`). Do **not** deploy to production or represent Zylar as production-ready.
+> While Phase 9 security/functional fixes (`ZYL-SUP-001`–`010`, `012`, `025`, `013-A`, `014-A`, `015-A`, `016-A`, `023-A`, `026-A`, and `ZYL-P9-001`–`005`) are verified at SHA `209499c1ee805e1c5698da97ba079842499c7c84`, Zylar remains **NOT QUALIFIED FOR PRODUCTION** pending human Phase 9 exit approval and completion of **Phases 10–13** (transactional UoW/fencing/DLQ, DR drills, architecture/packaging cleanup, performance/CI/observability, Playwright visual verification, and AI/ML calibration) plus CodeRabbit / independent Gate 1–2 approvals.
 
 ---
 
@@ -17,7 +17,7 @@
 | :--- | :--- | :--- |
 | Current baseline | **Not qualified** *(active)* | All 26 `ZYL-SUP-*` findings remain `OPEN` pending Phase 9 hosted CI & subsequent phases |
 | After Phase 8 | Documented baseline (**`CLOSED 12/12`**, 2026-12-20) | Evidence-backed scope, safe runbooks, consistent contracts, gates |
-| After Phase 9 | Secure functional baseline (`OPEN` — `[WT]` awaiting hosted CI) | Controlled functional verification; `P9.02` `PARTIAL`, `P9.09` `IMPLEMENTED` |
+| After Phase 9 | Secure functional baseline (`VERIFIED — AWAITING FINAL APPROVAL` at `209499c`) | Hosted CI `51046265395` (`643/643` + `container-smoke`) & local `zylar_p9_recovery` runtime checks passed; Kibana (`P12.04`) & Playwright (`P12.05`) deferred; awaiting human Phase 9 exit approval |
 | After Phase 10 | Reliable integration baseline *(not started)* | Transactional, fencing, replay, and recovery invariants verified |
 | After Phase 11 | Maintainable release candidate *(not started)* | Clean boundaries, wheel packaging, contracts, consolidated tests |
 | After Phase 12 | **Operational qualification** *(not started)* | Deterministic SOC qualified via benchmarks, CI, hardening & drills |
@@ -31,20 +31,20 @@
 
 | # | Gate | Requirement | Current Status | Blocking Findings / Gap |
 | :---: | :--- | :--- | :---: | :--- |
-| 1 | Security | No unresolved release-blocking vulnerabilities | `FAIL` | `ZYL-SUP-001`, `006`, `009`, `011-B`, `012`, `013-A` |
-| 2 | Authentication | Verified JWT, claims, disablement policy & RBAC matrix | `FAIL` | `ZYL-SUP-001`, `006`, `010` |
-| 3 | Deployment | Reproducible fresh & existing-volume startup | `FAIL` | `ZYL-SUP-002`, `003`, `004`, `007`, `024`, `025` |
-| 4 | Database | Correct schema, fresh-DB grants & atomic transactions | `FAIL` | `ZYL-SUP-005`, `015`, `019` |
-| 5 | Ingestion | Verified fencing, replay, late-event & failure recovery | `NOT EXECUTED` | `ZYL-SUP-016`, `017`, `018`; real concurrent PG tests unexecuted |
-| 6 | Detection | Validated deterministic behavior on positive/negative cases | `FAIL` | `ZYL-SUP-014` |
-| 7 | Performance | Meets approved workload targets | `NOT EXECUTED` | No reproducible benchmarks; NFRs provisional |
-| 8 | Observability | Metrics, health probes & logs verified at runtime | `FAIL` | `ZYL-SUP-003`, `026` |
-| 9 | Recovery | Executed cross-store backup/restore drill with parity | `FAIL` | `ZYL-SUP-011` (PG DR broken; ES/artifact RPO/RTO TBD) |
-| 10 | CI/CD | Lint, type, security, fail-closed PG, collection & image jobs | `FAIL` | `ZYL-SUP-023` |
-| 11 | Documentation | Accurate, safe, reconciled docs | `PARTIAL` | Phase 8 corrective pass complete pending sign-off; root `README.md` held untouched (authorized exclusion); runbooks `UNVERIFIED` until P12.08 |
-| 12 | AI/ML | Evaluated or disabled/experimental with clear authority | `FAIL` | `ZYL-SUP-021`, `022`, `012`, `018` |
-| 13 | Review | Independent, security, DB reviews; residual risks accepted | `NOT EXECUTED` | CodeRabbit `NOT PERFORMED`; Gate 1/2 pending future phases |
-| 14 | Release approval | Explicit authorized sign-off | `BLOCKED` | Gates 1–13 unsatisfied |
+| 1 | Security | No unresolved release-blocking vulnerabilities | `PARTIAL` | Phase 9 fixes verified (`001`, `006`, `009`, `012`, `013-A`); `ZYL-SUP-011-B` (`P10.07`/`P12.06`) remains `OPEN` |
+| 2 | Authentication | Verified JWT, claims, disablement policy & RBAC matrix | `PARTIAL` | Phase 9 API/JWT/RBAC/disabled-user checks verified (`001`, `006`, `010`); Playwright visual verification deferred to `P12.05` |
+| 3 | Deployment | Reproducible fresh & existing-volume startup | `PARTIAL` | Hosted `container-smoke` + local `zylar_p9_recovery` passed (`002`, `004`, `007`, `025`); Kibana profile (`024`) deferred to `P12.04`; `P11.01` pending |
+| 4 | Database | Correct schema, fresh-DB grants & atomic transactions | `PARTIAL` | Fresh-DB roles & `0004→0005` upgrade verified (`005`, `015-A`, `P9.04`); `015-B` (`P10.02`), `019` (`P10.07`), `P10.01`/`P10.03` open |
+| 5 | Ingestion | Verified fencing, replay, late-event & failure recovery | `PARTIAL` | Phase 9 ms-precision collision regression & worker race fixes verified (`ZYL-P9-002`, `ZYL-P9-004`); `016-B`, `017`, `018`, `P10.04` DLQ/late-events open |
+| 6 | Detection | Validated deterministic behavior on positive/negative cases | `PARTIAL` | `014-A` deterministic rules & live worker detection verified (`ZYLAR-INC-434536E1`); `014-B` (`P11.05`) & `014-C` (`P13.05`) open |
+| 7 | Performance | Meets approved workload targets | `NOT EXECUTED` | Deferred to Phase 12 (`P12.01`/`P12.02`); NFRs provisional |
+| 8 | Observability | Metrics, health probes & logs verified at runtime | `PARTIAL` | `/health/live`, `/health/ready`, `/metrics`, `:9102/{healthz,livez,metrics}` & `026-A` verified; Kibana `P12.04` deferred & `026-B` open |
+| 9 | Recovery | Executed cross-store backup/restore drill with parity | `FAIL` | `ZYL-SUP-011` (`P10.07` min safe backup / `P12.06` full DR drill) open |
+| 10 | CI/CD | Lint, type, security, fail-closed PG, collection & image jobs | `PARTIAL` | `023-A` mandatory PG/ES CI gate passed (`51046265395`, `643/643`); `023-B` (`P12.05`) scans, coverage ratchet & Playwright open |
+| 11 | Documentation | Accurate, safe, reconciled docs | `PARTIAL` | Phase 9 evidence reconciled (`209499c`); root `README.md` held untouched; runbooks `UNVERIFIED` until `P12.08` |
+| 12 | AI/ML | Evaluated or disabled/experimental with clear authority | `FAIL` | `012` containment passed; `ZYL-SUP-018`, `021`, `022` open (Phases 10/13) |
+| 13 | Review | Independent, security, DB reviews; residual risks accepted | `NOT EXECUTED` | Awaiting Phase 9 human approval; CodeRabbit & Phase 10–13 Gate 1/2 reviews pending |
+| 14 | Release approval | Explicit authorized sign-off | `BLOCKED` | Phase 9 `VERIFIED — AWAITING FINAL APPROVAL`; Gates 1–13 unsatisfied for production release |
 
 ---
 
