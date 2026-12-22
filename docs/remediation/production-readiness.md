@@ -2,9 +2,9 @@
 
 **Current Qualification Status:** **NOT QUALIFIED FOR PRODUCTION**  
 **Historical Phase 7 Status:** Substantially implemented in part; formal acceptance **not** independently verified (`docs/plans/phase-7-secure-deployment-and-portfolio-readiness.md` has 45 unchecked tasks, 0 checked).  
-**Stage:** Phase 8 `CLOSED (12/12)`; Phase 9 **`VERIFIED — AWAITING FINAL APPROVAL`** (`9/9 VERIFIED`, `0/9 CLOSED`; implementation SHA `209499c1ee805e1c5698da97ba079842499c7c84`); Phases 10–13 `OPEN`  
+**Stage:** Phase 8 `CLOSED (12/12)`; Phase 9 **`VERIFIED — AWAITING FINAL APPROVAL`** (`9/9 VERIFIED`, `0/9 CLOSED`; hosted CI `51046265395` on `209499c` + Phase 9 Exit Review `[WT]` corrections `R9-01`–`R9-04` and `R9-10`–`R9-12` verified locally); Phases 10–13 `OPEN`
 **Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (preserved; root `README.md` held untouched)  
-**Last Updated:** 2026-12-22 *(updated with hosted CI run `51046265395` and local `zylar_p9_recovery` qualification evidence on `209499c`; Phase 9 closure requires explicit human approval, and Phases 10–13 release gates remain open)*
+**Last Updated:** 2026-12-22 *(updated with Phase 9 Exit Review `[WT]` corrections for `R9-01`–`R9-04` and `R9-10`–`R9-12`, explicit authentic-vs-reconstructed ES cursor contract, narrowed evidence statements: surviving ES distinct-ms observation is not historical zero-omission proof, captured backups are not verified restoration, `P12.04`/`P12.05` remain `PASS WITH APPROVED DEFERRAL` / production release blockers, and CodeRabbit remains `NOT PERFORMED`)*
 
 > [!CAUTION]
 > While Phase 9 security/functional fixes (`ZYL-SUP-001`–`010`, `012`, `025`, `013-A`, `014-A`, `015-A`, `016-A`, `023-A`, `026-A`, and `ZYL-P9-001`–`005`) are verified at SHA `209499c1ee805e1c5698da97ba079842499c7c84`, Zylar remains **NOT QUALIFIED FOR PRODUCTION** pending human Phase 9 exit approval and completion of **Phases 10–13** (transactional UoW/fencing/DLQ, DR drills, architecture/packaging cleanup, performance/CI/observability, Playwright visual verification, and AI/ML calibration) plus CodeRabbit / independent Gate 1–2 approvals.
@@ -17,7 +17,7 @@
 | :--- | :--- | :--- |
 | Current baseline | **Not qualified** *(active)* | All 26 `ZYL-SUP-*` findings remain `OPEN` pending Phase 9 hosted CI & subsequent phases |
 | After Phase 8 | Documented baseline (**`CLOSED 12/12`**, 2026-12-20) | Evidence-backed scope, safe runbooks, consistent contracts, gates |
-| After Phase 9 | Secure functional baseline (`VERIFIED — AWAITING FINAL APPROVAL` at `209499c`) | Hosted CI `51046265395` (`643/643` + `container-smoke`) & local `zylar_p9_recovery` runtime checks passed; Kibana (`P12.04`) & Playwright (`P12.05`) deferred; awaiting human Phase 9 exit approval |
+| After Phase 9 | Secure functional baseline (`VERIFIED — AWAITING FINAL APPROVAL` at `209499c` + `[WT]` exit fixes) | Hosted CI `51046265395` (`209499c`) & local Phase 9 exit-review verification (`R9-01`–`R9-04`, `R9-10`–`R9-12`) passed; Kibana (`P12.04`) & Playwright (`P12.05`) `PASS WITH APPROVED DEFERRAL` (prod blockers); backup capture != verified restore; awaiting commit/CI & human Phase 9 exit approval |
 | After Phase 10 | Reliable integration baseline *(not started)* | Transactional, fencing, replay, and recovery invariants verified |
 | After Phase 11 | Maintainable release candidate *(not started)* | Clean boundaries, wheel packaging, contracts, consolidated tests |
 | After Phase 12 | **Operational qualification** *(not started)* | Deterministic SOC qualified via benchmarks, CI, hardening & drills |

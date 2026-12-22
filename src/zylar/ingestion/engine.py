@@ -81,18 +81,41 @@ def _extract_sort_ts(hit: dict[str, Any], *, event_id: str) -> datetime | None:
     return None
 
 
+def _extract_authentic_sort_cursor(
+    hit: dict[str, Any],
+    *,
+    event_id: str = "",
+) -> tuple[datetime, str] | None:
+    """Extracts `(sort_ts, sort_id)` strictly from Elasticsearch `hit['sort']` with no fallback."""
+    sort_id = _extract_sort_id(hit)
+    if sort_id is None:
+        return None
+    sort_ts = _extract_sort_ts(hit, event_id=sort_id or event_id)
+    if sort_ts is None:
+        return None
+    return sort_ts, sort_id
+
+
 def _extract_hit_cursor(
     hit: dict[str, Any],
     *,
     parsed_ts: datetime,
     default_id: str,
-) -> tuple[datetime, str]:
-    """Derives the normalized (timestamp, id) cursor for a valid hit, preferring ES sort values."""
+) -> tuple[datetime, str, bool]:
+    """Derives `(cursor_ts, cursor_id, is_authentic_es_sort)` for a valid hit.
+
+    Returns `is_authentic_es_sort=True` strictly when both tuple components come from
+    Elasticsearch `hit['sort']`. Reconstructed `_source`/`_id` fallbacks are marked
+    `is_authentic_es_sort=False`.
+    """
+    authentic = _extract_authentic_sort_cursor(hit, event_id=default_id)
+    if authentic is not None:
+        return authentic[0], authentic[1], True
     cursor_id = _extract_sort_id(hit) or default_id
     cursor_ts = _extract_sort_ts(hit, event_id=cursor_id)
     if cursor_ts is None:
         cursor_ts = normalize_cursor_timestamp(parsed_ts)
-    return cursor_ts, cursor_id
+    return cursor_ts, cursor_id, False
 
 
 @dataclass(frozen=True)
@@ -301,11 +324,22 @@ class CheckpointedIngestionWorker:
             try:
                 event_ts = parse_event_timestamp(raw_ts, event_id=event_id)
             except Exception:
-                # Malformed timestamp; keep it for poison pill quarantine
+                # Malformed timestamp or _source; still deduplicate if authentic ES sort tuple exists
+                authentic_sort = _extract_authentic_sort_cursor(hit, event_id=event_id)
+                if authentic_sort is not None:
+                    sort_ts, sort_id = authentic_sort
+                    if sort_ts < watermark_ts:
+                        continue
+                    if (
+                        sort_ts == watermark_ts
+                        and watermark_id is not None
+                        and sort_id <= watermark_id
+                    ):
+                        continue
                 eligible_hits.append(hit)
                 continue
 
-            cursor_ts, cursor_id = _extract_hit_cursor(
+            cursor_ts, cursor_id, _ = _extract_hit_cursor(
                 hit, parsed_ts=event_ts, default_id=event_id
             )
 
@@ -341,61 +375,70 @@ class CheckpointedIngestionWorker:
         dead_letters: list[dict[str, Any]] = []
         latest_event_ts: datetime = watermark_ts
         latest_event_id: str | None = watermark_id
+        has_authentic_es_sort = False
+        has_reconstructed_valid_cursor = False
+        unverifiable_malformed_reasons: list[str] = []
+        seen_dead_letter_ids: set[str] = set()
 
         for hit in eligible_hits:
             doc_id = str(hit.get("_id", ""))
             src = hit.get("_source")
-            es_sort_id = _extract_sort_id(hit)
+            event_id = (
+                str(src.get("event_id") or doc_id) if isinstance(src, dict) else doc_id
+            )
 
+            poison_entry: dict[str, Any] | None = None
+            parsed_ts: datetime | None = None
             if not isinstance(src, dict):
-                dead_letters.append(
-                    {
-                        "event_id": doc_id,
-                        "raw_payload": {"raw": str(src)},
-                        "error_reason": "INVALID_EVENT_FORMAT",
-                        "error_details": f"Expected dict for _source, got {type(src).__name__}",
-                    }
-                )
-                cursor_id = es_sort_id or doc_id
-                sort_ts = _extract_sort_ts(hit, event_id=cursor_id)
-                if sort_ts is not None:
-                    if sort_ts > latest_event_ts or (
-                        sort_ts == latest_event_ts
-                        and (latest_event_id is None or cursor_id > latest_event_id)
-                    ):
-                        latest_event_ts = sort_ts
-                        latest_event_id = cursor_id
-                elif not valid_records and (latest_event_id is None or cursor_id > latest_event_id):
-                    # Pure poison batch without ES sort timestamp: advance tie-breaker at watermark_ts
-                    latest_event_id = cursor_id
-                continue
-
-            event_id = str(src.get("event_id") or doc_id)
-            cursor_id = es_sort_id or event_id
-            try:
-                parsed_ts = parse_event_timestamp(src.get("timestamp"), event_id=event_id)
-            except Exception as exc:
-                dead_letters.append(
-                    {
+                poison_entry = {
+                    "event_id": doc_id,
+                    "raw_payload": {"raw": str(src)},
+                    "error_reason": "INVALID_EVENT_FORMAT",
+                    "error_details": f"Expected dict for _source, got {type(src).__name__}",
+                }
+            else:
+                try:
+                    parsed_ts = parse_event_timestamp(src.get("timestamp"), event_id=event_id)
+                except Exception as exc:
+                    poison_entry = {
                         "event_id": event_id,
                         "raw_payload": src,
                         "error_reason": "MALFORMED_TIMESTAMP",
                         "error_details": str(exc),
                     }
-                )
-                sort_ts = _extract_sort_ts(hit, event_id=cursor_id)
-                if sort_ts is not None:
+
+            if poison_entry is not None:
+                dl_event_id = str(poison_entry.get("event_id") or "").strip()
+                if not dl_event_id:
+                    unverifiable_malformed_reasons.append(
+                        "malformed hit lacks a non-empty quarantine event_id"
+                    )
+                elif dl_event_id in seen_dead_letter_ids:
+                    unverifiable_malformed_reasons.append(
+                        f"duplicate quarantine event_id '{dl_event_id}' in batch"
+                    )
+                else:
+                    seen_dead_letter_ids.add(dl_event_id)
+
+                authentic = _extract_authentic_sort_cursor(hit, event_id=dl_event_id)
+                if authentic is None:
+                    unverifiable_malformed_reasons.append(
+                        f"malformed hit '{dl_event_id or doc_id}' lacks authentic ES (sort_ts, sort_id)"
+                    )
+                else:
+                    sort_ts, es_sort_id = authentic
+                    has_authentic_es_sort = True
                     if sort_ts > latest_event_ts or (
                         sort_ts == latest_event_ts
-                        and (latest_event_id is None or cursor_id > latest_event_id)
+                        and (latest_event_id is None or es_sort_id > latest_event_id)
                     ):
                         latest_event_ts = sort_ts
-                        latest_event_id = cursor_id
-                elif not valid_records and (latest_event_id is None or cursor_id > latest_event_id):
-                    # Pure poison batch without ES sort timestamp: advance tie-breaker at watermark_ts
-                    latest_event_id = cursor_id
+                        latest_event_id = es_sort_id
+                dead_letters.append(poison_entry)
                 continue
 
+            assert parsed_ts is not None
+            assert isinstance(src, dict)
             # Preserve full-precision original event timestamp in record for downstream incidents/reports
             record = dict(src)
             if "_id" not in record:
@@ -405,9 +448,25 @@ class CheckpointedIngestionWorker:
 
             valid_records.append(record)
 
-            cursor_ts, cursor_id = _extract_hit_cursor(
+            cursor_ts, cursor_id, is_authentic_sort = _extract_hit_cursor(
                 hit, parsed_ts=parsed_ts, default_id=event_id
             )
+            if is_authentic_sort:
+                has_authentic_es_sort = True
+                norm_parsed_ts = normalize_cursor_timestamp(parsed_ts)
+                if cursor_ts != norm_parsed_ts or cursor_id != event_id:
+                    logger.warning(
+                        "Source/sort cursor discrepancy on hit '%s' for stream '%s': "
+                        "source=(%s, %s), sort=(%s, %s); using ES sort tuple for pagination.",
+                        doc_id,
+                        self.stream_id,
+                        norm_parsed_ts.isoformat(),
+                        event_id,
+                        cursor_ts.isoformat(),
+                        cursor_id,
+                    )
+            else:
+                has_reconstructed_valid_cursor = True
             if cursor_ts > latest_event_ts or (
                 cursor_ts == latest_event_ts
                 and (latest_event_id is None or cursor_id > latest_event_id)
@@ -415,8 +474,44 @@ class CheckpointedIngestionWorker:
                 latest_event_ts = cursor_ts
                 latest_event_id = cursor_id
 
-        # 6. If all hits were poisoned (no valid records), advance checkpoint and quarantine in one transaction
+        # 6. Preserve checkpoint whenever malformed-hit pagination integrity or batch quarantine
+        # uniqueness cannot be verified from authentic ES sort tuples.
+        if unverifiable_malformed_reasons:
+            reason_summary = "; ".join(unverifiable_malformed_reasons[:3])
+            if len(unverifiable_malformed_reasons) > 3:
+                reason_summary += f" (+{len(unverifiable_malformed_reasons) - 3} more)"
+            err = ValueError(
+                f"Cannot advance checkpoint for stream '{self.stream_id}': {reason_summary}."
+            )
+            logger.error("%s", err)
+            return self._handle_failure(
+                err,
+                lease_generation=lease_generation,
+                is_transient=False,
+            )
+
+        if has_reconstructed_valid_cursor:
+            logger.warning(
+                "Stream '%s' advancing valid batch cursor from reconstructed _source/_id fallback "
+                "(has_authentic_es_sort=%s); complete ES sort tuple absent on at least one hit.",
+                self.stream_id,
+                has_authentic_es_sort,
+            )
+
+        # If all hits were poisoned (no valid records), advance checkpoint strictly when
+        # authentic ES sort cursor tuples were observed; otherwise fail safely.
         if not valid_records:
+            if not has_authentic_es_sort:
+                err = ValueError(
+                    f"Cannot advance checkpoint for stream '{self.stream_id}': "
+                    "malformed batch has no verified Elasticsearch sort cursor tuple."
+                )
+                logger.error("%s", err)
+                return self._handle_failure(
+                    err,
+                    lease_generation=lease_generation,
+                    is_transient=False,
+                )
             with UnitOfWork(self._session_factory) as uow:
                 assert uow.checkpoints is not None
                 if dead_letters:

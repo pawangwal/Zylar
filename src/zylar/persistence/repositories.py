@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, func, literal, select
+from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -1147,49 +1147,130 @@ class WorkerInstanceRepository:
         self._session.flush()
         return worker_row
 
+    def _expire_cached_worker(self, clean_id: str) -> None:
+        """Expires any identity-map-cached WorkerInstanceModel for clean_id after Core UPDATE."""
+        for obj in list(self._session.identity_map.values()):
+            if isinstance(obj, WorkerInstanceModel) and obj.worker_instance_id == clean_id:
+                self._session.expire(obj)
+
     def record_cycle_success(self, worker_instance_id: str, processed_count: int = 0) -> None:
-        """Updates last_successful_cycle_at, refreshes heartbeat, and recovers DEGRADED -> ACTIVE."""
-        worker = self.get(worker_instance_id)
-        if worker is None:
-            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
-
-        if worker.status == "STOPPED":
-            return
-
+        """Atomically updates last_successful_cycle_at, refreshes heartbeat, and recovers DEGRADED -> ACTIVE."""
+        clean_id = worker_instance_id.strip()
         now = datetime.now(UTC)
-        worker.last_heartbeat_at = now
-        worker.last_successful_cycle_at = now
-        worker.last_error_code = None
-        if worker.status != "STOPPING":
-            worker.status = "ACTIVE"
+        stmt = (
+            update(WorkerInstanceModel)
+            .where(WorkerInstanceModel.worker_instance_id == clean_id)
+            .values(
+                last_heartbeat_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_heartbeat_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_successful_cycle_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_successful_cycle_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_error_code=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_error_code,
+                    ),
+                    else_=literal(None),
+                ),
+                status=case(
+                    (
+                        WorkerInstanceModel.status.in_(("STOPPED", "STOPPING")),
+                        WorkerInstanceModel.status,
+                    ),
+                    else_=literal("ACTIVE"),
+                ),
+            )
+            .returning(WorkerInstanceModel.worker_instance_id)
+        )
+        updated_id = self._session.execute(
+            stmt, execution_options={"synchronize_session": False}
+        ).scalar_one_or_none()
+        if updated_id is None:
+            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
+        self._expire_cached_worker(clean_id)
         self._session.flush()
 
     record_successful_cycle = record_cycle_success
 
     def record_cycle_failure(self, worker_instance_id: str, error_code: str) -> None:
-        """Updates last_failed_cycle_at, sets DEGRADED status (unless draining/stopped), and records last_error_code."""
-        worker = self.get(worker_instance_id)
-        if worker is None:
-            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
-
-        if worker.status == "STOPPED":
-            return
-
+        """Atomically updates last_failed_cycle_at, sets DEGRADED status (unless draining/stopped), and records last_error_code."""
+        clean_id = worker_instance_id.strip()
         now = datetime.now(UTC)
-        worker.last_heartbeat_at = now
-        worker.last_failed_cycle_at = now
-        worker.last_error_code = error_code[:64] if error_code else "UNKNOWN_ERROR"
-        if worker.status != "STOPPING":
-            worker.status = "DEGRADED"
+        clean_error = error_code[:64] if error_code else "UNKNOWN_ERROR"
+        stmt = (
+            update(WorkerInstanceModel)
+            .where(WorkerInstanceModel.worker_instance_id == clean_id)
+            .values(
+                last_heartbeat_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_heartbeat_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_failed_cycle_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_failed_cycle_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_error_code=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_error_code,
+                    ),
+                    else_=literal(clean_error),
+                ),
+                status=case(
+                    (
+                        WorkerInstanceModel.status.in_(("STOPPED", "STOPPING")),
+                        WorkerInstanceModel.status,
+                    ),
+                    else_=literal("DEGRADED"),
+                ),
+            )
+            .returning(WorkerInstanceModel.worker_instance_id)
+        )
+        updated_id = self._session.execute(
+            stmt, execution_options={"synchronize_session": False}
+        ).scalar_one_or_none()
+        if updated_id is None:
+            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
+        self._expire_cached_worker(clean_id)
         self._session.flush()
 
     def record_shutdown(self, worker_instance_id: str) -> None:
-        """Transitions worker status to STOPPED during graceful shutdown."""
-        worker = self.get(worker_instance_id)
-        if worker is not None:
-            worker.last_heartbeat_at = datetime.now(UTC)
-            worker.status = "STOPPED"
-            self._session.flush()
+        """Atomically transitions worker status to terminal STOPPED during graceful shutdown."""
+        clean_id = worker_instance_id.strip()
+        now = datetime.now(UTC)
+        stmt = (
+            update(WorkerInstanceModel)
+            .where(WorkerInstanceModel.worker_instance_id == clean_id)
+            .values(
+                last_heartbeat_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_heartbeat_at,
+                    ),
+                    else_=literal(now),
+                ),
+                status=literal("STOPPED"),
+            )
+        )
+        self._session.execute(stmt, execution_options={"synchronize_session": False})
+        self._expire_cached_worker(clean_id)
+        self._session.flush()
 
     def get_active_workers(
         self,

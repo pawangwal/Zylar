@@ -403,6 +403,7 @@ def test_worker_ingestion_cross_contract_poison_pill_quarantine():
     """Validates that unparseable or malformed events are quarantined to dead-letter store."""
     stream_id = f"test-cc-poison-{uuid.uuid4().hex[:8]}"
     worker_id = f"worker-test-{uuid.uuid4().hex[:8]}"
+    t0 = datetime(2026, 10, 25, 13, 59, 0, tzinfo=UTC)
 
     poison_hits = [
         {
@@ -425,6 +426,11 @@ def test_worker_ingestion_cross_contract_poison_pill_quarantine():
     mock_es.search.return_value = {"hits": {"hits": poison_hits}}
 
     session_factory = get_database_manager().session_factory
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
+        uow.commit()
+
     worker = CheckpointedIngestionWorker(
         stream_id=stream_id,
         worker_id=worker_id,

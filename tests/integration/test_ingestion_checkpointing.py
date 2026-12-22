@@ -344,10 +344,12 @@ def test_poison_pill_event_quarantined_and_batch_proceeds(session_factory):
                         "timestamp": "INVALID_CORRUPT_TIMESTAMP_DATA",
                         "source_ip": "1.2.3.4",
                     },
+                    "sort": [int(t_start.timestamp() * 1000), "doc-corrupt"],
                 },
                 {
                     "_id": "doc-valid-1",
                     "_source": {"timestamp": t_valid.isoformat(), "source_ip": "198.51.100.77"},
+                    "sort": [int(t_valid.timestamp() * 1000), "doc-valid-1"],
                 },
             ]
         }
@@ -514,10 +516,12 @@ def test_atomic_rollback_on_checkpoint_failure(session_factory):
                 {
                     "_id": "doc-poison-rollback",
                     "_source": {"timestamp": "BAD_TIMESTAMP", "data": "bad"},
+                    "sort": [int(t0.timestamp() * 1000), "doc-poison-rollback"],
                 },
                 {
                     "_id": "doc-valid-rollback",
                     "_source": {"timestamp": t_event.isoformat(), "source_ip": "198.51.100.99"},
+                    "sort": [int(t_event.timestamp() * 1000), "doc-valid-rollback"],
                 },
             ]
         }

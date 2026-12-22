@@ -678,3 +678,333 @@ def test_real_es_poison_pill_uses_own_sort_timestamp_never_hybrid_cursor(
     assert b2.checkpoint_id == "ev-02"
     assert b3.status == "IDLE"
     assert processed == ["ev-01", "ev-02"]
+
+
+def test_real_es_mixed_poison_page_boundaries_and_restart_continuation(
+    es_client: Elasticsearch,
+    session_factory,
+    isolated_env: dict[str, Any],
+):
+    """Tests malformed hits before/after valid hits, mixed timestamps, page boundaries, and restart."""
+    index_name = isolated_env["index_name"]
+    stream_id = isolated_env["stream_id"]
+    test_ip = isolated_env["test_ip"]
+    test_user = isolated_env["test_user"]
+    test_settings = isolated_env["settings"]
+
+    t0_ms = int(datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    t1_ms = int(datetime(2026, 12, 21, 18, 10, 2, 0, tzinfo=UTC).timestamp() * 1000)
+    poison_before = {
+        "timestamp": t0_ms,
+        "event_id": "ev-01-poison",
+        "event_type": "authentication",
+        "source": "ssh-auth",
+        "source_ip": test_ip,
+        "user": test_user,
+        "status": "failed",
+        "details": "Poison before valid",
+    }
+    valid_same_ms = _make_event(
+        "ev-02-valid", "2026-12-21T18:10:00.000500Z", source_ip=test_ip, user=test_user
+    )
+    valid_later = _make_event(
+        "ev-03-valid", "2026-12-21T18:10:02.000250Z", source_ip=test_ip, user=test_user
+    )
+    poison_after = {
+        "timestamp": t1_ms,
+        "event_id": "ev-04-poison",
+        "event_type": "authentication",
+        "source": "ssh-auth",
+        "source_ip": test_ip,
+        "user": test_user,
+        "status": "failed",
+        "details": "Poison after valid",
+    }
+    _index_events(es_client, index_name, [poison_before, valid_same_ms, valid_later, poison_after])
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(
+            stream_id, default_start_time=datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+        )
+        uow.commit()
+
+    processed: list[str] = []
+
+    def _capture(payload: dict[str, Any]) -> dict[str, Any]:
+        for r in payload["raw_logs"]:
+            processed.append(r["event_id"])
+        return {}
+
+    w1 = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-mixed-1",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=_capture,
+        batch_size=2,
+    )
+    b1 = w1.poll_and_process_batch()
+    assert b1.status == "SUCCESS"
+    assert b1.events_processed == 1
+    assert b1.dead_letters_count == 1
+    assert b1.checkpoint_id == "ev-02-valid"
+
+    # Restart with a new worker instance across page boundary
+    w2 = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-mixed-2",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=_capture,
+        batch_size=1,
+    )
+    b2 = w2.poll_and_process_batch()
+    b3 = w2.poll_and_process_batch()
+    b4 = w2.poll_and_process_batch()
+
+    assert b2.status == "SUCCESS" and b2.events_processed == 1 and b2.checkpoint_id == "ev-03-valid"
+    assert (
+        b3.status == "QUARANTINED"
+        and b3.dead_letters_count == 1
+        and b3.checkpoint_id == "ev-04-poison"
+    )
+    assert b4.status == "IDLE"
+    assert processed == ["ev-02-valid", "ev-03-valid"]
+
+
+def test_real_es_malformed_hit_missing_event_id_fails_safely_without_fabricating_cursor(
+    es_client: Elasticsearch,
+    session_factory,
+    isolated_env: dict[str, Any],
+):
+    """Real ES hit with integer timestamp and missing event_id (sort[1] is None) must not fabricate cursor."""
+    index_name = isolated_env["index_name"]
+    stream_id = isolated_env["stream_id"]
+    test_ip = isolated_env["test_ip"]
+    test_user = isolated_env["test_user"]
+    test_settings = isolated_env["settings"]
+
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t0_ms = int(t0.timestamp() * 1000)
+    poison_missing_id = {
+        "timestamp": t0_ms,
+        "event_type": "authentication",
+        "source": "ssh-auth",
+        "source_ip": test_ip,
+        "user": test_user,
+        "status": "failed",
+        "details": "Malformed timestamp and missing event_id",
+    }
+    es_client.index(
+        index=index_name, id="es-doc-missing-eid", document=poison_missing_id, refresh="wait_for"
+    )
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
+        uow.commit()
+
+    worker = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-missing-eid-worker",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=lambda _p: {},
+        batch_size=1,
+    )
+    res = worker.poll_and_process_batch()
+    assert res.status == "TRANSIENT_FAILURE"
+    assert res.checkpoint_timestamp == t0
+    assert res.checkpoint_id is None
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        cp = uow.checkpoints.get(stream_id)
+        assert cp is not None
+        assert cp.last_processed_timestamp == t0
+        assert cp.last_processed_id is None
+        assert cp.retry_count == 1
+
+
+def test_real_es_mixed_batch_missing_event_id_poison_preserves_checkpoint_until_resolved(
+    es_client: Elasticsearch,
+    session_factory,
+    isolated_env: dict[str, Any],
+):
+    """Real ES mixed batch containing a malformed doc without event_id (sort[1] is None) preserves checkpoint across retries and restarts cleanly."""
+    index_name = isolated_env["index_name"]
+    stream_id = isolated_env["stream_id"]
+    test_ip = isolated_env["test_ip"]
+    test_user = isolated_env["test_user"]
+    test_settings = isolated_env["settings"]
+
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t_poison = datetime(2026, 12, 21, 18, 10, 1, 0, tzinfo=UTC)
+    t_valid = datetime(2026, 12, 21, 18, 10, 2, 0, tzinfo=UTC)
+
+    # Real ES allows JSON date arrays in a date-mapped field while omiting event_id produces sort=[ms, None]
+    es_client.index(
+        index=index_name,
+        id="es-doc-mixed-list-ts-no-eid",
+        document={
+            "timestamp": [t_poison.isoformat(), (t_poison + timedelta(seconds=1)).isoformat()],
+            "event_type": "authentication",
+            "source": "ssh-auth",
+            "source_ip": test_ip,
+            "user": test_user,
+            "status": "failed",
+        },
+        refresh="wait_for",
+    )
+    es_client.index(
+        index=index_name,
+        id="es-doc-mixed-valid-after",
+        document={
+            "event_id": "ev-mixed-valid-after",
+            "timestamp": t_valid.isoformat(),
+            "event_type": "authentication",
+            "source": "ssh-auth",
+            "source_ip": test_ip,
+            "user": test_user,
+            "status": "failed",
+        },
+        refresh="wait_for",
+    )
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
+        uow.commit()
+
+    processed: list[str] = []
+    worker = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-mixed-unverifiable-1",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=lambda p: processed.extend(r["event_id"] for r in p["raw_logs"]) or {},
+        batch_size=10,
+    )
+
+    # Poll 1 & 2: repeated failures preserve checkpoint and zero processed incidents/quarantine
+    res1 = worker.poll_and_process_batch()
+    assert res1.status == "TRANSIENT_FAILURE"
+    assert res1.checkpoint_timestamp == t0
+    assert res1.checkpoint_id is None
+    assert processed == []
+
+    # Bypass cooldown for deterministic retry verification
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        cp = uow.checkpoints.get(stream_id)
+        assert cp is not None
+        assert cp.status == "RETRYING"
+        assert cp.retry_count == 1
+        assert uow.checkpoints.get_dead_letter_count(stream_id) == 0
+        cp.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.commit()
+
+    res2 = worker.poll_and_process_batch()
+    assert res2.status == "TRANSIENT_FAILURE"
+    assert res2.checkpoint_timestamp == t0
+    assert processed == []
+
+    # Remediate the ES document (supply authentic event_id keyword so ES emits (sort_ts, sort_id))
+    es_client.index(
+        index=index_name,
+        id="es-doc-mixed-list-ts-no-eid",
+        document={
+            "event_id": "ev-mixed-remediated-poison",
+            "timestamp": [t_poison.isoformat(), (t_poison + timedelta(seconds=1)).isoformat()],
+            "event_type": "authentication",
+            "source": "ssh-auth",
+            "source_ip": test_ip,
+            "user": test_user,
+            "status": "failed",
+        },
+        refresh="wait_for",
+    )
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        cp = uow.checkpoints.get(stream_id)
+        assert cp is not None
+        assert cp.retry_count == 2
+        cp.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.commit()
+
+    # Restart with fresh worker instance -> mixed batch now succeeds, quarantines poison, advances cleanly
+    restarted_worker = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-mixed-unverifiable-2",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=lambda p: processed.extend(r["event_id"] for r in p["raw_logs"]) or {},
+        batch_size=10,
+    )
+    res3 = restarted_worker.poll_and_process_batch()
+    assert res3.status == "SUCCESS"
+    assert res3.events_processed == 1
+    assert res3.dead_letters_count == 1
+    assert res3.checkpoint_timestamp == t_valid
+    assert res3.checkpoint_id == "ev-mixed-valid-after"
+    assert processed == ["ev-mixed-valid-after"]
+    assert restarted_worker.poll_and_process_batch().status == "IDLE"
+
+
+def test_real_es_valid_hit_missing_event_id_uses_reconstructed_cursor_cleanly(
+    es_client: Elasticsearch,
+    session_factory,
+    isolated_env: dict[str, Any],
+):
+    """Real ES valid event without event_id (sort[1] is None) advances via reconstructed _id fallback without looping."""
+    index_name = isolated_env["index_name"]
+    stream_id = isolated_env["stream_id"]
+    test_ip = isolated_env["test_ip"]
+    test_user = isolated_env["test_user"]
+    test_settings = isolated_env["settings"]
+
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 21, 18, 10, 3, 0, tzinfo=UTC)
+    es_client.index(
+        index=index_name,
+        id="es-valid-doc-no-eid",
+        document={
+            "timestamp": t1.isoformat(),
+            "event_type": "authentication",
+            "source": "ssh-auth",
+            "source_ip": test_ip,
+            "user": test_user,
+            "status": "failed",
+        },
+        refresh="wait_for",
+    )
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
+        uow.commit()
+
+    worker = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="es-cp-valid-missing-eid",
+        es_client=es_client,
+        settings=test_settings,
+        session_factory=session_factory,
+        workflow_invoker=lambda _p: {},
+        batch_size=10,
+    )
+    res1 = worker.poll_and_process_batch()
+    assert res1.status == "SUCCESS"
+    assert res1.events_processed == 1
+    assert res1.checkpoint_timestamp == t1
+    assert res1.checkpoint_id == "es-valid-doc-no-eid"
+
+    res2 = worker.poll_and_process_batch()
+    assert res2.status == "IDLE"
