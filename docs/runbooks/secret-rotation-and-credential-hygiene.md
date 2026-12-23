@@ -66,9 +66,10 @@ Changing a role password while `api` and `worker` are still configured with the 
 
 1. Confirm `ZYL-SUP-001` is fixed (`api` consumes `ZYLAR_AUTH_SIGNING_KEY`, not `ZYLAR_JWT_SECRET`).
 2. Generate a new high-entropy secret (>= 32 chars) in the secrets manager / vault (do not log output).
-3. Recreate `api` (`docker compose up -d --force-recreate --no-deps api`). All previously issued JWTs become invalid; operators must re-authenticate.
-4. **Verify:** Confirm an old token receives HTTP `401 Unauthorized` and a newly issued token (using an operator account via protected JSON input file — not CLI password literals) succeeds against `/api/ingestion/status`.
-5. **Rollback:** Restore prior vault key version and recreate `api`.
+3. Update the `ZYLAR_AUTH_SIGNING_KEY` input supplied to Compose (secret manager injection or protected env source — never commit or print it) before recreating the service.
+4. Recreate `api` (`docker compose up -d --force-recreate --no-deps api`). All previously issued JWTs become invalid; operators must re-authenticate.
+5. **Verify:** Confirm an old token receives HTTP `401 Unauthorized` and a newly issued token (using an operator account via protected JSON input file — not CLI password literals) succeeds against `/api/ingestion/status`.
+6. **Rollback:** Restore prior vault key version, update the Compose input, and recreate `api`.
 
 ---
 
@@ -87,9 +88,9 @@ Changing a role password while `api` and `worker` are still configured with the 
    ```
    *(For local HTTP dev only, replace URL with `http://127.0.0.1:9200` and omit `--cacert`. Never use `-k` in production.)*
 3. Update `ZYLAR_ELASTICSEARCH_PASSWORD` (and any API key / `kibana_system` secret — note `ZYL-SUP-024`) in the secrets manager / environment.
-4. Recreate `api` and `worker` (`docker compose up -d --force-recreate --no-deps api worker`).
+4. Recreate `api` and `worker` (`docker compose up -d --force-recreate --no-deps api worker`). If the `sim` profile was running, also recreate `simulator` with the new credential (`docker compose --profile sim up -d --force-recreate --no-deps simulator`).
 5. Verify `/health/ready` reports `elasticsearch: "healthy"` and remove `${ES_NEW_PW_FILE}`.
-6. **Rollback:** Revert Elasticsearch user password via API using previous secret version, revert env config, recreate `api`/`worker`.
+6. **Rollback:** Prepare a protected curl config file containing the **new** password (or a separate authorized credential — the old `${ES_CURL_CONFIG_FILE}` is invalid after step 2), revert the Elasticsearch user password via API, revert env config, and recreate `api`/`worker` (plus `simulator` if active).
 
 ---
 

@@ -176,8 +176,8 @@ def test_init_postgres_sh_quoting_and_control_character_rejection(tmp_path):
     sql_in = captured.read_text(encoding="utf-8")
     argv_txt = captured_args.read_text(encoding="utf-8")
     assert "\\set migration_password 'pa''ss''''word'" in sql_in
-    assert "\\set app_password 'back\\slash\\\\pw'" in sql_in
-    assert "\\set read_password 'mix''ed\\pw$1'" in sql_in
+    assert "\\set app_password 'back\\\\slash\\\\\\\\pw'" in sql_in
+    assert "\\set read_password 'mix''ed\\\\pw$1'" in sql_in
     assert "pa'ss" not in argv_txt
     assert "back\\slash" not in argv_txt
     assert "mix'ed" not in argv_txt

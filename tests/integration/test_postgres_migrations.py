@@ -62,17 +62,24 @@ def _cleanup_owned_container(container_id: str, expected_run_id: str) -> None:
             raise RuntimeError(
                 f"Refusing to remove container {container_id}: ownership labels do not match run {expected_run_id}."
             )
-        subprocess.run(
+        rm_res = subprocess.run(
             ["docker", "rm", "-f", "-v", container_id],
             capture_output=True,
             text=True,
             timeout=30,
         )
+        if rm_res.returncode != 0:
+            err_text = (rm_res.stderr or rm_res.stdout or "").strip()
+            if "no such container" not in err_text.lower():
+                raise RuntimeError(
+                    f"Failed to remove ephemeral container {container_id} (rc={rm_res.returncode}): {err_text}"
+                )
     except RuntimeError:
         raise
-    except Exception:
-        # Container may already be removed; do not mask primary setup exception.
-        pass
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unexpected error removing ephemeral container {container_id}: {type(exc).__name__}"
+        ) from exc
 
 
 def _sanitized_container_diagnostics(
@@ -180,6 +187,8 @@ def _start_ephemeral_pg_container(run_id: str) -> dict[str, Any]:
     container_name = f"zylar-test-pg-mig-{run_id}"
 
     container_id = ""
+    docker_env = dict(os.environ)
+    docker_env["POSTGRES_PASSWORD"] = admin_pass
     try:
         run_res = subprocess.run(
             [
@@ -199,12 +208,13 @@ def _start_ephemeral_pg_container(run_id: str) -> dict[str, Any]:
                 "-e",
                 f"POSTGRES_USER={admin_user}",
                 "-e",
-                f"POSTGRES_PASSWORD={admin_pass}",
+                "POSTGRES_PASSWORD",
                 EPHEMERAL_PG_IMAGE,
             ],
             capture_output=True,
             text=True,
             timeout=60,
+            env=docker_env,
         )
         if run_res.returncode != 0:
             raise RuntimeError(

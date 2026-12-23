@@ -23,9 +23,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import queue
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -146,6 +150,60 @@ def _run_takeover_subprocess(
 # -----------------------------------------------------------------------------
 # Drill Orchestrator
 # -----------------------------------------------------------------------------
+def _validate_disposable_drill_target(target_url: str, *, explicit_db_url: bool) -> None:
+    """Fail-closed guard preventing live drill execution against shared operational databases."""
+    if target_url.startswith("sqlite"):
+        return
+    if not explicit_db_url and os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DRILL", "").strip() != "1":
+        raise RuntimeError(
+            "Live worker crash drill refuses implicit settings.database_url. "
+            "Supply an explicit disposable database via ZYLAR_DRILL_DATABASE_URL (or db_url) "
+            "and avoid shared operational databases."
+        )
+    parsed = urllib.parse.urlsplit(target_url)
+    db_name = (parsed.path or "").lstrip("/").strip().lower()
+    if db_name in ("", "zylar_db", "postgres") and os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DRILL", "").strip() != "1":
+        raise RuntimeError(
+            f"Live worker crash drill refuses target database '{db_name or '<empty>'}' "
+            "without explicit disposable confirmation (ZYLAR_ALLOW_DISPOSABLE_DRILL=1)."
+        )
+
+
+def _read_ready_line_with_deadline(
+    proc: subprocess.Popen[str],
+    marker: str,
+    timeout_seconds: float,
+) -> str:
+    """Reads subprocess stdout with a cross-platform hard deadline using a reader thread."""
+    if proc.stdout is None:
+        return ""
+    line_queue: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                line_queue.put(line)
+        finally:
+            line_queue.put(None)
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        try:
+            item = line_queue.get(timeout=remaining)
+        except queue.Empty:
+            return ""
+        if item is None:
+            return ""
+        if marker in item:
+            return item.strip()
+
+
 def run_worker_crash_drill(
     db_url: str | None = None,
     lease_seconds: int = 3,
@@ -153,6 +211,7 @@ def run_worker_crash_drill(
 ) -> dict[str, Any]:
     """Executes the end-to-end worker crash and lease takeover drill."""
     settings = get_settings()
+    explicit_db_url = db_url is not None
     target_url = db_url or str(settings.database_url)
 
     if dry_run:
@@ -177,10 +236,14 @@ def run_worker_crash_drill(
             ],
         }
 
+    _validate_disposable_drill_target(target_url, explicit_db_url=explicit_db_url)
+
     drill_run_id = uuid.uuid4().hex[:8]
     stream_id = f"crash-drill-{drill_run_id}"
     worker_a_id = f"worker-a-{drill_run_id}"
     worker_b_id = f"worker-b-{drill_run_id}"
+    child_env = dict(os.environ)
+    child_env["ZYLAR_DRILL_DATABASE_URL"] = target_url
 
     logger.info("Starting Worker Crash Drill (run=%s, stream=%s)...", drill_run_id, stream_id)
     engine = create_engine(target_url)
@@ -208,8 +271,6 @@ def run_worker_crash_drill(
             str(Path(__file__).resolve()),
             "--mode",
             "worker",
-            "--db-url",
-            target_url,
             "--stream-id",
             stream_id,
             "--worker-id",
@@ -222,22 +283,24 @@ def run_worker_crash_drill(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=child_env,
         )
 
-        # 2. Wait for Worker A to commit initial watermark
+        # 2. Wait for Worker A to commit initial watermark (hard cross-platform deadline)
         logger.info("Waiting for Worker A to acquire lease and commit watermark...")
-        ready_line = ""
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
-            if proc_a.stdout is not None:
-                line = proc_a.stdout.readline()
-                if "WORKER_READY_FOR_CRASH" in line:
-                    ready_line = line.strip()
-                    break
-            time.sleep(0.1)
+        ready_line = _read_ready_line_with_deadline(
+            proc_a,
+            "WORKER_READY_FOR_CRASH",
+            timeout_seconds=15.0,
+        )
 
         if not ready_line:
-            stdout, stderr = proc_a.communicate(timeout=2)
+            if proc_a.poll() is None:
+                proc_a.kill()
+            try:
+                stdout, stderr = proc_a.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", "<timed out collecting output>"
             raise RuntimeError(
                 f"Worker A failed to initialize within deadline. stdout: {stdout}, stderr: {stderr}"
             )
@@ -284,8 +347,6 @@ def run_worker_crash_drill(
             str(Path(__file__).resolve()),
             "--mode",
             "takeover",
-            "--db-url",
-            target_url,
             "--stream-id",
             stream_id,
             "--worker-id",
@@ -298,6 +359,7 @@ def run_worker_crash_drill(
             capture_output=True,
             text=True,
             timeout=10,
+            env=child_env,
         )
         immediate_blocked = res_early.returncode == 2 or "TAKEOVER_BLOCKED" in res_early.stdout
         if not immediate_blocked:
@@ -323,8 +385,6 @@ def run_worker_crash_drill(
             str(Path(__file__).resolve()),
             "--mode",
             "takeover",
-            "--db-url",
-            target_url,
             "--stream-id",
             stream_id,
             "--worker-id",
@@ -337,6 +397,7 @@ def run_worker_crash_drill(
             capture_output=True,
             text=True,
             timeout=10,
+            env=child_env,
         )
         if res_b.returncode != 0 or "TAKEOVER_SUCCESS" not in res_b.stdout:
             raise RuntimeError(
@@ -425,19 +486,20 @@ def main() -> int:
         default="orchestrator",
         help="Subcommand execution mode",
     )
-    parser.add_argument("--db-url", default=None, help="Database connection URL")
     parser.add_argument("--stream-id", default=None, help="Stream ID for worker/takeover")
     parser.add_argument("--worker-id", default=None, help="Worker ID for worker/takeover")
     parser.add_argument("--lease-seconds", type=int, default=3, help="Lease duration in seconds")
     parser.add_argument("--dry-run", action="store_true", help="Validate plan without execution")
     args = parser.parse_args()
 
+    env_db_url = os.environ.get("ZYLAR_DRILL_DATABASE_URL")
+
     if args.mode == "worker":
-        if not args.db_url or not args.stream_id or not args.worker_id:
-            logger.error("Worker mode requires --db-url, --stream-id, and --worker-id")
+        if not env_db_url or not args.stream_id or not args.worker_id:
+            logger.error("Worker mode requires ZYLAR_DRILL_DATABASE_URL, --stream-id, and --worker-id")
             return 1
         _run_worker_subprocess(
-            db_url=args.db_url,
+            db_url=env_db_url,
             stream_id=args.stream_id,
             worker_id=args.worker_id,
             lease_seconds=args.lease_seconds,
@@ -445,11 +507,11 @@ def main() -> int:
         return 0
 
     if args.mode == "takeover":
-        if not args.db_url or not args.stream_id or not args.worker_id:
-            logger.error("Takeover mode requires --db-url, --stream-id, and --worker-id")
+        if not env_db_url or not args.stream_id or not args.worker_id:
+            logger.error("Takeover mode requires ZYLAR_DRILL_DATABASE_URL, --stream-id, and --worker-id")
             return 1
         return _run_takeover_subprocess(
-            db_url=args.db_url,
+            db_url=env_db_url,
             stream_id=args.stream_id,
             worker_id=args.worker_id,
             lease_seconds=args.lease_seconds,
@@ -457,7 +519,7 @@ def main() -> int:
 
     try:
         result = run_worker_crash_drill(
-            db_url=args.db_url,
+            db_url=env_db_url,
             lease_seconds=args.lease_seconds,
             dry_run=args.dry_run,
         )

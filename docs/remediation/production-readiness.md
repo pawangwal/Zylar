@@ -7,7 +7,7 @@
 **Last Updated:** 2026-12-22 *(updated with Phase 9 Exit Review `[WT]` corrections for `R9-01`–`R9-04` and `R9-10`–`R9-12`, explicit authentic-vs-reconstructed ES cursor contract, narrowed evidence statements: surviving ES distinct-ms observation is not historical zero-omission proof, captured backups are not verified restoration, `P12.04`/`P12.05` remain `PASS WITH APPROVED DEFERRAL` / production release blockers, and CodeRabbit remains `NOT PERFORMED`)*
 
 > [!CAUTION]
-> While Phase 9 security/functional fixes (`ZYL-SUP-001`–`010`, `012`, `025`, `013-A`, `014-A`, `015-A`, `016-A`, `023-A`, `026-A`, and `ZYL-P9-001`–`005`) are verified at SHA `209499c1ee805e1c5698da97ba079842499c7c84`, Zylar remains **NOT QUALIFIED FOR PRODUCTION** pending human Phase 9 exit approval and completion of **Phases 10–13** (transactional UoW/fencing/DLQ, DR drills, architecture/packaging cleanup, performance/CI/observability, Playwright visual verification, and AI/ML calibration) plus CodeRabbit / independent Gate 1–2 approvals.
+> While Phase 9 security/functional fixes (`ZYL-SUP-001`–`010`, `012`, `025`, `013-A`, `014-A`, `015-A`, `016-A`, `023-A`, `026-A`, and `ZYL-P9-001`–`005`) span commit `209499c1ee805e1c5698da97ba079842499c7c84` through subsequent remediation commits (`6162d42`, `12a5f71`, and the post-CodeRabbit remediation commit — see [findings-register.md](findings-register.md) and [progress-tracker.md](progress-tracker.md) for per-finding revision evidence), Zylar remains **NOT QUALIFIED FOR PRODUCTION** pending human Phase 9 exit approval, resolution or explicit owner risk acceptance of CodeRabbit Finding **#19** (`dead_letter_events` duplicate malformed `event_id`), configuration of `main` branch protection / rulesets, and completion of **Phases 10–13**.
 
 ---
 
@@ -43,7 +43,7 @@
 | 10 | CI/CD | Lint, type, security, fail-closed PG, collection & image jobs | `PARTIAL` | `023-A` mandatory PG/ES CI gate passed (`51046265395`, `643/643`); `023-B` (`P12.05`) scans, coverage ratchet & Playwright open |
 | 11 | Documentation | Accurate, safe, reconciled docs | `PARTIAL` | Phase 9 evidence reconciled (`209499c`); root `README.md` held untouched; runbooks `UNVERIFIED` until `P12.08` |
 | 12 | AI/ML | Evaluated or disabled/experimental with clear authority | `FAIL` | `012` containment passed; `ZYL-SUP-018`, `021`, `022` open (Phases 10/13) |
-| 13 | Review | Independent, security, DB reviews; residual risks accepted | `PARTIAL` | Historical pre-implementation Gate 1 noncompliance disclosed (no retrospective approval claimed); current-state independent security/DB/scope reviews completed (`6162d42` + `[WT]` findings fixes); CodeRabbit `NOT PERFORMED`; Phase 10–13 Gate 1/2 pending |
+| 13 | Review | Independent, security, DB reviews; residual risks accepted | `PARTIAL` | **Owner-approved retrospective governance exception** recorded for historical Phase 9 pre-implementation Gate 1 absence (explicitly noting pre-implementation approval did **not** occur); current-state independent security/DB/scope reviews completed (`6162d42` + `12a5f71`); CodeRabbit reviewed `12a5f71` (27/28 remediated; **#19 remains OPEN — NOT approved as a merge exception**); **`main` branch protection & rulesets are NOT configured (`404` / `[]`)**; Phase 10–13 Gate 1/2 pending |
 | 14 | Release approval | Explicit authorized sign-off | `BLOCKED` | Phase 9 `VERIFIED — AWAITING FINAL APPROVAL`; Gates 1–13 unsatisfied for production release |
 
 ---

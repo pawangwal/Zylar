@@ -213,3 +213,71 @@ def test_missing_source_ip_never_aggregates_unrelated_events():
     assert not any(rm.rule_id == "RULE_BRUTE_FORCE_AUTH" for rm in res.rule_matches)
     assert not any(rm.rule_id == "RULE_PASSWORD_SPRAY" for rm in res.rule_matches)
     assert not any(rm.rule_id == "RULE_RANSOMWARE_MASS_ENCRYPTION" for rm in res.rule_matches)
+
+
+def test_deduplication_scoped_by_producer_identity():
+    """Same event_id from distinct sources must not suppress alerts; same source still deduplicates."""
+    now = datetime.now(UTC)
+    cross_source = [
+        {
+            "source": "source-a",
+            "event_id": "shared-1",
+            "event_type": "info",
+            "details": "Benign startup message",
+            "timestamp": now.isoformat(),
+        },
+        {
+            "source": "source-b",
+            "event_id": "shared-1",
+            "event_type": "ransomware",
+            "details": "Detected ransomware payload",
+            "timestamp": now.isoformat(),
+        },
+    ]
+    res = evaluate_detection_rules(cross_source)
+    assert res.is_attack is True
+    assert any(rm.rule_id == "RULE_RANSOMWARE_INDICATOR" for rm in res.rule_matches)
+
+
+def test_benign_context_filters_ransom_note_text_only():
+    now = datetime.now(UTC)
+    events = [
+        {
+            "source": "audit",
+            "event_id": "edu-note-1",
+            "event_type": "audit",
+            "details": "Completed training on how to recognize a ransom note",
+            "timestamp": now.isoformat(),
+        }
+    ]
+    res = evaluate_detection_rules(events)
+    assert res.is_attack is False
+
+
+def test_canonical_username_case_preserved_in_grouping():
+    now = datetime.now(UTC)
+    auth_events = [
+        {
+            "source": "ssh",
+            "event_id": f"case-auth-lower-{i}",
+            "source_ip": "198.51.100.77",
+            "user": "alice",
+            "event_type": "authentication",
+            "status": "failed",
+            "timestamp": (now + timedelta(seconds=i)).isoformat(),
+        }
+        for i in range(3)
+    ] + [
+        {
+            "source": "ssh",
+            "event_id": f"case-auth-upper-{i}",
+            "source_ip": "198.51.100.77",
+            "user": "Alice",
+            "event_type": "authentication",
+            "status": "failed",
+            "timestamp": (now + timedelta(seconds=3 + i)).isoformat(),
+        }
+        for i in range(2)
+    ]
+    res = evaluate_detection_rules(auth_events)
+    assert not any(rm.rule_id == "RULE_BRUTE_FORCE_AUTH" for rm in res.rule_matches)

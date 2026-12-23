@@ -105,8 +105,10 @@ def bootstrap_admin(
     if not clean_password:
         raise ValueError("Administrator password cannot be empty or whitespace.")
 
-    with psycopg.connect(clean_url, autocommit=False) as conn:
+    with psycopg.connect(clean_url, autocommit=False, connect_timeout=10) as conn:
         with conn.cursor() as cur:
+            cur.execute("SET LOCAL lock_timeout = '10s'")
+            cur.execute("SET LOCAL statement_timeout = '30s'")
             if expected_user is not None or require_non_superuser:
                 cur.execute(
                     "SELECT current_user, r.rolsuper FROM pg_roles r WHERE r.rolname = current_user"
@@ -174,19 +176,9 @@ def main() -> int:
         description="Idempotently bootstrap initial Zylar administrator into PostgreSQL."
     )
     parser.add_argument(
-        "--db-url",
-        default=os.environ.get("ZYLAR_ADMIN_DATABASE_URL") or os.environ.get("ZYLAR_DATABASE_URL"),
-        help="Administrative database connection URL (prefer env var over CLI arg)",
-    )
-    parser.add_argument(
         "--username",
         default=os.environ.get("ZYLAR_BOOTSTRAP_ADMIN_USERNAME"),
         help="Administrator username (normalized to lowercase)",
-    )
-    parser.add_argument(
-        "--password",
-        default=os.environ.get("ZYLAR_BOOTSTRAP_ADMIN_PASSWORD"),
-        help="Administrator password (prefer env var/secret injection over CLI arg)",
     )
     parser.add_argument(
         "--expected-user",
@@ -202,11 +194,15 @@ def main() -> int:
 
     try:
         raw_env = os.environ.get("ZYLAR_ENVIRONMENT", "development")
+        env_db_url = os.environ.get("ZYLAR_ADMIN_DATABASE_URL") or os.environ.get(
+            "ZYLAR_DATABASE_URL"
+        )
+        env_password = os.environ.get("ZYLAR_BOOTSTRAP_ADMIN_PASSWORD")
         db_url, username, password = validate_bootstrap_config(
             environment=raw_env,
-            conn_url=args.db_url,
+            conn_url=env_db_url,
             admin_username=args.username,
-            admin_password=args.password,
+            admin_password=env_password,
         )
         bootstrap_admin(
             conn_url=db_url,

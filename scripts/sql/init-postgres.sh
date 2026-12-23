@@ -47,10 +47,11 @@ validate_role_password() {
   fi
 }
 
-# Escape single quotes for psql \set string literals and feed via stdin
-# so passwords never appear in psql command-line arguments (/proc/<pid>/cmdline).
+# Escape backslashes first (psql \set decodes backslashes inside quoted args),
+# then single quotes, and feed via stdin so passwords never appear in /proc/<pid>/cmdline.
 sql_escape() {
   local raw="$1"
+  raw="${raw//\\/\\\\}"
   printf '%s' "${raw//\'/\'\'}"
 }
 

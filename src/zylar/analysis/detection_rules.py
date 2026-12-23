@@ -190,9 +190,13 @@ def _find_windowed_password_spray(
 
 
 def _deduplicate_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drops duplicate dict events sharing an identical non-empty event_id."""
+    """Drops duplicate dict events sharing an identical (source, event_id) pair.
+
+    Scoping deduplication by producer identity matches EventNormalizer/persistence
+    semantics so identical event_ids from distinct sources are never dropped.
+    """
     deduped: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
+    seen_ids: set[tuple[str, str]] = set()
     for e in events:
         if not isinstance(e, dict):
             continue
@@ -200,9 +204,11 @@ def _deduplicate_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if raw_id is not None:
             eid = str(raw_id).strip()
             if eid:
-                if eid in seen_ids:
+                source = str(e.get("source") or "").strip()
+                key = (source, eid)
+                if key in seen_ids:
                     continue
-                seen_ids.add(eid)
+                seen_ids.add(key)
         deduped.append(e)
     return deduped
 
@@ -246,7 +252,7 @@ def evaluate_detection_rules(
         if (
             event_type == "ransomware"
             or has_ext
-            or has_ransom_note
+            or (has_ransom_note and (event_type in _FILE_ENCRYPTION_TYPES or not is_benign_ctx))
             or (has_rw_term and (event_type in _FILE_ENCRYPTION_TYPES or not is_benign_ctx))
         ):
             rw_indicator_events.append(e)
@@ -286,7 +292,7 @@ def evaluate_detection_rules(
         if not src_entity:
             # Never merge unrelated events lacking host/source_ip into a shared "unknown" bucket
             continue
-        user = str(e.get("user") or e.get("username") or "").strip().lower()
+        user = str(e.get("user") or e.get("username") or "").strip()
         ts = _parse_timestamp(e.get("timestamp"))
         mass_encryptions[(src_entity, user)].append((ts, e))
 
@@ -328,7 +334,7 @@ def evaluate_detection_rules(
         if not src_ip:
             # Never aggregate unrelated missing-source_ip authentication events together
             continue
-        user = str(e.get("user") or e.get("username") or "").strip().lower()
+        user = str(e.get("user") or e.get("username") or "").strip()
         if not user:
             continue
 

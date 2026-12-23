@@ -69,17 +69,24 @@ def _cleanup_owned_container(container_id: str, expected_run_id: str) -> None:
             raise RuntimeError(
                 f"Refusing to remove container {container_id}: ownership labels do not match run {expected_run_id}."
             )
-        subprocess.run(
+        rm_res = subprocess.run(
             ["docker", "rm", "-f", "-v", container_id],
             capture_output=True,
             text=True,
             timeout=30,
         )
+        if rm_res.returncode != 0:
+            err_text = (rm_res.stderr or rm_res.stdout or "").strip()
+            if "no such container" not in err_text.lower():
+                raise RuntimeError(
+                    f"Failed to remove ephemeral container {container_id} (rc={rm_res.returncode}): {err_text}"
+                )
     except RuntimeError:
         raise
-    except Exception:
-        # Container may already be removed; do not mask primary setup exception.
-        pass
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unexpected error removing ephemeral container {container_id}: {type(exc).__name__}"
+        ) from exc
 
 
 def _sanitized_container_diagnostics(
@@ -209,12 +216,13 @@ def _start_ephemeral_pg_container(run_id: str) -> dict[str, Any]:
                 "-e",
                 f"POSTGRES_USER={admin_user}",
                 "-e",
-                f"POSTGRES_PASSWORD={admin_pass}",
+                "POSTGRES_PASSWORD",
                 EPHEMERAL_PG_IMAGE,
             ],
             capture_output=True,
             text=True,
             timeout=60,
+            env={**os.environ, "POSTGRES_PASSWORD": admin_pass},
         )
         if run_res.returncode != 0:
             raise RuntimeError(
@@ -268,8 +276,13 @@ def _resolve_isolation_mode() -> str:
     return "unavailable"
 
 
+_IS_STRICT = os.environ.get("ZYLAR_REQUIRE_POSTGRES", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+) or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
 _ISOLATION_MODE = _resolve_isolation_mode()
-if _ISOLATION_MODE == "unavailable" and os.environ.get("ZYLAR_REQUIRE_POSTGRES") == "1":
+if _ISOLATION_MODE == "unavailable" and _IS_STRICT:
     raise RuntimeError(
         "PostgreSQL role-privilege tests require a running Docker daemon to launch a "
         "dedicated test-owned ephemeral PostgreSQL 16 container. Database comments and "

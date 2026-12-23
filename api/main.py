@@ -121,6 +121,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.info("Shared Elasticsearch client closed.")
         except Exception as exc:
             logger.warning("Error during Elasticsearch client closure: %s", exc)
+        finally:
+            app.state.es_client = None
 
     try:
         db_manager.dispose()

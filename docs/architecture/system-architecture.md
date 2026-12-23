@@ -1,7 +1,7 @@
-# Zylar System Architecture (Current Implemented Baseline)
+# Zylar System Architecture (Phase 8 Historical Snapshot — Pre-Phase-9 Hardening)
 
-**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (dirty tree preserved)  
-**Purpose:** Documents the **currently implemented** system architecture, verified contracts, and known implementation drift. For the intended end-state architecture, see [target-state.md](target-state.md). For qualification status, see [production-readiness.md](../remediation/production-readiness.md).
+**Snapshot Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (historical Phase 8 snapshot; see Phase 9 notes below)  
+**Purpose:** Preserves the **Phase 8 snapshot** of system architecture, verified contracts, and drift observed at `7dc5102`. Several items changed during Phase 9 (for example: dashboard now honors `effective_api_url` / `ZYLAR_API_URL`, Prometheus scrapes `/metrics`, and both `api` and `worker` mount `reports_data`). For the intended end-state architecture, see [target-state.md](target-state.md). For qualification status, see [production-readiness.md](../remediation/production-readiness.md).
 
 > [!WARNING]
 > This file describes **current source behavior including unresolved defects**. Zylar is **not currently production-qualified**; do not treat documented components as verified operational guarantees.

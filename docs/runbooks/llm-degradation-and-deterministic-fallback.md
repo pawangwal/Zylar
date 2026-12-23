@@ -3,13 +3,13 @@
 > [!WARNING]
 > **Verification Status: `UNVERIFIED` / `PARTIAL` (`ZYL-SUP-018`, `ZYL-SUP-012`).** Commands below have **not** been executed in Phase 8. Contrary to earlier versions, **no circuit breaker and no `ollama_request_timeout_seconds` (`5.0s`) setting currently exist in code**; Ollama calls reuse `ZYLAR_REQUEST_TIMEOUT_SECONDS` (default `10` seconds).
 
-## 1. Architectural Role of LLM Inference
+## 1. Architectural Role of LLM Inference (Target vs Current)
 
-Local Ollama inference is strictly an **optional, advisory-only enrichment layer**:
+The **target** role of local Ollama inference is strictly an **optional, advisory-only enrichment layer** (see [../architecture/target-state.md](../architecture/target-state.md)):
 1. **Detection (`src/zylar/analysis/detection_rules.py`):** Deterministic rules.
 2. **Risk Scoring (`src/zylar/analysis/risk_scoring.py`):** Deterministic weighted policy.
 3. **Correlation (`src/zylar/analysis/correlation_service.py`):** NetworkX graph analysis.
-4. **LLM Scope:** Advisory summaries and mitigation suggestions only — never authoritative for identity, authorization, incident identity, durable state, or automatic execution.
+4. **Target LLM Scope:** Advisory summaries and mitigation suggestions only — never authoritative for identity, authorization, incident identity, durable state, or automatic execution. *(Current limitation: when no deterministic rule classifies an anomaly, `agents/classifier_agent.py` can still supply `attack_classification`, which feeds the report idempotency key and persisted incident until Phase 10/13 removes that dependency.)*
 
 ---
 

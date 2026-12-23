@@ -93,14 +93,19 @@ export PGPASSFILE="/run/secrets/zylar_drill_pgpass"  # mode 0600
 sha256sum --check "${CHECKSUM_FILE}"
 pg_restore --list "${BACKUP_FILE}" > /dev/null
 
-# 2. Fail if target database ALREADY exists (no DROP DATABASE in default restore path!)
+# 2. Provision required least-privilege roles on a fresh isolated PostgreSQL instance
+#    (before creating the restore database owned by zylar_migration).
+psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres \
+  -f scripts/sql/00_init_roles.sql
+
+# 3. Fail if target database ALREADY exists (no DROP DATABASE in default restore path!)
 psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres \
   -v restore_db="${RESTORE_DB}" -v drill_id="${DRILL_ID}" <<'SQL'
 SELECT format('CREATE DATABASE %I OWNER zylar_migration', :'restore_db') \gexec
 SELECT format('COMMENT ON DATABASE %I IS %L', :'restore_db', 'zylar_drill_owner=' || :'drill_id') \gexec
 SQL
 
-# 3. Restore with strict error exit (--exit-on-error --single-transaction)
+# 4. Restore with strict error exit (--exit-on-error --single-transaction)
 pg_restore --exit-on-error --single-transaction \
   -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U zylar_migration -d "${RESTORE_DB}" \
   --no-owner --role=zylar_migration \

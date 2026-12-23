@@ -252,8 +252,9 @@ def test_validate_bootstrap_config_rejects_defaults_in_restricted_env(env: str):
 
 def test_init_postgres_sh_normalizes_and_validates_environment():
     """init-postgres.sh must normalize ZYLAR_ENVIRONMENT and fail closed on unknown or restricted-missing envs."""
-    init_sh = (SQL_FILE_PATH.parent / "init-postgres.sh").read_text(encoding="utf-8")
-    assert "\r\n" not in init_sh, "init-postgres.sh must maintain LF line endings"
+    init_sh_bytes = (SQL_FILE_PATH.parent / "init-postgres.sh").read_bytes()
+    assert b"\r\n" not in init_sh_bytes, "init-postgres.sh must maintain LF line endings"
+    init_sh = init_sh_bytes.decode("utf-8")
     assert "tr '[:upper:]' '[:lower:]'" in init_sh
     assert "case \"${ENV_NAME}\" in" in init_sh
     assert "production|staging)" in init_sh

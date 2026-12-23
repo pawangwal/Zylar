@@ -68,23 +68,23 @@ def test_run_workflow_does_not_map_generic_persistence_error_to_409(workflow_cli
     assert "db write failed" not in resp.text
 
 
-def test_workflow_client_fixture_preserves_unrelated_dependency_overrides():
-    sentinel_dep = object()
-    sentinel_override = object()
-    app.dependency_overrides[sentinel_dep] = sentinel_override  # type: ignore[index]
+@pytest.fixture
+def sentinel_override():
+    dep = object()
+    override = object()
+    app.dependency_overrides[dep] = override  # type: ignore[index]
     try:
-        had_override = get_current_user in app.dependency_overrides
-        previous_override = app.dependency_overrides.get(get_current_user)
-        app.dependency_overrides[get_current_user] = lambda: UserPrincipal(
-            subject="test_analyst",
-            role=Role.ANALYST,
-        )
-        client = TestClient(app)
-        client.close()
-        if had_override:
-            app.dependency_overrides[get_current_user] = previous_override
-        else:
-            app.dependency_overrides.pop(get_current_user, None)
-        assert app.dependency_overrides.get(sentinel_dep) is sentinel_override
+        yield dep, override
     finally:
-        app.dependency_overrides.pop(sentinel_dep, None)
+        app.dependency_overrides.pop(dep, None)
+
+
+def test_workflow_client_fixture_preserves_unrelated_dependency_overrides(
+    sentinel_override,
+    workflow_client: TestClient,
+):
+    dep, override = sentinel_override
+    assert workflow_client is not None
+    assert app.dependency_overrides.get(dep) is override
+    # Also confirm get_current_user override was installed by the real fixture.
+    assert get_current_user in app.dependency_overrides

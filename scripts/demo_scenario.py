@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
+import urllib.parse
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -92,28 +94,44 @@ def run_demo_lifecycle(
         demo_user,
     )
 
+    event_ids = [f"demo-ev-{demo_run_id}-{i}" for i in range(5)]
+    ev_params = {f"e{i}": eid for i, eid in enumerate(event_ids)}
+    ev_placeholders = ", ".join(f":e{i}" for i in range(len(event_ids)))
+    parsed_db = urllib.parse.urlsplit(str(settings.database_url))
+    db_name = (parsed_db.path or "").lstrip("/").strip().lower()
+    is_disposable_demo = (
+        str(settings.database_url).startswith("sqlite")
+        or os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DEMO", "").strip() == "1"
+    )
+    if db_name in ("zylar_db", "postgres") and not is_disposable_demo:
+        raise RuntimeError(
+            f"Live demo refuses shared database '{db_name}' without explicit disposable "
+            "confirmation (ZYLAR_ALLOW_DISPOSABLE_DEMO=1)."
+        )
+
     db_manager = DatabaseManager(settings)
     session_factory = db_manager.session_factory
 
-    # 1. Clean up any previous artifacts specifically scoped to this run ID
+    # 1. Clean up any previous artifacts specifically scoped to this exact run's event IDs
     with db_manager.engine.connect() as conn:
         with conn.begin():
             conn.execute(
                 text(
                     "DELETE FROM incidents WHERE id IN ("
-                    "  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id LIKE :pfx"
+                    f"  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id IN ({ev_placeholders})"
                     ")"
                 ),
-                {"pfx": f"demo-ev-{demo_run_id}%"},
+                ev_params,
             )
             conn.execute(
                 text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
                 {"sid": stream_id},
             )
-            conn.execute(
-                text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
-                {"demo_ip": demo_ip},
-            )
+            if is_disposable_demo:
+                conn.execute(
+                    text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
+                    {"demo_ip": demo_ip},
+                )
             conn.execute(
                 text("DELETE FROM user_history WHERE username = :u"),
                 {"u": demo_user},
@@ -156,14 +174,13 @@ def run_demo_lifecycle(
         res1 = worker1.run_poll_cycle()
         logger.info("Cycle 1 complete: events_read=%d, events_processed=%d", res1.events_read, res1.events_processed)
 
-        # Authoritatively verify incident created in PostgreSQL via event references
-        ev_pfx = f"demo-ev-{demo_run_id}%"
+        # Authoritatively verify incident created in PostgreSQL via exact event references
         with db_manager.engine.connect() as conn:
             row = conn.execute(
                 text(
-                    "SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id LIKE :pfx"
+                    f"SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id IN ({ev_placeholders})"
                 ),
-                {"pfx": ev_pfx},
+                ev_params,
             ).fetchone()
             incidents_count = int(row[0]) if row and row[0] is not None else 0
 
@@ -187,9 +204,9 @@ def run_demo_lifecycle(
         with db_manager.engine.connect() as conn:
             row_replay = conn.execute(
                 text(
-                    "SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id LIKE :pfx"
+                    f"SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id IN ({ev_placeholders})"
                 ),
-                {"pfx": ev_pfx},
+                ev_params,
             ).fetchone()
             replay_incidents_count = int(row_replay[0]) if row_replay and row_replay[0] is not None else 0
 
@@ -246,19 +263,20 @@ def run_demo_lifecycle(
                 conn.execute(
                     text(
                         "DELETE FROM incidents WHERE id IN ("
-                        "  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id LIKE :pfx"
+                        f"  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id IN ({ev_placeholders})"
                         ")"
                     ),
-                    {"pfx": f"demo-ev-{demo_run_id}%"},
+                    ev_params,
                 )
                 conn.execute(
                     text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
                     {"sid": stream_id},
                 )
-                conn.execute(
-                    text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
-                    {"demo_ip": demo_ip},
-                )
+                if is_disposable_demo:
+                    conn.execute(
+                        text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
+                        {"demo_ip": demo_ip},
+                    )
                 conn.execute(
                     text("DELETE FROM user_history WHERE username = :u"),
                     {"u": demo_user},
