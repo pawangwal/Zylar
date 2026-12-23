@@ -175,3 +175,64 @@ def test_fetch_threat_graph_success_and_timeout():
         assert res_502["status"] == "unavailable"
         assert "502" in res_502["error"]
 
+
+def test_dashboard_source_has_no_bootstrap_secret_or_auto_login():
+    from pathlib import Path
+
+    src = Path("dashboard/app.py").read_text(encoding="utf-8")
+    assert "bootstrap_admin_password" not in src
+    assert "bootstrap_admin_username" not in src
+    assert "get_auth_token(" not in src
+
+
+def test_dashboard_session_validity_and_clear():
+    from dashboard.app import clear_auth_session, is_session_token_valid
+
+    state: dict = {"auth_token": "tok", "auth_user": "alice", "auth_role": "analyst", "auth_expires_at": 200.0}
+    assert is_session_token_valid(state, now_ts=100.0) is True
+    assert is_session_token_valid(state, now_ts=200.0) is False
+    assert is_session_token_valid(state, now_ts=250.0) is False
+    assert is_session_token_valid({"auth_token": "tok"}, now_ts=100.0) is False
+    clear_auth_session(state)
+    assert state == {}
+
+
+def test_authenticate_operator_sanitizes_errors_and_handles_401():
+    from dashboard.app import authenticate_operator
+
+    assert authenticate_operator("http://api:8000", "", "pw")["ok"] is False
+    assert authenticate_operator("http://api:8000", "alice", "")["ok"] is False
+
+    r401 = MagicMock(status_code=401)
+    with patch("requests.post", return_value=r401):
+        res = authenticate_operator("http://api:8000", "alice", "super-secret-pw")
+        assert res["ok"] is False
+        assert "super-secret-pw" not in res["error"]
+
+    with patch("requests.post", side_effect=RuntimeError("db://user:pass@host")):
+        res_err = authenticate_operator("http://api:8000", "alice", "super-secret-pw")
+        assert res_err["ok"] is False
+        assert "pass" not in res_err["error"]
+
+
+def test_fetch_helpers_flag_401_unauthorized():
+    from dashboard.app import fetch_json_resource, fetch_threat_graph
+
+    r401 = MagicMock(status_code=401)
+    with patch("requests.get", return_value=r401):
+        assert fetch_ingestion_status("http://api:8000", {})["unauthorized"] is True
+        assert fetch_threat_graph("http://api:8000", {})["unauthorized"] is True
+        assert fetch_json_resource("http://api:8000/api/reports", {})["unauthorized"] is True
+
+
+def test_sanitize_markdown_and_missing_risk_category():
+    from dashboard.app import sanitize_markdown_text
+
+    from zylar.analysis.risk_scoring import DEFAULT_RISK_POLICY
+
+    assert "<script>" not in sanitize_markdown_text("<script>alert(1)</script>\nline2")
+    assert DEFAULT_RISK_POLICY.get_category_for_score(85) == "Critical"
+    assert DEFAULT_RISK_POLICY.get_category_for_score(65) == "High"
+    assert DEFAULT_RISK_POLICY.get_category_for_score(45) == "Medium"
+    assert DEFAULT_RISK_POLICY.get_category_for_score(10) == "Low"
+

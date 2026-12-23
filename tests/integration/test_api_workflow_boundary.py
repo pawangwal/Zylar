@@ -2,13 +2,37 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 from api.main import app
 from fastapi.testclient import TestClient
 
-from zylar.core.security import Role, create_access_token
+from zylar.core.security import Role, create_access_token, get_user_store, reset_user_store
 
 client = TestClient(app)
 auth_headers = {"Authorization": f"Bearer {create_access_token('boundary_analyst', Role.ANALYST)}"}
+
+
+@pytest.fixture(autouse=True)
+def _boundary_user_store():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from zylar.persistence.models import Base
+
+    reset_user_store()
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=[Base.metadata.tables["users"]])
+    store = get_user_store(session_factory=sessionmaker(bind=engine))
+    store.create_user("boundary_analyst", "BoundaryAnalyst123!", Role.ANALYST)
+    yield
+    Base.metadata.drop_all(engine, tables=[Base.metadata.tables["users"]])
+    engine.dispose()
+    reset_user_store()
 
 
 def test_api_workflow_run_rejects_501_events():

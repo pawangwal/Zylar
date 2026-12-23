@@ -136,3 +136,63 @@ def test_compute_canonical_event_signature_is_deterministic():
     assert sig1 == sig2
     assert "zeek" in sig1
     assert "alice" in sig1
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../evil",
+        "..\\evil",
+        "sub/report",
+        "sub\\report",
+        ".hidden",
+        "-dash",
+        "bad id",
+        "id\x00null",
+        "A" * 65,
+        "",
+    ],
+)
+def test_resolve_safe_report_path_rejects_traversal_and_invalid_ids(bad_id: str, tmp_path):
+    from agents.report_agent import resolve_safe_report_path
+
+    with pytest.raises(ValueError):
+        resolve_safe_report_path(bad_id, "json", base_dir=tmp_path)
+
+
+def test_resolve_safe_report_path_allows_valid_id_and_rejects_symlink(tmp_path):
+    import os
+
+    from agents.report_agent import resolve_safe_report_path
+
+    valid = resolve_safe_report_path("ZYLAR-INC-1234ABCD", "json", base_dir=tmp_path)
+    assert valid == tmp_path.resolve() / "ZYLAR-INC-1234ABCD.json"
+
+    outside = tmp_path.parent / "outside_target.json"
+    outside.write_text("{}", encoding="utf-8")
+    link_path = tmp_path / "ZYLAR-INC-SYMLINK.json"
+    try:
+        os.symlink(outside, link_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("OS policy does not allow creating symlinks in this environment")
+
+    with pytest.raises(ValueError, match="symlink"):
+        resolve_safe_report_path("ZYLAR-INC-SYMLINK", "json", base_dir=tmp_path)
+
+
+def test_save_report_artifacts_refuses_traversal_without_writing(tmp_path, monkeypatch):
+    import agents.report_agent as ra
+
+    monkeypatch.setattr(ra, "REPORTS_DIR", tmp_path)
+    ra.save_report_artifacts(
+        {
+            "incident_id": "../escaped_report",
+            "timestamp": "2026-10-28T12:00:00Z",
+            "attack_classification": "Port Scan",
+            "risk_score": 50,
+            "risk_category": "Medium",
+            "mitigation_plan": ["Review firewall rules"],
+        }
+    )
+    assert not (tmp_path.parent / "escaped_report.json").exists()
+    assert not (tmp_path.parent / "escaped_report.pdf").exists()

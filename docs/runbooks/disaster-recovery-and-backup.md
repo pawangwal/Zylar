@@ -1,155 +1,204 @@
 # Disaster Recovery & Database Backup Runbook
 
-## 1. Executive Summary & SLO Objectives
+> [!WARNING]
+> **Verification Status: `UNVERIFIED` / `FAIL` (`ZYL-SUP-011`).** Do **not** rely on this runbook or `scripts/drills/backup_and_restore_drill.py` for production recovery until remediated and executed against isolated infrastructure.
+>
+> **Cross-Phase Requirement:** A minimum verified backup and isolated restore capability is required **before consequential schema/data migrations in Phase 10** (`P10.07`). Full cross-store disaster recovery and measured RPO/RTO qualification remain Phase 12 gates (`P12.06`, `P12.08`). Commands below have **not** been executed in Phase 8.
 
-Zylar operates as a mission-critical autonomous SOC system of record. System state is partitioned into two distinct persistence tiers:
-1. **Authoritative Operational Store (PostgreSQL)**: Durable source of truth for incidents, stream ingestion watermarks, leases, worker heartbeats, users, roles, and compliance audit logs.
-2. **Search & Log Store (Elasticsearch)**: Immutable append-only log index used for search queries and threat correlation.
+## 1. Recovery Scope & Provisional Objectives
 
-### Recovery Objectives
+PostgreSQL alone does **not** constitute complete Zylar recovery. The full recovery inventory comprises:
 
-| Metric | Target | Rationale |
-| :--- | :--- | :--- |
-| **RPO (PostgreSQL Logical Dumps)** | $\le 1\text{ hour}$ | Hourly full compressed custom-format dumps (`pg_dump -Fc`). |
-| **RPO (PostgreSQL WAL Archiving)** | $\le 5\text{ minutes}$ | Continuous Write-Ahead Log archiving to remote object storage. |
-| **RTO (PostgreSQL Restore)** | $\le 30\text{ minutes}$ | Automated scripted recovery with sequence validation. |
-| **RPO (Elasticsearch Security Logs)** | $\le 24\text{ hours}$ | Search index reconstructible via log replay from cold store. |
-| **RTO (Elasticsearch Cluster)** | $\le 60\text{ minutes}$ | Cluster rebuild and checkpoint watermark reset. |
+| Asset / Store | Authoritative Contents | Backup / Recovery Mechanism | Provisional RPO | Provisional RTO | Status |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| **PostgreSQL 16** | Incidents, event refs, checkpoints/leases, worker heartbeats, DLQ, users, audit logs | Logical `pg_dump -Fc` (PITR requires base backup + retained WAL + verified chain) | ≤ 24 h *(proposed)* | ≤ 60 min *(proposed)* | `NOT EXECUTED` |
+| **Elasticsearch 8 (`zylar-logs`)** | Raw searchable security event logs & replay source | Snapshot repository to durable storage and/or cold-store replay | TBD *(with deployment profile)* | TBD *(with deployment profile)* | `NOT EXECUTED` |
+| **Report Artifacts (`reports/`)** | Derived JSON/PDF incident reports | Volume backup and/or deterministic regeneration from PostgreSQL (Phase 10 `P10.06`) | TBD | TBD | `NOT EXECUTED` |
+| **Configuration & Code** | Compose/env schema, Alembic revision, risk/rule policy versions | Version-controlled release artifacts (pinned tags/digests) | Release-matched | TBD | `NOT EXECUTED` |
+| **Secrets & Keys** | `ZYLAR_AUTH_SIGNING_KEY`, DB/ES credentials, TLS CA/keys | Restored from external secrets manager/vault (never stored in plaintext dumps) | Per vault policy | TBD | `NOT EXECUTED` |
 
----
+> [!NOTE]
+> **Proposed — pending workload definition, stakeholder approval, and Phase 12 validation.** Prior figures (RPO ≤ 1 h / WAL ≤ 5 min / RTO ≤ 30 min) were unapproved and unmeasured. **Logical backups (`pg_dump`) do not provide point-in-time recovery (PITR).** WAL archiving alone does **not** establish a 5-minute RPO; PITR requires a consistent base backup, continuously retained and verified WAL segments, archive-chain validation, and an executed restore drill.
 
-## 2. PostgreSQL Backup Procedures
-
-### 2.1 Daily & Hourly Automated Backups
-
-Logical database backups are produced using PostgreSQL's custom binary format (`-Fc`), which includes built-in compression and granular table restoration capabilities.
-
-```bash
-# Set credentials
-export PGPASSWORD="${ZYLAR_MIGRATION_DB_PASSWORD}"
-
-# Execute custom-format backup
-pg_dump -h 127.0.0.1 -p 5432 -U zylar_migration -d zylar_db \
-  -Fc -Z 6 -f "/var/backups/zylar/zylar_db_$(date +%Y%m%d_%H%M%S).dump"
-
-# Generate cryptographic checksum
-sha256sum "/var/backups/zylar/zylar_db_$(date +%Y%m%d_%H%M%S).dump" > \
-  "/var/backups/zylar/zylar_db_$(date +%Y%m%d_%H%M%S).dump.sha256"
-```
-
-### 2.2 Continuous Write-Ahead Log (WAL) Archiving
-
-For high-availability environments requiring RPO $\le 5$ minutes, enable WAL archiving in `postgresql.conf`:
-
-```ini
-wal_level = replica
-archive_mode = on
-archive_command = 'test ! -f /mnt/wal_archive/%f && cp %p /mnt/wal_archive/%f'
-archive_timeout = 300
-```
+### Cross-Store Consistency Note
+Restoring PostgreSQL to time `T1` and Elasticsearch to time `T2` can produce dangling `incident_event_refs` (`T1 > T2`) or unindexed events ahead of the restored checkpoint watermark (`T2 > T1`). Recovery validation must reconcile:
+- `alembic_version` matches the deployed application release.
+- Restored `ingestion_checkpoints` watermarks align with available raw-event timestamps in Elasticsearch (or cold store) before restarting workers.
+- Report artifacts missing after restore are flagged for regeneration once Phase 10 `P10.06` is implemented.
 
 ---
 
-## 3. Disaster Recovery Restoration Procedure
+## 2. PostgreSQL Logical Backup Procedure
 
-### 3.1 Step 1: Pre-Flight Safety Checks
-
-Prior to restoring any backup archive, verify:
-1. The target database does NOT equal the active production database without explicit administrative maintenance authorization.
-2. The archive checksum matches the recorded SHA-256 digest:
+Use a protected libpq `.pgpass` file (`chmod 0600`, referenced via `PGPASSFILE`) — never pass passwords in CLI arguments or literal URLs. Always generate the backup filename **once** and reuse it for checksum and verification.
 
 ```bash
-sha256sum -c "/var/backups/zylar/zylar_db_20261031_000000.dump.sha256"
+set -euo pipefail
+
+BACKUP_DIR="/var/backups/zylar"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+BACKUP_FILE="${BACKUP_DIR}/zylar_db_${STAMP}.dump"
+CHECKSUM_FILE="${BACKUP_FILE}.sha256"
+
+install -d -m 0700 "${BACKUP_DIR}"
+export PGPASSFILE="/run/secrets/zylar_pgpass"  # mode 0600, host:port:db:user:password
+
+# Execute custom-format logical backup (fail immediately on error)
+pg_dump -h "${PGHOST}" -p "${PGPORT:-5432}" -U zylar_migration -d "${PGDATABASE:-zylar_db}" \
+  -Fc -Z 6 --file="${BACKUP_FILE}"
+chmod 0600 "${BACKUP_FILE}"
+
+# Verify archive readability (table of contents) and record checksum using SAME file path
+pg_restore --list "${BACKUP_FILE}" > /dev/null
+sha256sum "${BACKUP_FILE}" > "${CHECKSUM_FILE}"
+chmod 0600 "${CHECKSUM_FILE}"
+
+echo "Backup created and catalog-checked: ${BACKUP_FILE}"
 ```
 
-### 3.2 Step 2: Database Restoration Execution
+*(Note on PITR: For RPO targets tighter than periodic logical dumps, configure a verified base-backup + WAL-archive pipeline and measure actual restore-to-timestamp elapsed time in Phase 12. Do not treat a `postgresql.conf` snippet alone as verified PITR.)*
+
+---
+
+## 3. Isolated Restoration Procedure (Default Safe Path)
+
+> [!CAUTION]
+> **Never default to dropping or overwriting `zylar_db`.** Always restore first into a **disposable, isolated database** (e.g., `zylar_restore_test`) or isolated PostgreSQL instance. Active-database cutover requires a separate, explicitly authorized maintenance-window procedure (Section 3.3).
+
+### 3.1 Non-Destructive Restore into Unique Database on Isolated Instance (`P0-F03`)
+
+> [!CAUTION]
+> **Do not rely on database-name substring checks (`*prod*`, `*live*`, `!= zylar_db`) as proof of isolation.** Verify you are connected to a dedicated, **disposable target PostgreSQL instance** (`TARGET_PGHOST`/`TARGET_PGPORT`, separate from any active/shared server). The default workflow **never executes `DROP DATABASE ... (FORCE)`** and **fails if the target database already exists**.
 
 ```bash
-# 1. Terminate existing client connections
-psql -U postgres -d postgres -c "
-SELECT pg_terminate_backend(pid) 
-FROM pg_stat_activity 
-WHERE datname = 'zylar_db' AND pid <> pg_backend_pid();"
+set -euo pipefail
 
-# 2. Re-create clean target database
-psql -U postgres -d postgres -c "DROP DATABASE IF EXISTS zylar_db (FORCE);"
-psql -U postgres -d postgres -c "CREATE DATABASE zylar_db OWNER zylar_migration;"
+BACKUP_FILE="/var/backups/zylar/<EXACT_BACKUP_FILE>.dump"
+CHECKSUM_FILE="${BACKUP_FILE}.sha256"
+DRILL_ID="$(date -u +%Y%m%d%H%M%S)_$(openssl rand -hex 4)"
+RESTORE_DB="zylar_restore_${DRILL_ID}"
 
-# 3. Restore custom format archive
-pg_restore -U zylar_migration -d zylar_db \
-  --clean --if-exists --no-owner --role=zylar_migration \
-  "/var/backups/zylar/zylar_db_20261031_000000.dump"
+# Confirm explicitly configured isolated disposable target instance (must be set by operator/CI)
+: "${TARGET_PGHOST:?Set TARGET_PGHOST to an isolated disposable PostgreSQL host}"
+: "${TARGET_PGPORT:?Set TARGET_PGPORT to the isolated PostgreSQL port}"
+: "${ISOLATED_DRILL_CONFIRMED:?Set ISOLATED_DRILL_CONFIRMED=yes only after verifying target instance is disposable}"
+[[ "${ISOLATED_DRILL_CONFIRMED}" == "yes" ]] || { echo "ABORT: Isolated target not confirmed." >&2; exit 1; }
+
+# Validate generated PostgreSQL identifier (lowercase ASCII, digits, underscores, max 63 chars)
+[[ "${RESTORE_DB}" =~ ^[a-z][a-z0-9_]{0,62}$ ]] || { echo "ABORT: Invalid DB identifier '${RESTORE_DB}'." >&2; exit 1; }
+
+export PGPASSFILE="/run/secrets/zylar_drill_pgpass"  # mode 0600
+
+# 1. Verify archive integrity checksum and catalog BEFORE touching target instance
+sha256sum --check "${CHECKSUM_FILE}"
+pg_restore --list "${BACKUP_FILE}" > /dev/null
+
+# 2. Provision required least-privilege roles on a fresh isolated PostgreSQL instance
+#    (before creating the restore database owned by zylar_migration).
+#    Feed escaped psql \set password variables via stdin so passwords never appear in CLI argv.
+: "${ZYLAR_MIGRATION_DB_PASSWORD:?Set ZYLAR_MIGRATION_DB_PASSWORD via secret injection}"
+: "${ZYLAR_APP_DB_PASSWORD:?Set ZYLAR_APP_DB_PASSWORD via secret injection}"
+: "${ZYLAR_READ_DB_PASSWORD:?Set ZYLAR_READ_DB_PASSWORD via secret injection}"
+sql_escape() {
+  local raw="$1"
+  raw="${raw//\\/\\\\}"
+  printf '%s' "${raw//\'/\'\'}"
+}
+{
+  printf "\\set migration_password '%s'\n" "$(sql_escape "${ZYLAR_MIGRATION_DB_PASSWORD}")"
+  printf "\\set app_password '%s'\n" "$(sql_escape "${ZYLAR_APP_DB_PASSWORD}")"
+  printf "\\set read_password '%s'\n" "$(sql_escape "${ZYLAR_READ_DB_PASSWORD}")"
+  cat scripts/sql/00_init_roles.sql
+} | psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres
+
+# 3. Fail if target database ALREADY exists (no DROP DATABASE in default restore path!)
+psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres \
+  -v restore_db="${RESTORE_DB}" -v drill_id="${DRILL_ID}" <<'SQL'
+SELECT format('CREATE DATABASE %I OWNER zylar_migration', :'restore_db') \gexec
+SELECT format('COMMENT ON DATABASE %I IS %L', :'restore_db', 'zylar_drill_owner=' || :'drill_id') \gexec
+SQL
+
+# 4. Restore with strict error exit (--exit-on-error --single-transaction)
+pg_restore --exit-on-error --single-transaction \
+  -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U zylar_migration -d "${RESTORE_DB}" \
+  --no-owner --role=zylar_migration \
+  "${BACKUP_FILE}"
+
+echo "Restore complete on isolated instance ${TARGET_PGHOST}:${TARGET_PGPORT}/${RESTORE_DB} (drill_id=${DRILL_ID})"
 ```
 
-### 3.3 Step 3: Post-Restore Semantic Parity Verification
+*(Record `DRILL_ID`, `TARGET_PGHOST`, `TARGET_PGPORT`, `RESTORE_DB`, archive SHA-256, and elapsed times in the drill evidence manifest.)*
 
-Verify all critical tables and sequence states:
+### 3.2 Post-Restore Parity & Role Verification
+
+Connect to `${RESTORE_DB}` (not `zylar_db`) and record evidence (row counts, Alembic revision, actual BigInteger sequences, role grants, constraints):
 
 ```sql
--- Connect to restored database
-\c zylar_db zylar_migration
+-- Verify schema migration version
+SELECT version_num FROM public.alembic_version;
 
--- 1. Check table row counts
+-- Verify row counts across critical tables
 SELECT 'incidents' AS tbl, count(*) FROM public.incidents
-UNION ALL
-SELECT 'users', count(*) FROM public.users
-UNION ALL
-SELECT 'ingestion_checkpoints', count(*) FROM public.ingestion_checkpoints
-UNION ALL
-SELECT 'dead_letter_events', count(*) FROM public.dead_letter_events;
+UNION ALL SELECT 'incident_event_refs', count(*) FROM public.incident_event_refs
+UNION ALL SELECT 'users', count(*) FROM public.users
+UNION ALL SELECT 'audit_logs', count(*) FROM public.audit_logs
+UNION ALL SELECT 'ingestion_checkpoints', count(*) FROM public.ingestion_checkpoints
+UNION ALL SELECT 'dead_letter_events', count(*) FROM public.dead_letter_events
+UNION ALL SELECT 'worker_instances', count(*) FROM public.worker_instances;
 
--- 2. Verify sequence state exceeds current maximum ID
-SELECT 
-    s.sequencename, 
-    s.last_value,
-    CASE 
-        WHEN s.sequencename = 'incidents_id_seq' THEN (SELECT COALESCE(max(id), 0) FROM public.incidents)
-        WHEN s.sequencename = 'users_id_seq' THEN (SELECT COALESCE(max(id), 0) FROM public.users)
-        ELSE 0 
-    END AS max_table_id
-FROM pg_sequences s
-WHERE s.schemaname = 'public';
+-- Inspect actual BigInteger sequences (incidents.id and users.id are UUID PKs — NO incidents_id_seq or users_id_seq exist)
+SELECT sequencename, last_value, start_value
+FROM pg_sequences
+WHERE schemaname = 'public'
+ORDER BY sequencename;
+```
+
+Also verify:
+- Least-privilege grants for `zylar_app` and `zylar_read` exist post-restore (note `ZYL-SUP-005`).
+- Read/write smoke test uses valid `audit_logs` columns (`timestamp`, `actor`, `action`, `correlation_id`, `details`).
+- Record elapsed backup time, restore time, archive SHA-256, and parity output as recovery evidence.
+- Teardown is a **separate, explicitly authorized cleanup procedure** (Section 3.4) — never part of the default restore command.
+
+### 3.3 Cutover to Active Database (Separate Authorized Maintenance Procedure Only)
+Replacing an active `zylar_db` database is **not** a default drill step. It requires:
+1. Explicit written change approval and recorded rollback plan.
+2. Verified isolated restore and parity evidence from Sections 3.1–3.2.
+3. Quiesced `api` and `worker` services (zero active client sessions).
+4. Fresh pre-cutover backup of the current active database.
+5. Controlled rename/swap or authorized restore, followed by role-grant verification, `/health/ready` check, and post-cutover smoke verification.
+
+### 3.4 Authorized Drill Cleanup (Ownership-Verified Only)
+After parity evidence is captured and cleanup is explicitly authorized, verify the target database carries the exact `zylar_drill_owner=<DRILL_ID>` comment recorded when Section 3.1 created it before issuing any drop (never force-drop an unverified database):
+
+```sql
+-- Run on TARGET_PGHOST:TARGET_PGPORT only with psql -v ON_ERROR_STOP=1
+SELECT pg_catalog.shobj_description(d.oid, 'pg_database') AS drill_owner
+FROM pg_database d
+WHERE d.datname = '<RESTORE_DB>';
+-- Confirm result EXACTLY equals 'zylar_drill_owner=<DRILL_ID>' AND zero active app sessions exist
+-- before running an authorized DROP DATABASE "<RESTORE_DB>"; (without FORCE unless explicitly approved).
 ```
 
 ---
 
 ## 4. Automated Recovery Drill Runner
 
-Zylar includes an automated disaster recovery drill runner that tests backup creation, checksumming, isolated database restoration, sequence validation, and transactional smoke tests.
+> [!CAUTION]
+> **Known Blocking Defects (`ZYL-SUP-011`):** `scripts/drills/backup_and_restore_drill.py` currently:
+> - Inserts into nonexistent `audit_logs.created_at` and omits `NOT NULL` `correlation_id`.
+> - Passes plaintext DB URLs/passwords in `pg_dump`/`pg_restore` CLI arguments (`--dbname`, `-d`).
+> - Omits `subprocess.run` timeouts and logs raw `stderr`.
+> - Lacks schema/constraint/role parity verification.
+>
+> Do **not** run with plaintext credentials on the command line. Fix before Phase 10 consequential migrations (`P10.07`) and complete full DR qualification in Phase 12 (`P12.06`).
 
 ```bash
-# Execute drill against verification target
-python scripts/drills/backup_and_restore_drill.py \
-  --source-url "postgresql://postgres:postgres_dev_password_123@127.0.0.1:5432/zylar_db" \
-  --target-db "zylar_restore_test"
+# Invocation shape ONLY (UNVERIFIED — fix ZYL-SUP-011 and supply credentials via PGPASSFILE/env before running)
+python scripts/drills/backup_and_restore_drill.py --target-db "zylar_restore_test"
 ```
-
-The runner enforces strict safety guards:
-- Rejects any restore attempt where the target matches the source.
-- Rejects any restore target matching production keywords (`prod`, `production`, `zylar_live`).
-- Tears down the verification database immediately upon completion.
 
 ---
 
-## 5. Elasticsearch Incident Recovery & Checkpoint Reset
+## 5. Elasticsearch & Cross-Store Recovery
 
-If Elasticsearch suffers total node failure or catastrophic data loss:
-1. Re-provision the Elasticsearch container/cluster using Docker Compose.
-2. The PostgreSQL operational store retains all historical incident records, risk scores, and mitigation plans intact.
-3. To replay missed security events from cold storage or ingest pipeline:
-   - Identify the earliest event timestamp available in cold storage.
-   - Reset the stream ingestion checkpoint in PostgreSQL:
-
-```sql
-UPDATE public.ingestion_checkpoints
-SET 
-    last_processed_timestamp = '2026-10-30 00:00:00+00',
-    last_processed_id = NULL,
-    status = 'PENDING',
-    retry_count = 0,
-    last_error = 'Disaster recovery: Reset watermark for event replay'
-WHERE stream_id = 'elasticsearch-soc-events';
-```
-
-4. The autonomous worker runner (`zylar.ingestion.runner`) will acquire a fresh lease and resume streaming from the specified watermark, reconstructing threat intelligence while deduplication guarantees prevent duplicate incident generation.
-
+Follow the controlled decision tree and authorized checkpoint-rewind SQL in [elasticsearch-outage-and-recovery.md](elasticsearch-outage-and-recovery.md) §3. Do **not** apply hardcoded rewind timestamps or assume replay deduplication is guaranteed until `ZYL-SUP-017` is resolved and verified in Phase 10 (`P10.02`).

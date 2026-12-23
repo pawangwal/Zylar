@@ -17,6 +17,7 @@ def test_compose_config_validates_cleanly():
 
     services = data.get("services", {})
     assert "migration" in services, "compose must define a one-shot migration service"
+    assert "bootstrap-admin" in services, "compose must define a one-shot bootstrap-admin service"
     assert "api" in services, "compose must define api service"
     assert "worker" in services, "compose must define worker service"
     assert "postgres" in services, "compose must define postgres service"
@@ -30,21 +31,61 @@ def test_compose_config_validates_cleanly():
     assert "postgres" in mig_deps
     assert mig_deps["postgres"].get("condition") == "service_healthy"
 
-    # API depends on migration completing successfully and DB/ES healthy
+    # Post-migration least-privilege grant one-shot contract (fixes fresh-DB ordering gap)
+    assert "grant-roles" in services, "compose must define post-migration grant-roles service"
+    grant_roles = services["grant-roles"]
+    assert str(grant_roles.get("restart", "")).lower() in ("no", "never")
+    assert grant_roles["depends_on"]["migration"].get("condition") == "service_completed_successfully"
+    assert "--grants-only" in grant_roles["command"]
+
+    # Explicit Elasticsearch initialization/verification one-shot contract
+    assert "init-elasticsearch" in services, "compose must define init-elasticsearch service"
+    init_es = services["init-elasticsearch"]
+    assert str(init_es.get("restart", "")).lower() in ("no", "never")
+    assert init_es["depends_on"]["elasticsearch"].get("condition") == "service_healthy"
+    assert "--verify-only" in init_es["command"]
+    assert "--allow-create" not in init_es["command"]
+
+    # Auth signing key, probes, ES auth healthcheck, dedicated Kibana secret, shared reports volume
+    api_env = services["api"]["environment"]
+    assert "ZYLAR_AUTH_SIGNING_KEY" in api_env
+    assert "ZYLAR_JWT_SECRET" not in api_env
+    assert "/health/ready" in " ".join(services["api"]["healthcheck"]["test"])
+    assert "ELASTIC_PASSWORD" in " ".join(services["elasticsearch"]["healthcheck"]["test"])
+    assert "reports_data:/app/reports" in services["api"].get("volumes", [])
+    assert "reports_data:/app/reports" in services["worker"].get("volumes", [])
+    kibana_env = " ".join(str(x) for x in services["kibana"]["environment"])
+    assert "ZYLAR_KIBANA_PASSWORD" in kibana_env
+    assert "ZYLAR_ELASTICSEARCH_PASSWORD" not in kibana_env
+
+    # Bootstrap admin one-shot contract
+    bootstrap = services["bootstrap-admin"]
+    assert str(bootstrap.get("restart", "")).lower() in ("no", "never"), "bootstrap-admin must not restart automatically"
+    boot_deps = bootstrap.get("depends_on", {})
+    assert "migration" in boot_deps
+    assert boot_deps["migration"].get("condition") == "service_completed_successfully"
+    assert "postgres" in boot_deps
+    assert boot_deps["postgres"].get("condition") == "service_healthy"
+
+    # API depends on migration & bootstrap completing successfully and DB/ES healthy
     api = services["api"]
     deps = api.get("depends_on", {})
     assert "migration" in deps
     assert deps["migration"].get("condition") == "service_completed_successfully"
+    assert "bootstrap-admin" in deps
+    assert deps["bootstrap-admin"].get("condition") == "service_completed_successfully"
     assert "postgres" in deps
     assert deps["postgres"].get("condition") == "service_healthy"
     assert "elasticsearch" in deps
     assert deps["elasticsearch"].get("condition") == "service_healthy"
 
-    # Worker depends on migration completing successfully and DB/ES healthy
+    # Worker depends on migration & bootstrap completing successfully and DB/ES healthy
     worker = services["worker"]
     worker_deps = worker.get("depends_on", {})
     assert "migration" in worker_deps
     assert worker_deps["migration"].get("condition") == "service_completed_successfully"
+    assert "bootstrap-admin" in worker_deps
+    assert worker_deps["bootstrap-admin"].get("condition") == "service_completed_successfully"
     assert "postgres" in worker_deps
     assert worker_deps["postgres"].get("condition") == "service_healthy"
     assert "elasticsearch" in worker_deps

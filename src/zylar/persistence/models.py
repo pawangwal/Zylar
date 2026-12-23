@@ -115,7 +115,7 @@ class IncidentEventRefModel(Base):
         nullable=False,
         index=True,
     )
-    event_source: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_source: Mapped[str] = mapped_column(String(128), nullable=False)
     source_event_id: Mapped[str] = mapped_column(String(128), nullable=False)
     raw_event_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     source_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
@@ -304,6 +304,7 @@ class DeadLetterEventModel(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     stream_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    source_doc_id: Mapped[str] = mapped_column(String(256), nullable=False)
     event_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     raw_event_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     raw_payload: Mapped[dict[str, Any]] = mapped_column(
@@ -323,8 +324,11 @@ class DeadLetterEventModel(Base):
             "status IN ('QUARANTINED', 'REPROCESSED', 'DISCARDED')",
             name="chk_dead_letter_status",
         ),
-        UniqueConstraint("stream_id", "event_id", name="uq_dead_letter_stream_event"),
+        UniqueConstraint("stream_id", "source_doc_id", name="uq_dead_letter_stream_doc"),
         CheckConstraint("length(trim(stream_id)) > 0", name="chk_dead_letter_stream_not_blank"),
+        CheckConstraint(
+            "length(trim(source_doc_id)) > 0", name="chk_dead_letter_source_doc_not_blank"
+        ),
         CheckConstraint("length(trim(raw_event_hash)) > 0", name="chk_dead_letter_hash_not_blank"),
         Index("ix_dead_letter_stream_quarantine", "stream_id", "quarantined_at"),
     )
@@ -359,6 +363,7 @@ class UserModel(Base):
     __table_args__ = (
         CheckConstraint("role IN ('admin', 'analyst', 'viewer')", name="chk_users_role"),
         CheckConstraint("length(trim(username)) > 0", name="chk_users_username_not_blank"),
+        CheckConstraint("username = lower(username)", name="chk_users_username_lowercase"),
         CheckConstraint(
             "length(trim(hashed_password)) > 0", name="chk_users_hashed_password_not_blank"
         ),

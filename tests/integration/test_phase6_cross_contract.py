@@ -30,7 +30,7 @@ from zylar.persistence.unit_of_work import UnitOfWork
 
 
 @pytest.fixture
-def client() -> Generator[TestClient, None, None]:
+def client() -> Generator[TestClient]:
     """Yields a context-managed TestClient to ensure proper app lifespan and test isolation."""
     with TestClient(app) as test_client:
         yield test_client
@@ -80,6 +80,12 @@ def clean_db_state():
 
 @pytest.fixture
 def analyst_token() -> str:
+    from zylar.core.security import get_user_store, reset_user_store
+
+    reset_user_store()
+    store = get_user_store()
+    if store.get_user("analyst_user") is None:
+        store.create_user("analyst_user", "CrossContractPass!123", Role.ANALYST)
     return create_access_token(subject="analyst_user", role=Role.ANALYST)
 
 
@@ -176,7 +182,7 @@ def test_api_workflow_cross_contract(client: TestClient, analyst_token: str):
     metrics_text = metrics_res.text
 
     assert "zylar_events_received_total 7" in metrics_text
-    assert "zylar_events_processed_total 7" in metrics_text
+    assert "zylar_workflow_events_completed_total 7" in metrics_text
     assert 'zylar_detection_rules_fired_total{rule="RULE_BRUTE_FORCE_AUTH"} 1' in metrics_text
     assert 'zylar_workflow_executions_total{status="success"} 1' in metrics_text
     assert "# TYPE zylar_workflow_execution_duration_seconds histogram" in metrics_text
@@ -209,7 +215,7 @@ def test_benign_api_workflow_cross_contract(client: TestClient, analyst_token: s
     metrics_text = metrics_res.text
 
     assert "zylar_events_received_total 5" in metrics_text
-    assert "zylar_events_processed_total 5" in metrics_text
+    assert "zylar_workflow_events_completed_total 5" in metrics_text
     assert "RULE_BRUTE_FORCE_AUTH" not in metrics_text
     assert "RULE_PORT_SCAN_REJECT" not in metrics_text
     assert "RULE_RANSOMWARE_INDICATOR" not in metrics_text
@@ -397,6 +403,7 @@ def test_worker_ingestion_cross_contract_poison_pill_quarantine():
     """Validates that unparseable or malformed events are quarantined to dead-letter store."""
     stream_id = f"test-cc-poison-{uuid.uuid4().hex[:8]}"
     worker_id = f"worker-test-{uuid.uuid4().hex[:8]}"
+    t0 = datetime(2026, 10, 25, 13, 59, 0, tzinfo=UTC)
 
     poison_hits = [
         {
@@ -419,6 +426,11 @@ def test_worker_ingestion_cross_contract_poison_pill_quarantine():
     mock_es.search.return_value = {"hits": {"hits": poison_hits}}
 
     session_factory = get_database_manager().session_factory
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
+        uow.commit()
+
     worker = CheckpointedIngestionWorker(
         stream_id=stream_id,
         worker_id=worker_id,
@@ -489,41 +501,45 @@ def test_worker_error_recovery_clears_last_error():
     assert status2["last_failed_cycle"] is not None
 
 
-def test_scheduler_status_lifecycle(client: TestClient, analyst_token: str):
-    """Validates scheduler status reporting for active, stopped, and offline states."""
+def test_scheduler_status_lifecycle(monkeypatch: pytest.MonkeyPatch, analyst_token: str):
+    """Validates scheduler status reporting for active, stopped, and offline states deterministically."""
+    import api.main as api_main
+
+    monkeypatch.setattr(api_main.settings, "enable_ingestion_scheduler", True)
     headers = {"Authorization": f"Bearer {analyst_token}"}
 
-    # 1. Active: Lifespan context initialized the background scheduler
-    res_active = client.get("/api/ingestion/status", headers=headers)
-    assert res_active.status_code == 200
-    data_active = res_active.json()
-    assert "scheduler" in data_active
-    sched_info = data_active["scheduler"]
-    assert sched_info["status"] == "active"
-    assert sched_info["running"] is True
-    assert "worker_id" in sched_info
+    with TestClient(app) as sched_client:
+        # 1. Active: Lifespan context initialized the background scheduler
+        res_active = sched_client.get("/api/ingestion/status", headers=headers)
+        assert res_active.status_code == 200
+        data_active = res_active.json()
+        assert "scheduler" in data_active
+        sched_info = data_active["scheduler"]
+        assert sched_info["status"] == "active"
+        assert sched_info["running"] is True
+        assert "worker_id" in sched_info
 
-    # 2. Stopped: Scheduler shutdown marks status as stopped
-    sched = getattr(app.state, "scheduler", None)
-    assert sched is not None
-    sched.shutdown(wait=False)
-    res_stopped = client.get("/api/ingestion/status", headers=headers)
-    assert res_stopped.status_code == 200
-    data_stopped = res_stopped.json()
-    assert data_stopped["scheduler"]["status"] == "stopped"
-    assert data_stopped["scheduler"]["running"] is False
+        # 2. Stopped: Scheduler shutdown marks status as stopped
+        sched = getattr(app.state, "scheduler", None)
+        assert sched is not None
+        sched.shutdown(wait=False)
+        res_stopped = sched_client.get("/api/ingestion/status", headers=headers)
+        assert res_stopped.status_code == 200
+        data_stopped = res_stopped.json()
+        assert data_stopped["scheduler"]["status"] == "stopped"
+        assert data_stopped["scheduler"]["running"] is False
 
-    # 3. Offline: When scheduler is not configured on app.state (e.g. API-only mode)
-    original_sched = getattr(app.state, "scheduler", None)
-    try:
-        app.state.scheduler = None
-        res_offline = client.get("/api/ingestion/status", headers=headers)
-        assert res_offline.status_code == 200
-        data_offline = res_offline.json()
-        assert data_offline["scheduler"]["status"] == "offline"
-        assert data_offline["scheduler"]["running"] is False
-    finally:
-        app.state.scheduler = original_sched
+        # 3. Offline: When scheduler is not configured on app.state (e.g. API-only mode)
+        original_sched = getattr(app.state, "scheduler", None)
+        try:
+            app.state.scheduler = None
+            res_offline = sched_client.get("/api/ingestion/status", headers=headers)
+            assert res_offline.status_code == 200
+            data_offline = res_offline.json()
+            assert data_offline["scheduler"]["status"] == "offline"
+            assert data_offline["scheduler"]["running"] is False
+        finally:
+            app.state.scheduler = original_sched
 
 
 def test_threat_graph_upstream_error_semantics(client: TestClient, analyst_token: str):

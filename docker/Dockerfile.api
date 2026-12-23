@@ -1,20 +1,32 @@
 # Multi-stage build for Zylar API
-FROM python:3.12-slim AS builder
+FROM python:3.13-slim AS builder
+
+COPY --from=ghcr.io/astral-sh/uv:0.12.5 /uv /bin/uv
 
 WORKDIR /build
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_PROGRESS=1
 
-RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+COPY pyproject.toml uv.lock README.md ./
+RUN python -m venv /opt/venv && \
+    uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.lock && \
+    /opt/venv/bin/pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock && \
+    rm -f /tmp/requirements.lock
 
-COPY pyproject.toml README.md ./
 COPY src/ ./src/
+COPY agents/ ./agents/
+COPY api/ ./api/
+COPY dashboard/ ./dashboard/
+COPY log_generator/ ./log_generator/
+COPY orchestrator/ ./orchestrator/
 
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir .
+RUN /opt/venv/bin/pip install --no-cache-dir --no-deps .
 
-FROM python:3.12-slim AS runtime
+FROM python:3.13-slim AS runtime
 
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -30,9 +42,12 @@ RUN groupadd -g 10001 zylar && \
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=zylaruser:zylar src/ /app/src/
 COPY --chown=zylaruser:zylar api/ /app/api/
+COPY --chown=zylaruser:zylar agents/ /app/agents/
+COPY --chown=zylaruser:zylar orchestrator/ /app/orchestrator/
 COPY --chown=zylaruser:zylar alembic/ /app/alembic/
 COPY --chown=zylaruser:zylar alembic.ini /app/alembic.ini
 COPY --chown=zylaruser:zylar scripts/ /app/scripts/
+RUN mkdir -p /app/reports && chown zylaruser:zylar /app/reports
 
 USER zylaruser
 

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ import ollama
 from apscheduler.schedulers.background import BackgroundScheduler
 from elasticsearch import Elasticsearch
 from elasticsearch.exceptions import ConnectionError as ESConnectionError
-from elasticsearch.exceptions import ConnectionTimeout, TransportError
+from elasticsearch.exceptions import ConnectionTimeout, NotFoundError, TransportError
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -44,6 +45,7 @@ from zylar.persistence.database import (
     get_database_manager,
     get_session,
 )
+from zylar.persistence.exceptions import IdempotencyConflictError
 from zylar.persistence.repositories import OffenderHistoryRepository
 from zylar.persistence.unit_of_work import UnitOfWork
 
@@ -51,8 +53,14 @@ settings = get_settings()
 configure_logging(settings)
 logger = logging.getLogger("ZYLAR-Autonomous")
 
+_workflow_semaphore = threading.BoundedSemaphore(settings.max_workflow_concurrency)
+
 ES_HOST = str(settings.elasticsearch_url).rstrip("/")
-REPORTS_DIR = os.path.join(os.path.dirname(__file__), "..", "reports")
+REPORTS_DIR: str | None = None
+
+
+def _get_reports_dir() -> str:
+    return REPORTS_DIR if REPORTS_DIR is not None else get_settings().reports_dir
 
 
 def check_for_threats() -> None:
@@ -67,9 +75,17 @@ def check_for_threats() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manages application startup, shared database manager pool, and clean scheduler shutdown."""
-    db_manager = get_database_manager(settings)
-    app.state.db_manager = db_manager
-    logger.info("Shared PostgreSQL DatabaseManager initialized on app.state.")
+    if not hasattr(app.state, "db_manager") or app.state.db_manager is None:
+        db_manager = get_database_manager(settings)
+        app.state.db_manager = db_manager
+        logger.info("Shared PostgreSQL DatabaseManager initialized on app.state.")
+    else:
+        db_manager = app.state.db_manager
+
+    if not hasattr(app.state, "es_client") or app.state.es_client is None:
+        es_client = Elasticsearch(**settings.elasticsearch_client_kwargs)
+        app.state.es_client = es_client
+        logger.info("Shared Elasticsearch client initialized on app.state.")
 
     scheduler: BackgroundScheduler | None = None
     if settings.enable_ingestion_scheduler:
@@ -98,6 +114,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.info("Autonomous background scheduler shut down cleanly.")
         except Exception as exc:
             logger.warning("Error during scheduler shutdown: %s", exc)
+
+    if getattr(app.state, "es_client", None) is not None:
+        try:
+            app.state.es_client.close()
+            logger.info("Shared Elasticsearch client closed.")
+        except Exception as exc:
+            logger.warning("Error during Elasticsearch client closure: %s", exc)
+        finally:
+            app.state.es_client = None
 
     try:
         db_manager.dispose()
@@ -215,17 +240,18 @@ def get_client_ip(request: Request) -> str:
 async def login_for_access_token(req: TokenRequest, request: Request) -> TokenResponse:
     """Authenticates against the trusted identity store and returns a signed access token."""
     client_ip = get_client_ip(request)
+    canonical_username = req.username.strip().lower()
     throttler = get_login_throttler()
 
-    # Check both IP and user throttles before authenticating
+    # Check both IP and canonicalized user throttles before authenticating
     throttler.check_rate_limit(f"ip:{client_ip}")
-    throttler.check_rate_limit(f"user:{req.username}")
+    throttler.check_rate_limit(f"user:{canonical_username}")
 
     user_store = get_user_store()
-    principal = user_store.authenticate(req.username, req.password)
+    principal = user_store.authenticate(canonical_username, req.password)
     if not principal:
         throttler.record_failure(f"ip:{client_ip}")
-        throttler.record_failure(f"user:{req.username}")
+        throttler.record_failure(f"user:{canonical_username}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",
@@ -233,7 +259,7 @@ async def login_for_access_token(req: TokenRequest, request: Request) -> TokenRe
         )
 
     throttler.record_success(f"ip:{client_ip}")
-    throttler.record_success(f"user:{req.username}")
+    throttler.record_success(f"user:{canonical_username}")
 
     token = create_access_token(principal.subject, principal.role)
     return TokenResponse(
@@ -253,6 +279,17 @@ async def health_live() -> dict[str, Any]:
     }
 
 
+def get_elasticsearch_client(request: Request) -> Elasticsearch:
+    """Retrieves the lifespan-managed Elasticsearch client from app.state.
+
+    Falls back to a temporary client if accessed outside of a running lifespan context.
+    """
+    es_client: Elasticsearch | None = getattr(request.app.state, "es_client", None)
+    if es_client is not None:
+        return es_client
+    return Elasticsearch(**settings.elasticsearch_client_kwargs)
+
+
 @app.get("/health/ready")
 async def health_ready(request: Request, response: Response) -> dict[str, Any]:
     """Readiness probe checking real operational readiness of dependencies.
@@ -268,12 +305,17 @@ async def health_ready(request: Request, response: Response) -> dict[str, Any]:
     is_ready = True
     is_degraded = False
 
-    # 1. Check Elasticsearch
+    # 1. Check Elasticsearch strictly via lifespan-managed client (with test fallback)
+    es_client: Elasticsearch | None = getattr(request.app.state, "es_client", None)
     try:
-        es_kwargs = dict(settings.elasticsearch_client_kwargs)
-        es_kwargs["request_timeout"] = 2.0
-        es = Elasticsearch(**es_kwargs)
-        es_ok = await anyio.to_thread.run_sync(es.ping)
+        if es_client is not None:
+            es_ok = await anyio.to_thread.run_sync(es_client.ping)
+        else:
+            es = Elasticsearch(**settings.elasticsearch_client_kwargs)
+            try:
+                es_ok = await anyio.to_thread.run_sync(es.ping)
+            finally:
+                es.close()
         if es_ok:
             checks["elasticsearch"] = "healthy"
         else:
@@ -396,7 +438,9 @@ async def get_ingestion_status(
         sched = getattr(request.app.state, "scheduler", None)
         sched_running = sched is not None and getattr(sched, "running", False)
         worker = getattr(request.app.state, "ingestion_worker", None)
-        worker_status = worker.get_worker_status() if worker else {}
+        worker_status = dict(worker.get_worker_status()) if worker else {}
+        if worker_status.get("last_error"):
+            worker_status["last_error"] = sanitize_audit_details(str(worker_status["last_error"]))
         scheduler_info = {
             "status": "active" if sched_running else ("offline" if sched is None else "stopped"),
             "running": sched_running,
@@ -456,7 +500,7 @@ async def get_threat_graph(
 ) -> dict[str, Any]:
     """Generates the canonical bounded SOC threat correlation graph using the Task 3 correlation service."""
     try:
-        es = Elasticsearch(**settings.elasticsearch_client_kwargs)
+        es = get_elasticsearch_client(request)
         now = datetime.now(UTC)
         past = now - timedelta(minutes=minutes)
         query = {
@@ -464,14 +508,17 @@ async def get_threat_graph(
             "size": max_events,
             "sort": [{"timestamp": {"order": "desc"}}],
         }
-        res = await anyio.to_thread.run_sync(
-            lambda: es.search(index=settings.elasticsearch_index, body=query)
-        )
-        logs = [
-            hit["_source"]
-            for hit in res.get("hits", {}).get("hits", [])
-            if isinstance(hit.get("_source"), dict)
-        ]
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: es.search(index=settings.elasticsearch_index, body=query)
+            )
+            logs = [
+                hit["_source"]
+                for hit in res.get("hits", {}).get("hits", [])
+                if isinstance(hit.get("_source"), dict)
+            ]
+        except NotFoundError:
+            logs = []
         logs = logs[:max_events]
         graph_result: CorrelationGraphResult = await anyio.to_thread.run_sync(
             lambda: build_correlation_graph(logs)
@@ -511,22 +558,26 @@ async def run_workflow(
     request: Request,
     current_user: Annotated[UserPrincipal, Depends(require_roles(Role.ANALYST, Role.ADMIN))],
 ) -> dict[str, Any]:
-    """Triggers the full agentic workflow on a bounded set of normalized events."""
+    """Triggers the agentic workflow on a bounded event batch under configured concurrency cap."""
     collector = get_metrics_collector()
     raw_logs = [ev.model_dump(mode="json") for ev in req.events]
     collector.record_events_received(len(raw_logs))
-    t0 = datetime.now(UTC)
 
+    if not _workflow_semaphore.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Workflow concurrency limit reached; please retry shortly.",
+            headers={"Retry-After": "1"},
+        )
+
+    t0 = datetime.now(UTC)
     try:
         graph = build_workflow()
         # Execute synchronous LangGraph workflow on bounded worker pool
         final_state = await anyio.to_thread.run_sync(graph.invoke, {"raw_logs": raw_logs})
         duration_sec = (datetime.now(UTC) - t0).total_seconds()
         collector.record_workflow_execution("success", duration_sec)
-        collector.record_events_processed(len(raw_logs))
         collector.record_workflow_events_completed(len(raw_logs))
-        if final_state.get("incident_id"):
-            collector.record_incidents_persisted(1)
 
         rule_matches = final_state.get("rule_matches", [])
         if isinstance(rule_matches, list):
@@ -543,6 +594,19 @@ async def run_workflow(
             "risk_category": final_state.get("risk_category"),
             "mitigation_plan": final_state.get("mitigation_plan"),
         }
+    except IdempotencyConflictError as exc:
+        duration_sec = (datetime.now(UTC) - t0).total_seconds()
+        collector.record_workflow_execution("failed", duration_sec)
+        corr_id = getattr(request.state, "correlation_id", "unknown")
+        logger.warning(
+            "Workflow idempotency conflict [%s]: %s",
+            corr_id,
+            sanitize_audit_details(str(exc)),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The workflow conflicts with an existing request.",
+        ) from exc
     except Exception as exc:
         duration_sec = (datetime.now(UTC) - t0).total_seconds()
         collector.record_workflow_execution("failed", duration_sec)
@@ -552,6 +616,8 @@ async def run_workflow(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Workflow execution failed due to an internal processing error.",
         ) from exc
+    finally:
+        _workflow_semaphore.release()
 
 
 @app.get("/api/logs/recent")
@@ -562,7 +628,7 @@ async def get_recent_logs(
 ) -> dict[str, Any]:
     """Fetches recent logs from Elasticsearch for authenticated users."""
     try:
-        es = Elasticsearch(**settings.elasticsearch_client_kwargs)
+        es = get_elasticsearch_client(request)
         now = datetime.now(UTC)
         past = now - timedelta(minutes=minutes)
         query = {
@@ -570,10 +636,13 @@ async def get_recent_logs(
             "size": 1000,
             "sort": [{"timestamp": {"order": "desc"}}],
         }
-        res = await anyio.to_thread.run_sync(
-            lambda: es.search(index=settings.elasticsearch_index, body=query)
-        )
-        return {"logs": [hit["_source"] for hit in res["hits"]["hits"]]}
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: es.search(index=settings.elasticsearch_index, body=query)
+            )
+            return {"logs": [hit["_source"] for hit in res["hits"]["hits"]]}
+        except NotFoundError:
+            return {"logs": []}
     except Exception as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
         logger.exception("Failed to query recent logs [%s]: %s", corr_id, type(exc).__name__)
@@ -591,15 +660,27 @@ async def get_reports(
     """Fetches generated incident reports for authenticated users."""
 
     def read_reports() -> list[dict[str, Any]]:
+        from pathlib import Path
+
         loaded: list[dict[str, Any]] = []
-        if os.path.exists(REPORTS_DIR):
-            for file in os.listdir(REPORTS_DIR):
-                if file.endswith(".json"):
-                    with open(os.path.join(REPORTS_DIR, file), encoding="utf-8") as f:
-                        try:
-                            loaded.append(json.load(f))
-                        except Exception:
-                            pass
+        root = Path(_get_reports_dir()).resolve()
+        if root.exists():
+            for entry in os.listdir(root):
+                if not entry.endswith(".json"):
+                    continue
+                candidate = root / entry
+                if candidate.is_symlink():
+                    continue
+                try:
+                    resolved = candidate.resolve(strict=True)
+                    resolved.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                with open(resolved, encoding="utf-8") as f:
+                    try:
+                        loaded.append(json.load(f))
+                    except Exception:
+                        pass
         loaded.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
         return loaded
 

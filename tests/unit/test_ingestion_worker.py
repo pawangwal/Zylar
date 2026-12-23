@@ -193,6 +193,7 @@ def test_worker_quarantines_poison_events(mock_uow_ctx):
                 {
                     "_id": "doc-poison-1",
                     "_source": {"timestamp": "NOT_A_VALID_ISO_TIMESTAMP"},
+                    "sort": [int(watermark_time.timestamp() * 1000), "doc-poison-1"],
                 },
                 {
                     "_id": "doc-valid-1",
@@ -201,6 +202,7 @@ def test_worker_quarantines_poison_events(mock_uow_ctx):
                         "source": "suricata",
                         "source_ip": "192.168.1.100",
                     },
+                    "sort": [int(valid_time.timestamp() * 1000), "doc-valid-1"],
                 },
             ]
         }
@@ -247,13 +249,14 @@ def test_worker_poison_event_at_boundary_advances_cursor(mock_uow_ctx):
     )
 
     mock_es = MagicMock()
-    # Only a poison event exists in this batch
+    # Only a poison event exists in this batch, carrying its authentic ES sort tuple
     mock_es.search.return_value = {
         "hits": {
             "hits": [
                 {
                     "_id": "doc-poison-boundary",
                     "_source": {"timestamp": "CORRUPT_TIMESTAMP", "data": "bad"},
+                    "sort": [int(watermark_time.timestamp() * 1000), "doc-poison-boundary"],
                 }
             ]
         }
@@ -680,7 +683,9 @@ def test_worker_poison_matrix_valid_then_malformed_same_timestamp(mock_uow_ctx):
         lease_generation=1,
     )
 
-    ts = (watermark_time + timedelta(seconds=5)).isoformat()
+    event_time = watermark_time + timedelta(seconds=5)
+    ts = event_time.isoformat()
+    ts_ms = int(event_time.timestamp() * 1000)
     mock_es = MagicMock()
     mock_es.search.return_value = {
         "hits": {
@@ -693,6 +698,7 @@ def test_worker_poison_matrix_valid_then_malformed_same_timestamp(mock_uow_ctx):
                         "event_type": "ssh_login",
                         "source_ip": "10.0.0.1",
                     },
+                    "sort": [ts_ms, "evt-01-valid"],
                 },
                 {
                     "_id": "doc-poison",
@@ -700,6 +706,7 @@ def test_worker_poison_matrix_valid_then_malformed_same_timestamp(mock_uow_ctx):
                         "event_id": "evt-02-poison",
                         "timestamp": "MALFORMED_TIMESTAMP",
                     },
+                    "sort": [ts_ms, "evt-02-poison"],
                 },
             ]
         }
@@ -731,7 +738,8 @@ def test_worker_poison_matrix_malformed_then_valid_same_timestamp(mock_uow_ctx):
         lease_generation=1,
     )
 
-    ts = (watermark_time + timedelta(seconds=5)).isoformat()
+    ts = watermark_time + timedelta(seconds=5)
+    ts_ms = int(ts.timestamp() * 1000)
     mock_es = MagicMock()
     mock_es.search.return_value = {
         "hits": {
@@ -742,15 +750,17 @@ def test_worker_poison_matrix_malformed_then_valid_same_timestamp(mock_uow_ctx):
                         "event_id": "evt-01-poison",
                         "timestamp": "INVALID_TIMESTAMP",
                     },
+                    "sort": [ts_ms, "evt-01-poison"],
                 },
                 {
                     "_id": "doc-valid",
                     "_source": {
                         "event_id": "evt-02-valid",
-                        "timestamp": ts,
+                        "timestamp": ts.isoformat(),
                         "event_type": "ssh_login",
                         "source_ip": "10.0.0.1",
                     },
+                    "sort": [ts_ms, "evt-02-valid"],
                 },
             ]
         }
@@ -826,3 +836,635 @@ def test_worker_default_es_client_uses_settings_kwargs():
         assert client == mock_es_cls.return_value
 
 
+def test_normalize_cursor_timestamp_aligns_to_utc_milliseconds():
+    from datetime import timezone
+
+    from zylar.ingestion.engine import normalize_cursor_timestamp
+
+    aware_utc = datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC)
+    assert normalize_cursor_timestamp(aware_utc) == datetime(
+        2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC
+    )
+
+    naive = datetime(2026, 12, 21, 18, 10, 0, 999999)
+    assert normalize_cursor_timestamp(naive) == datetime(
+        2026, 12, 21, 18, 10, 0, 999000, tzinfo=UTC
+    )
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    non_utc = datetime(2026, 12, 21, 23, 40, 0, 456789, tzinfo=ist)
+    assert normalize_cursor_timestamp(non_utc) == datetime(
+        2026, 12, 21, 18, 10, 0, 456000, tzinfo=UTC
+    )
+
+
+def test_worker_normalizes_microsecond_checkpoint_across_query_and_comparison(mock_uow_ctx):
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    # Legacy microsecond checkpoint: 18:10:00.123900, id="ev-a"
+    micro_watermark = datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC)
+    expected_ms_watermark = datetime(2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=micro_watermark,
+        last_processed_id="ev-a",
+        lease_generation=1,
+    )
+
+    es_epoch_ms = int(expected_ms_watermark.timestamp() * 1000)
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "es-doc-a",
+                    "_source": {
+                        "event_id": "ev-a",
+                        "timestamp": "2026-12-21T18:10:00.123900Z",
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.10",
+                    },
+                    "sort": [es_epoch_ms, "ev-a"],
+                },
+                {
+                    "_id": "es-doc-b",
+                    "_source": {
+                        "event_id": "ev-b",
+                        "timestamp": "2026-12-21T18:10:00.123100Z",
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.10",
+                    },
+                    "sort": [es_epoch_ms, "ev-b"],
+                },
+            ]
+        }
+    }
+
+    captured_batches: list[list[dict]] = []
+
+    def _invoker(payload: dict) -> dict:
+        captured_batches.append(payload["raw_logs"])
+        return {}
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=_invoker,
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.events_processed == 1
+    assert result.checkpoint_id == "ev-b"
+    assert result.checkpoint_timestamp == expected_ms_watermark
+
+    # Verify ES query used normalized millisecond cursor in both range and search_after
+    _, kwargs = mock_es.search.call_args
+    body = kwargs["body"]
+    assert body["query"]["range"]["timestamp"]["gte"] == expected_ms_watermark.isoformat()
+    assert body["search_after"] == [expected_ms_watermark.isoformat(), "ev-a"]
+
+    # Verify original microsecond precision preserved in downstream payload
+    assert len(captured_batches) == 1
+    assert captured_batches[0][0]["event_id"] == "ev-b"
+    assert captured_batches[0][0]["timestamp"] == "2026-12-21T18:10:00.123100Z"
+
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_called_once_with(
+        stream_id="test-stream",
+        new_timestamp=expected_ms_watermark,
+        last_id="ev-b",
+        processed_count=1,
+        worker_id="test-worker",
+        lease_generation=1,
+        lease_seconds=60,
+    )
+
+
+def test_worker_ignores_out_of_range_sort_sentinel_and_uses_normalized_source_ts(mock_uow_ctx):
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    watermark = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=watermark,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-sentinel",
+                    "_source": {
+                        "event_id": "ev-sentinel",
+                        "timestamp": "2026-12-21T18:10:00.456789Z",
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.11",
+                    },
+                    "sort": [9223372036854775807, "ev-sentinel"],
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=lambda payload: {},
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.checkpoint_timestamp == datetime(2026, 12, 21, 18, 10, 0, 456000, tzinfo=UTC)
+    assert result.checkpoint_id == "ev-sentinel"
+
+
+def test_worker_does_not_combine_valid_event_ts_with_unrelated_poison_id(mock_uow_ctx):
+    """Poison hits with earlier sort timestamps and higher IDs must not corrupt later valid event cursors."""
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t_later = datetime(2026, 12, 21, 18, 10, 5, 0, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-valid-later",
+                    "_source": {
+                        "event_id": "ev-01",
+                        "timestamp": t_later.isoformat(),
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.12",
+                    },
+                    "sort": [int(t_later.timestamp() * 1000), "ev-01"],
+                },
+                {
+                    "_id": "doc-poison-earlier",
+                    "_source": {
+                        "event_id": "ev-zz-poison",
+                        "timestamp": "CORRUPT",
+                    },
+                    "sort": [int(t0.timestamp() * 1000), "ev-zz-poison"],
+                },
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=lambda payload: {},
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.events_processed == 1
+    assert result.dead_letters_count == 1
+    assert result.checkpoint_timestamp == t_later
+    assert result.checkpoint_id == "ev-01"
+
+
+@pytest.mark.parametrize(
+    "poison_hit",
+    [
+        {
+            "_id": "doc-poison-no-sort",
+            "_source": {"event_id": "ev-zz-poison", "timestamp": "CORRUPT"},
+        },
+        {
+            "_id": "doc-poison-bad-sort-ts",
+            "_source": {"event_id": "ev-zz-poison", "timestamp": "CORRUPT"},
+            "sort": ["not-a-timestamp", "ev-zz-poison"],
+        },
+        {
+            "_id": "doc-poison-missing-sort-id",
+            "_source": {"event_id": "ev-zz-poison", "timestamp": "CORRUPT"},
+            "sort": [1797876600000, None],
+        },
+        {
+            "_id": "doc-poison-non-dict-no-sort",
+            "_source": "unparseable",
+        },
+    ],
+)
+def test_worker_pure_poison_without_verified_sort_tuple_fails_safely_without_fabricating_cursor(
+    mock_uow_ctx, poison_hit
+):
+    """Pure poison batches lacking a verified ES (sort_ts, sort_id) tuple must fail safely."""
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 2)
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id="ev-00",
+        lease_generation=2,
+    )
+    mock_uow_ctx.checkpoints.record_failure.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id="ev-00",
+        status="RETRYING",
+        retry_count=1,
+        lease_generation=2,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {"hits": {"hits": [poison_hit]}}
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "TRANSIENT_FAILURE"
+    assert result.checkpoint_timestamp == t0
+    assert result.checkpoint_id == "ev-00"
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    mock_uow_ctx.checkpoints.record_failure.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "poison_hit",
+    [
+        {
+            "_id": "doc-poison-no-sort",
+            "_source": {"event_id": "ev-zz-poison", "timestamp": "CORRUPT"},
+        },
+        {
+            "_id": "doc-poison-bad-sort-ts",
+            "_source": {"event_id": "ev-zz-poison", "timestamp": "CORRUPT"},
+            "sort": ["not-a-timestamp", "ev-zz-poison"],
+        },
+        {
+            "_id": "doc-poison-missing-sort-id",
+            "_source": {"event_id": "ev-zz-poison", "timestamp": "CORRUPT"},
+            "sort": [1797876600000, None],
+        },
+        {
+            "_id": "doc-poison-non-dict-no-sort",
+            "_source": "unparseable",
+        },
+    ],
+)
+@pytest.mark.parametrize("poison_position", ["before", "after"])
+def test_worker_mixed_batch_with_unverifiable_malformed_hit_preserves_checkpoint(
+    mock_uow_ctx,
+    poison_hit,
+    poison_position,
+):
+    """Mixed batches containing any malformed hit without an authentic ES (sort_ts, sort_id) must fail safely."""
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t_valid = datetime(2026, 12, 21, 18, 10, 5, 0, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id="ev-00",
+        lease_generation=1,
+    )
+    mock_uow_ctx.checkpoints.record_failure.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id="ev-00",
+        status="RETRYING",
+        retry_count=1,
+        lease_generation=1,
+    )
+
+    valid_hit = {
+        "_id": "doc-valid-01",
+        "_source": {
+            "event_id": "ev-01-valid",
+            "timestamp": t_valid.isoformat(),
+            "event_type": "authentication",
+            "source_ip": "198.51.100.12",
+        },
+        "sort": [int(t_valid.timestamp() * 1000), "ev-01-valid"],
+    }
+    hits = [poison_hit, valid_hit] if poison_position == "before" else [valid_hit, poison_hit]
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {"hits": {"hits": hits}}
+
+    mock_invoker = MagicMock(return_value={})
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=mock_invoker,
+    )
+
+    result = worker.poll_and_process_batch()
+    assert result.status == "TRANSIENT_FAILURE"
+    assert result.checkpoint_timestamp == t0
+    assert result.checkpoint_id == "ev-00"
+    mock_invoker.assert_not_called()
+    mock_uow_ctx.persist_incident_lifecycle.assert_not_called()
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    mock_uow_ctx.checkpoints.quarantine_events.assert_not_called()
+    mock_uow_ctx.checkpoints.record_failure.assert_called_once()
+
+
+def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mock_uow_ctx):
+    """Mixed batch with empty or duplicate poison event_id must fail safely without unquarantined advance."""
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 21, 18, 10, 5, 0, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id="ev-00",
+        lease_generation=1,
+    )
+    mock_uow_ctx.checkpoints.record_failure.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id="ev-00",
+        status="RETRYING",
+        retry_count=1,
+        lease_generation=1,
+    )
+
+    # 1. Distinct ES _id values sharing raw _source.event_id MUST both quarantine and NOT stall batch (0006)
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-p1",
+                    "_source": {"event_id": "dup-poison", "timestamp": "BAD_1"},
+                    "sort": [int(t1.timestamp() * 1000), "dup-poison-1"],
+                },
+                {
+                    "_id": "doc-p2",
+                    "_source": {"event_id": "dup-poison", "timestamp": "BAD_2"},
+                    "sort": [int(t1.timestamp() * 1000), "dup-poison-2"],
+                },
+                {
+                    "_id": "doc-v1",
+                    "_source": {
+                        "event_id": "ev-valid",
+                        "timestamp": t1.isoformat(),
+                        "source_ip": "10.0.0.1",
+                    },
+                    "sort": [int(t1.timestamp() * 1000), "ev-valid"],
+                },
+            ]
+        }
+    }
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=MagicMock(return_value={}),
+    )
+    res_distinct = worker.poll_and_process_batch()
+    assert res_distinct.status == "SUCCESS"
+    assert res_distinct.dead_letters_count == 2
+    assert res_distinct.events_processed == 1
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_called_once()
+    mock_uow_ctx.checkpoints.advance_checkpoint.reset_mock()
+
+    # 2. Duplicate quarantine source_doc_id (identical ES _id) MUST still fail closed
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-same",
+                    "_source": {"event_id": "dup-poison-a", "timestamp": "BAD_1"},
+                    "sort": [int(t1.timestamp() * 1000), "dup-poison-1"],
+                },
+                {
+                    "_id": "doc-same",
+                    "_source": {"event_id": "dup-poison-b", "timestamp": "BAD_2"},
+                    "sort": [int(t1.timestamp() * 1000), "dup-poison-2"],
+                },
+            ]
+        }
+    }
+    res_dup = worker.poll_and_process_batch()
+    assert res_dup.status == "TRANSIENT_FAILURE"
+    assert res_dup.checkpoint_timestamp == t0
+    assert res_dup.checkpoint_id == "ev-00"
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+
+    # 3. Missing ES _id uses deterministic hash:<sha256> source_doc_id fallback without stalling
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "",
+                    "_source": {"timestamp": "BAD_EMPTY"},
+                    "sort": [int(t1.timestamp() * 1000), "es-sort-id"],
+                }
+            ]
+        }
+    }
+    res_hash = worker.poll_and_process_batch()
+    assert res_hash.status == "QUARANTINED"
+    assert res_hash.dead_letters_count == 1
+    q_entries = mock_uow_ctx.checkpoints.quarantine_events.call_args.args[1]
+    assert q_entries[0]["source_doc_id"].startswith("hash:")
+
+
+def test_authentic_sort_cursor_and_fallback_contract_matrix():
+    """Verifies _extract_authentic_sort_cursor vs _extract_hit_cursor across missing, invalid, and mismatched ES sort fields."""
+    from zylar.ingestion.engine import _extract_authentic_sort_cursor, _extract_hit_cursor
+
+    t_src = datetime(2026, 12, 21, 18, 10, 0, 456789, tzinfo=UTC)
+    t_sort = datetime(2026, 12, 21, 18, 10, 1, 123000, tzinfo=UTC)
+    t_src_norm = datetime(2026, 12, 21, 18, 10, 0, 456000, tzinfo=UTC)
+
+    # 1. Missing sort array -> authentic is None, hit cursor is reconstructed
+    hit_no_sort = {"_id": "doc-1", "_source": {"event_id": "ev-1", "timestamp": t_src.isoformat()}}
+    assert _extract_authentic_sort_cursor(hit_no_sort, event_id="ev-1") is None
+    ts, cid, is_auth = _extract_hit_cursor(hit_no_sort, parsed_ts=t_src, default_id="ev-1")
+    assert (ts, cid, is_auth) == (t_src_norm, "ev-1", False)
+
+    # 2. Invalid sort[0] timestamp -> authentic is None, hit cursor reconstructs normalized _source ts
+    hit_bad_ts = {"_id": "doc-2", "sort": ["bad-ts", "sort-2"]}
+    assert _extract_authentic_sort_cursor(hit_bad_ts, event_id="ev-2") is None
+    ts, cid, is_auth = _extract_hit_cursor(hit_bad_ts, parsed_ts=t_src, default_id="ev-2")
+    assert (ts, cid, is_auth) == (t_src_norm, "sort-2", False)
+
+    # 3. Missing sort[1] ID -> authentic is None, hit cursor reconstructs ID fallback
+    hit_missing_id = {"_id": "doc-3", "sort": [int(t_sort.timestamp() * 1000), None]}
+    assert _extract_authentic_sort_cursor(hit_missing_id, event_id="doc-3") is None
+    ts, cid, is_auth = _extract_hit_cursor(hit_missing_id, parsed_ts=t_src, default_id="doc-3")
+    assert (ts, cid, is_auth) == (t_sort, "doc-3", False)
+
+    # 4. Source/sort ID mismatch & source/sort timestamp mismatch -> authentic ES tuple wins for pagination
+    hit_mismatch = {"_id": "doc-4", "sort": [int(t_sort.timestamp() * 1000), "sort-4"]}
+    assert _extract_authentic_sort_cursor(hit_mismatch, event_id="src-4") == (t_sort, "sort-4")
+    ts, cid, is_auth = _extract_hit_cursor(hit_mismatch, parsed_ts=t_src, default_id="src-4")
+    assert (ts, cid, is_auth) == (t_sort, "sort-4", True)
+
+
+def test_worker_valid_source_sort_mismatch_preserves_source_data_and_paginates_by_sort(
+    mock_uow_ctx,
+):
+    """Source/sort ID & timestamp mismatch uses authentic ES sort tuple for cursor while preserving _source fields."""
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t_src = datetime(2026, 12, 21, 18, 10, 2, 789123, tzinfo=UTC)
+    t_sort = datetime(2026, 12, 21, 18, 10, 3, 250000, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+
+    seen_records: list[dict] = []
+
+    def _capture_invoker(payload: dict) -> dict:
+        seen_records.extend(payload.get("raw_logs", []))
+        return {}
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "es-doc-mismatch",
+                    "_source": {
+                        "event_id": "src-ev-id",
+                        "timestamp": t_src.isoformat(),
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.44",
+                    },
+                    "sort": [int(t_sort.timestamp() * 1000), "sort-ev-id"],
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=_capture_invoker,
+    )
+    result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.checkpoint_timestamp == t_sort
+    assert result.checkpoint_id == "sort-ev-id"
+    assert len(seen_records) == 1
+    assert seen_records[0]["event_id"] == "src-ev-id"
+    assert seen_records[0]["timestamp"] == t_src.isoformat()
+
+
+def test_worker_valid_hit_without_sort_does_not_claim_authentic_es_sort(mock_uow_ctx, caplog):
+    """Valid hit using reconstructed _source cursor must log reconstruction fallback rather than claiming authentic ES sort."""
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    t_valid = datetime(2026, 12, 21, 18, 10, 5, 123456, tzinfo=UTC)
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.renew_lease.return_value = True
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-no-sort-valid",
+                    "_source": {
+                        "event_id": "ev-no-sort",
+                        "timestamp": t_valid.isoformat(),
+                        "event_type": "authentication",
+                        "source_ip": "198.51.100.55",
+                    },
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        workflow_invoker=lambda payload: {},
+    )
+    with caplog.at_level("WARNING", logger="ZYLAR-IngestionEngine"):
+        result = worker.poll_and_process_batch()
+    assert result.status == "SUCCESS"
+    assert result.checkpoint_timestamp == datetime(2026, 12, 21, 18, 10, 5, 123000, tzinfo=UTC)
+    assert result.checkpoint_id == "ev-no-sort"
+    assert any("reconstructed _source/_id fallback" in rec.message for rec in caplog.records)
+
+
+def test_worker_pure_poison_commit_failure_routes_through_handle_failure(mock_uow_ctx):
+    """DB/validation failure while committing a pure-poison batch must route through _handle_failure."""
+    from zylar.core.metrics import get_metrics_collector
+
+    collector = get_metrics_collector()
+    collector.reset()
+
+    t0 = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    t_poison = t0 + timedelta(seconds=5)
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+    mock_uow_ctx.checkpoints.quarantine_events.side_effect = ValueError(
+        "Dead-letter payload exceeds 64 KiB limit"
+    )
+    mock_uow_ctx.checkpoints.record_failure.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        status="RETRYING",
+        retry_count=1,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-poison-oversized",
+                    "_source": {"timestamp": "BAD_TS", "blob": "X" * 100},
+                    "sort": [int(t_poison.timestamp() * 1000), "doc-poison-oversized"],
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+    )
+    result = worker.poll_and_process_batch()
+
+    assert result.status == "TRANSIENT_FAILURE"
+    assert result.retry_count == 1
+    assert "64 KiB" in (result.error or "")
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    mock_uow_ctx.checkpoints.record_failure.assert_called_once()
+    assert collector._checkpoint_advances == 0
+    assert collector._events_quarantined == 0

@@ -264,6 +264,41 @@ def test_default_pool_settings_and_workflow_concurrency():
     assert total_budget <= 50
 
 
+def test_staging_enforces_production_secret_validation():
+    """Staging environment must reject placeholder JWT signing keys and HTTP Elasticsearch."""
+    with pytest.raises(ValidationError, match="In staging, ZYLAR_AUTH_SIGNING_KEY"):
+        Settings(
+            _env_file=None,
+            environment="staging",
+            auth_signing_key=SecretStr("dev_jwt_secret_key_minimum_32_chars_long!"),
+            bootstrap_admin_password=SYNTHETIC_ADMIN_PWD,
+            database_url=SYNTHETIC_DB_URL,
+            elasticsearch_url=SYNTHETIC_ES_URL,
+            elasticsearch_api_key=SecretStr("valid-staging-api-key-1234"),
+        )
+
+    with pytest.raises(ValidationError, match="In staging, ZYLAR_ELASTICSEARCH_URL must use HTTPS"):
+        Settings(
+            _env_file=None,
+            environment="staging",
+            auth_signing_key=SYNTHETIC_KEY_32,
+            bootstrap_admin_password=SYNTHETIC_ADMIN_PWD,
+            database_url=SYNTHETIC_DB_URL,
+            elasticsearch_url="http://synthetic-es.internal:9200",
+            elasticsearch_api_key=SecretStr("valid-staging-api-key-1234"),
+        )
+
+
+def test_effective_api_url_separates_bind_address_from_client_url():
+    s_default = Settings(_env_file=None, api_host="0.0.0.0", api_port=8000, api_url=None)
+    assert s_default.effective_api_url == "http://127.0.0.1:8000"
+
+    s_explicit = Settings(
+        _env_file=None, api_host="0.0.0.0", api_port=8000, api_url="http://api:8000/"
+    )
+    assert s_explicit.effective_api_url == "http://api:8000"
+
+
 def test_development_backward_compatibility():
     """Development environment must permit HTTP without credentials and with default pool settings."""
     s = Settings(_env_file=None, environment="development")
@@ -317,4 +352,47 @@ def test_elasticsearch_client_initialization_compatibility():
             verify_certs=True,
             api_key="valid-api-key-1234",
         )
+
+
+@pytest.mark.parametrize("env_name", ["staging", "production"])
+def test_runtime_settings_succeed_without_bootstrap_admin_password(env_name: str):
+    """API and worker processes must construct settings without bootstrap-only credentials."""
+    s = Settings(
+        _env_file=None,
+        environment=env_name,
+        auth_signing_key=SecretStr("super-strong-signing-key-at-least-32-chars!!"),
+        database_url="postgresql+psycopg://zylar_app:StrongDbPass!99@db.internal:5432/zylar_prod",
+        elasticsearch_url="https://es.internal:9200",
+        elasticsearch_username="elastic",
+        elasticsearch_password=SecretStr("StrongEsPass!99"),
+        elasticsearch_verify_certs=True,
+    )
+    assert s.environment == env_name
+    assert s.reports_dir == "reports"
+
+
+def test_disable_env_file_ignores_dotenv_completely(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """When ZYLAR_DISABLE_ENV_FILE=1, Settings must not read values from a `.env` file."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("ZYLAR_OLLAMA_MODEL=leaked_from_dotenv\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ZYLAR_DISABLE_ENV_FILE", "1")
+    monkeypatch.delenv("ZYLAR_OLLAMA_MODEL", raising=False)
+    s = Settings()
+    assert s.ollama_model == "mistral"
+
+
+def test_reports_dir_configurable_and_no_site_packages_side_effect(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """Report agent resolves Settings.reports_dir dynamically instead of writing next to module."""
+    import agents.report_agent as ra
+
+    monkeypatch.setattr(ra, "REPORTS_DIR", None)
+    monkeypatch.setenv("ZYLAR_REPORTS_DIR", str(tmp_path / "custom_reports"))
+    from zylar.core.settings import get_settings
+
+    get_settings.cache_clear()
+    try:
+        assert ra.get_reports_dir() == (tmp_path / "custom_reports").resolve()
+    finally:
+        get_settings.cache_clear()
 

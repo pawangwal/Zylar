@@ -27,11 +27,17 @@ dist/
 build/
 *.egg-info/
 
-# Local databases, data directories and reports
+# Local databases, data directories, backups, temp files, and reports
 *.db
 *.sqlite
 *.sqlite3
 reports/
+backups/
+.backup_drill_staging/
+.tmp/
+*.dump
+*.sha256
+*.zip
 *.log
 elk_setup/data/
 

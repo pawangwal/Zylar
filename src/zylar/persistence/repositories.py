@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -408,6 +408,15 @@ class OffenderHistoryRepository:
 MAX_DEAD_LETTER_PAYLOAD_BYTES = 64 * 1024  # 64 KiB (65,536 bytes)
 
 
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    """Ensures datetime is timezone-aware UTC, normalizing offset-naive SQLite timestamps."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
+
+
 class CheckpointRepository:
     """Repository managing persistent ingestion watermarks, lease state, and dead-letter quarantine."""
 
@@ -508,7 +517,8 @@ class CheckpointRepository:
             return True, 1
 
         # 1. Enforce scheduled retry cooldown deadline
-        if checkpoint.next_retry_at is not None and checkpoint.next_retry_at > now:
+        retry_at = _ensure_utc(checkpoint.next_retry_at)
+        if retry_at is not None and retry_at > now:
             return False, checkpoint.lease_generation
 
         # 2. Check current lease ownership and active expiry
@@ -516,7 +526,8 @@ class CheckpointRepository:
             # Another worker has this lease.
             # Cannot acquire unless lease is explicitly expired.
             # Invariant 3: A missing lease expiry must not authorize stealing a lease with an owner.
-            if checkpoint.lease_expires_at is None or checkpoint.lease_expires_at > now:
+            expires_at = _ensure_utc(checkpoint.lease_expires_at)
+            if expires_at is None or expires_at > now:
                 return False, checkpoint.lease_generation
 
         # Eligible to acquire (new stream, owned by this worker, unowned, or previous lease expired)
@@ -546,12 +557,13 @@ class CheckpointRepository:
         )
         checkpoint = self._session.execute(stmt).scalar_one_or_none()
         now = datetime.now(UTC)
+        expires_at = _ensure_utc(checkpoint.lease_expires_at) if checkpoint else None
         if (
             checkpoint is not None
             and checkpoint.lease_owner == worker_id
             and checkpoint.lease_generation == lease_generation
-            and checkpoint.lease_expires_at is not None
-            and checkpoint.lease_expires_at > now
+            and expires_at is not None
+            and expires_at > now
         ):
             checkpoint.lease_expires_at = now + timedelta(seconds=lease_seconds)
             checkpoint.updated_at = now
@@ -633,9 +645,10 @@ class CheckpointRepository:
                 f"(generation {lease_generation})."
             )
 
-        if checkpoint.lease_expires_at is None or checkpoint.lease_expires_at <= now:
+        expires_at = _ensure_utc(checkpoint.lease_expires_at)
+        if expires_at is None or expires_at <= now:
             expiry_str = (
-                checkpoint.lease_expires_at.isoformat() if checkpoint.lease_expires_at else "None"
+                expires_at.isoformat() if expires_at else "None"
             )
             raise FencedLeaseError(
                 f"Cannot advance checkpoint for stream '{stream_id}': "
@@ -705,9 +718,10 @@ class CheckpointRepository:
                 f"(generation {lease_generation})."
             )
 
-        if checkpoint.lease_expires_at is None or checkpoint.lease_expires_at <= current_now:
+        expires_at = _ensure_utc(checkpoint.lease_expires_at)
+        if expires_at is None or expires_at <= current_now:
             expiry_str = (
-                checkpoint.lease_expires_at.isoformat() if checkpoint.lease_expires_at else "None"
+                expires_at.isoformat() if expires_at else "None"
             )
             raise StaleLeaseError(
                 f"Cannot record failure for stream '{stream_id}': "
@@ -786,9 +800,19 @@ class CheckpointRepository:
                     json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")
                 ).hexdigest()
 
+            raw_source_doc_id = item.get("source_doc_id") or item.get("doc_id") or item.get("event_id")
+            source_doc_id = (
+                str(raw_source_doc_id).strip()
+                if raw_source_doc_id is not None and str(raw_source_doc_id).strip()
+                else f"hash:{raw_hash}"
+            )
+            if len(source_doc_id) > 256:
+                source_doc_id = f"hash:{raw_hash}"
+
             records_to_insert.append(
                 {
                     "stream_id": stream_id,
+                    "source_doc_id": source_doc_id,
                     "event_id": item.get("event_id"),
                     "raw_event_hash": raw_hash,
                     "raw_payload": payload_dict,
@@ -813,7 +837,7 @@ class CheckpointRepository:
             stmt = (
                 pg_insert(DeadLetterEventModel)
                 .values(records_to_insert)
-                .on_conflict_do_nothing(index_elements=["stream_id", "event_id"])
+                .on_conflict_do_nothing(index_elements=["stream_id", "source_doc_id"])
                 .returning(DeadLetterEventModel.id)
             )
             inserted_ids = self._session.execute(stmt).scalars().all()
@@ -824,19 +848,18 @@ class CheckpointRepository:
         inserted_count = 0
         seen_in_batch: set[str] = set()
         for r in records_to_insert:
-            evt_id = r.get("event_id")
-            if evt_id is not None:
-                if evt_id in seen_in_batch:
-                    continue
-                seen_in_batch.add(evt_id)
-                exists = self._session.execute(
-                    select(DeadLetterEventModel).where(
-                        DeadLetterEventModel.stream_id == stream_id,
-                        DeadLetterEventModel.event_id == evt_id,
-                    )
-                ).scalar_one_or_none()
-                if exists is not None:
-                    continue
+            src_doc_id = r["source_doc_id"]
+            if src_doc_id in seen_in_batch:
+                continue
+            seen_in_batch.add(src_doc_id)
+            exists = self._session.execute(
+                select(DeadLetterEventModel).where(
+                    DeadLetterEventModel.stream_id == stream_id,
+                    DeadLetterEventModel.source_doc_id == src_doc_id,
+                )
+            ).scalar_one_or_none()
+            if exists is not None:
+                continue
 
             record = DeadLetterEventModel(**r)
             self._session.add(record)
@@ -882,8 +905,11 @@ class UserRepository:
         return self._session.get(UserModel, user_id)
 
     def get_by_username(self, username: str) -> UserModel | None:
-        """Retrieves a user by unique username (case-sensitive)."""
-        stmt = select(UserModel).where(UserModel.username == username.strip())
+        """Retrieves a user by canonical lowercase username (uses ix_users_username index)."""
+        clean_user = username.strip().lower() if username else ""
+        if not clean_user:
+            return None
+        stmt = select(UserModel).where(UserModel.username == clean_user)
         return self._session.execute(stmt).scalar_one_or_none()
 
     def create_user(
@@ -896,9 +922,10 @@ class UserRepository:
         """Creates a user identity.
 
         Validates username, password hash, and allowed roles.
+        Normalizes username to canonical lowercase.
         Raises ConstraintViolationError on invalid inputs or unique username collision.
         """
-        clean_username = username.strip() if username else ""
+        clean_username = username.strip().lower() if username else ""
         if not clean_username:
             raise ConstraintViolationError("Username cannot be empty or whitespace.")
 
@@ -924,13 +951,22 @@ class UserRepository:
             user_kwargs["role"] = clean_role
 
         user = UserModel(**user_kwargs)
-        self._session.add(user)
         try:
-            self._session.flush()
+            with self._session.begin_nested():
+                self._session.add(user)
+                self._session.flush()
         except IntegrityError as exc:
-            self._session.rollback()
+            err_msg = str(exc.orig or exc).lower()
+            if "username" in err_msg or "ix_users_username" in err_msg or "users_username_key" in err_msg:
+                if "chk_users_username_lowercase" in err_msg or "chk_users_username_not_blank" in err_msg:
+                    raise ConstraintViolationError(
+                        f"Username '{clean_username}' violates database user constraint."
+                    ) from exc
+                raise ConstraintViolationError(
+                    f"User with username '{clean_username}' already exists."
+                ) from exc
             raise ConstraintViolationError(
-                f"User with username '{clean_username}' already exists."
+                f"Integrity constraint violation during user creation ({type(exc.orig).__name__ if exc.orig else 'IntegrityError'})."
             ) from exc
 
         return user
@@ -1003,7 +1039,14 @@ class WorkerInstanceRepository:
         hostname: str | None = None,
         status: str = "ACTIVE",
     ) -> WorkerInstanceModel:
-        """Registers a new worker instance or refreshes heartbeat on an existing instance."""
+        """Registers a new worker instance or refreshes heartbeat on an existing instance.
+
+        Uses atomic PostgreSQL INSERT ... ON CONFLICT DO UPDATE to eliminate first-registration
+        races while preserving started_at, cycle telemetry, and terminal/degraded status rules:
+        - STOPPED is terminal and cannot be resurrected or mutated by delayed heartbeats.
+        - STOPPING cannot revert to ACTIVE, STARTING, or DEGRADED via heartbeats.
+        - DEGRADED is preserved across routine STARTING/ACTIVE heartbeats (only record_cycle_success recovers).
+        """
         clean_id = worker_instance_id.strip()
         if not clean_id:
             raise ConstraintViolationError("worker_instance_id cannot be blank.")
@@ -1023,9 +1066,79 @@ class WorkerInstanceRepository:
             )
 
         now = datetime.now(UTC)
-        worker = self._session.get(WorkerInstanceModel, clean_id)
-        if worker is None:
-            worker = WorkerInstanceModel(
+
+        bind = None
+        try:
+            bind = self._session.get_bind()
+        except Exception:
+            pass
+        is_pg = (
+            bind is not None
+            and getattr(bind, "dialect", None) is not None
+            and bind.dialect.name == "postgresql"
+        )
+
+        if is_pg:
+            next_status_expr = case(
+                (WorkerInstanceModel.status == "STOPPED", WorkerInstanceModel.status),
+                (
+                    WorkerInstanceModel.status == "STOPPING",
+                    literal("STOPPED") if clean_status == "STOPPED" else WorkerInstanceModel.status,
+                ),
+                (
+                    WorkerInstanceModel.status == "DEGRADED",
+                    literal(clean_status)
+                    if clean_status in ("STOPPING", "STOPPED", "DEGRADED")
+                    else WorkerInstanceModel.status,
+                ),
+                (
+                    (WorkerInstanceModel.status == "ACTIVE") & (literal(clean_status) == "STARTING"),
+                    WorkerInstanceModel.status,
+                ),
+                else_=literal(clean_status),
+            )
+            stmt = (
+                pg_insert(WorkerInstanceModel)
+                .values(
+                    worker_instance_id=clean_id,
+                    worker_name=clean_name,
+                    hostname=clean_host,
+                    started_at=now,
+                    last_heartbeat_at=now,
+                    status=clean_status,
+                )
+                .on_conflict_do_update(
+                    index_elements=[WorkerInstanceModel.worker_instance_id],
+                    set_={
+                        "worker_name": case(
+                            (WorkerInstanceModel.status == "STOPPED", WorkerInstanceModel.worker_name),
+                            else_=literal(clean_name),
+                        ),
+                        "hostname": case(
+                            (WorkerInstanceModel.status == "STOPPED", WorkerInstanceModel.hostname),
+                            else_=literal(clean_host),
+                        ),
+                        "last_heartbeat_at": case(
+                            (
+                                WorkerInstanceModel.status == "STOPPED",
+                                WorkerInstanceModel.last_heartbeat_at,
+                            ),
+                            else_=literal(now),
+                        ),
+                        "status": next_status_expr,
+                    },
+                )
+                .returning(WorkerInstanceModel)
+            )
+            worker = self._session.execute(
+                stmt, execution_options={"populate_existing": True}
+            ).scalar_one()
+            self._session.flush()
+            return worker
+
+        worker_row = self._session.get(WorkerInstanceModel, clean_id)
+        if worker_row is None:
+            worker_row = WorkerInstanceModel(
                 worker_instance_id=clean_id,
                 worker_name=clean_name,
                 hostname=clean_host,
@@ -1033,52 +1146,149 @@ class WorkerInstanceRepository:
                 last_heartbeat_at=now,
                 status=clean_status,
             )
-            self._session.add(worker)
-        else:
-            worker.worker_name = clean_name
-            worker.hostname = clean_host
-            worker.last_heartbeat_at = now
-            if worker.status != "STOPPED" or clean_status != "STOPPED":
-                worker.status = clean_status
+            self._session.add(worker_row)
+        elif worker_row.status != "STOPPED":
+            worker_row.worker_name = clean_name
+            worker_row.hostname = clean_host
+            worker_row.last_heartbeat_at = now
+            if worker_row.status == "STOPPING":
+                if clean_status == "STOPPED":
+                    worker_row.status = "STOPPED"
+            elif worker_row.status == "DEGRADED":
+                if clean_status in ("STOPPING", "STOPPED", "DEGRADED"):
+                    worker_row.status = clean_status
+            elif worker_row.status == "ACTIVE" and clean_status == "STARTING":
+                pass
+            else:
+                worker_row.status = clean_status
 
         self._session.flush()
-        return worker
+        return worker_row
+
+    def _expire_cached_worker(self, clean_id: str) -> None:
+        """Expires any identity-map-cached WorkerInstanceModel for clean_id after Core UPDATE."""
+        for obj in list(self._session.identity_map.values()):
+            if isinstance(obj, WorkerInstanceModel) and obj.worker_instance_id == clean_id:
+                self._session.expire(obj)
 
     def record_cycle_success(self, worker_instance_id: str, processed_count: int = 0) -> None:
-        """Updates last_successful_cycle_at, refreshes heartbeat, and resets error status."""
-        worker = self.get(worker_instance_id)
-        if worker is None:
-            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
-
+        """Atomically updates last_successful_cycle_at, refreshes heartbeat, and recovers DEGRADED -> ACTIVE."""
+        clean_id = worker_instance_id.strip()
         now = datetime.now(UTC)
-        worker.last_heartbeat_at = now
-        worker.last_successful_cycle_at = now
-        worker.status = "ACTIVE"
-        worker.last_error_code = None
+        stmt = (
+            update(WorkerInstanceModel)
+            .where(WorkerInstanceModel.worker_instance_id == clean_id)
+            .values(
+                last_heartbeat_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_heartbeat_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_successful_cycle_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_successful_cycle_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_error_code=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_error_code,
+                    ),
+                    else_=literal(None),
+                ),
+                status=case(
+                    (
+                        WorkerInstanceModel.status.in_(("STOPPED", "STOPPING")),
+                        WorkerInstanceModel.status,
+                    ),
+                    else_=literal("ACTIVE"),
+                ),
+            )
+            .returning(WorkerInstanceModel.worker_instance_id)
+        )
+        updated_id = self._session.execute(
+            stmt, execution_options={"synchronize_session": False}
+        ).scalar_one_or_none()
+        if updated_id is None:
+            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
+        self._expire_cached_worker(clean_id)
         self._session.flush()
 
     record_successful_cycle = record_cycle_success
 
     def record_cycle_failure(self, worker_instance_id: str, error_code: str) -> None:
-        """Updates last_failed_cycle_at, sets DEGRADED status, and records last_error_code."""
-        worker = self.get(worker_instance_id)
-        if worker is None:
-            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
-
+        """Atomically updates last_failed_cycle_at, sets DEGRADED status (unless draining/stopped), and records last_error_code."""
+        clean_id = worker_instance_id.strip()
         now = datetime.now(UTC)
-        worker.last_heartbeat_at = now
-        worker.last_failed_cycle_at = now
-        worker.status = "DEGRADED"
-        worker.last_error_code = error_code[:64] if error_code else "UNKNOWN_ERROR"
+        clean_error = error_code[:64] if error_code else "UNKNOWN_ERROR"
+        stmt = (
+            update(WorkerInstanceModel)
+            .where(WorkerInstanceModel.worker_instance_id == clean_id)
+            .values(
+                last_heartbeat_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_heartbeat_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_failed_cycle_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_failed_cycle_at,
+                    ),
+                    else_=literal(now),
+                ),
+                last_error_code=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_error_code,
+                    ),
+                    else_=literal(clean_error),
+                ),
+                status=case(
+                    (
+                        WorkerInstanceModel.status.in_(("STOPPED", "STOPPING")),
+                        WorkerInstanceModel.status,
+                    ),
+                    else_=literal("DEGRADED"),
+                ),
+            )
+            .returning(WorkerInstanceModel.worker_instance_id)
+        )
+        updated_id = self._session.execute(
+            stmt, execution_options={"synchronize_session": False}
+        ).scalar_one_or_none()
+        if updated_id is None:
+            raise RecordNotFoundError(f"Worker instance '{worker_instance_id}' not found.")
+        self._expire_cached_worker(clean_id)
         self._session.flush()
 
     def record_shutdown(self, worker_instance_id: str) -> None:
-        """Transitions worker status to STOPPED during graceful shutdown."""
-        worker = self.get(worker_instance_id)
-        if worker is not None:
-            worker.last_heartbeat_at = datetime.now(UTC)
-            worker.status = "STOPPED"
-            self._session.flush()
+        """Atomically transitions worker status to terminal STOPPED during graceful shutdown."""
+        clean_id = worker_instance_id.strip()
+        now = datetime.now(UTC)
+        stmt = (
+            update(WorkerInstanceModel)
+            .where(WorkerInstanceModel.worker_instance_id == clean_id)
+            .values(
+                last_heartbeat_at=case(
+                    (
+                        WorkerInstanceModel.status == "STOPPED",
+                        WorkerInstanceModel.last_heartbeat_at,
+                    ),
+                    else_=literal(now),
+                ),
+                status=literal("STOPPED"),
+            )
+        )
+        self._session.execute(stmt, execution_options={"synchronize_session": False})
+        self._expire_cached_worker(clean_id)
+        self._session.flush()
 
     def get_active_workers(
         self,

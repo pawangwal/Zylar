@@ -1,18 +1,17 @@
 # =============================================================================
 # Zylar Development & Portfolio Demonstration Docker Compose Environment
 # =============================================================================
-# NOTE: This compose file provides default development credentials for local
-# developer onboarding and demonstrations.
-#
-# FOR PRODUCTION DEPLOYMENTS:
+# NOTE: This compose file provides default development credentials ONLY for
+# local onboarding. In staging/production deployments:
 #   1. All passwords (POSTGRES_PASSWORD, ZYLAR_MIGRATION_DB_PASSWORD,
 #      ZYLAR_APP_DB_PASSWORD, ZYLAR_READ_DB_PASSWORD, ZYLAR_ELASTICSEARCH_PASSWORD,
-#      ZYLAR_JWT_SECRET) MUST be set as strong random secrets via secure environment
-#      variables or secrets managers. Defaults are rejected in production mode.
-#   2. Elasticsearch must be configured with HTTPS and TLS certificates enabled
-#      (xpack.security.http.ssl.enabled=true, ca_certs verified).
-#   3. See docs/runbooks/secret-rotation-and-credential-hygiene.md and
-#      docs/architecture/system-architecture.md for production hardening guidelines.
+#      ZYLAR_KIBANA_PASSWORD, ZYLAR_AUTH_SIGNING_KEY, ZYLAR_BOOTSTRAP_ADMIN_PASSWORD)
+#      MUST be injected as strong random secrets via secrets management.
+#      Known defaults/placeholders are rejected in staging and production modes.
+#   2. Elasticsearch must be configured with HTTPS and verified TLS certificates
+#      (xpack.security.http.ssl.enabled=true, ZYLAR_ELASTICSEARCH_VERIFY_CERTS=true).
+#   3. Dedicated monitoring-profile kibana_system password must be provisioned in
+#      Elasticsearch security before launching the monitoring profile.
 # =============================================================================
 
 services:
@@ -26,6 +25,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-zylar_db}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_dev_password_123}
+      ZYLAR_ENVIRONMENT: ${ZYLAR_ENVIRONMENT:-development}
       ZYLAR_MIGRATION_DB_PASSWORD: ${ZYLAR_MIGRATION_DB_PASSWORD:-dev_migration_pass_123}
       ZYLAR_APP_DB_PASSWORD: ${ZYLAR_APP_DB_PASSWORD:-dev_app_pass_123}
       ZYLAR_READ_DB_PASSWORD: ${ZYLAR_READ_DB_PASSWORD:-dev_read_pass_123}
@@ -36,7 +36,7 @@ services:
     networks:
       - zylar-backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U zylar_app -d zylar_db || exit 1"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U zylar_migration -d ${POSTGRES_DB:-zylar_db} || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -62,7 +62,8 @@ services:
     networks:
       - zylar-backend
     healthcheck:
-      test: ["CMD-SHELL", "curl -f -k https://localhost:9200/_cluster/health || curl -f http://localhost:9200/_cluster/health || exit 1"]
+      # Authenticated, bounded healthcheck; passes credential via curl stdin config (not argv).
+      test: ["CMD-SHELL", "printf 'user = \"elastic:%s\"\n' \"$$ELASTIC_PASSWORD\" | curl -fsS --max-time 3 --config - http://127.0.0.1:9200/_cluster/health >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -84,6 +85,66 @@ services:
     networks:
       - zylar-backend
 
+  grant-roles:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: zylar-grant-roles
+    restart: "no"
+    command: ["python", "scripts/setup_postgres_roles.py", "--grants-only"]
+    environment:
+      ZYLAR_ENVIRONMENT: ${ZYLAR_ENVIRONMENT:-development}
+      ZYLAR_ADMIN_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres_dev_password_123}@postgres:5432/${POSTGRES_DB:-zylar_db}
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    networks:
+      - zylar-backend
+
+  bootstrap-admin:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: zylar-bootstrap-admin
+    restart: "no"
+    command: ["python", "scripts/bootstrap_admin.py"]
+    environment:
+      ZYLAR_ENVIRONMENT: ${ZYLAR_ENVIRONMENT:-development}
+      ZYLAR_DATABASE_URL: postgresql+psycopg://zylar_migration:${ZYLAR_MIGRATION_DB_PASSWORD:-dev_migration_pass_123}@postgres:5432/${POSTGRES_DB:-zylar_db}
+      ZYLAR_BOOTSTRAP_ADMIN_USERNAME: ${ZYLAR_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      ZYLAR_BOOTSTRAP_ADMIN_PASSWORD: ${ZYLAR_BOOTSTRAP_ADMIN_PASSWORD:-dev_admin_password_123}
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+      grant-roles:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    networks:
+      - zylar-backend
+
+  init-elasticsearch:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: zylar-init-elasticsearch
+    restart: "no"
+    # Verification-only by default so existing deployments never recreate a missing index silently.
+    # For a brand-new local stack, run once: docker compose run --rm init-elasticsearch python scripts/setup_elasticsearch_index.py --allow-create
+    command: ["python", "scripts/setup_elasticsearch_index.py", "--verify-only"]
+    environment:
+      ZYLAR_ENVIRONMENT: ${ZYLAR_ENVIRONMENT:-development}
+      ZYLAR_ELASTICSEARCH_URL: ${ZYLAR_ELASTICSEARCH_URL:-http://elasticsearch:9200}
+      ZYLAR_ELASTICSEARCH_USERNAME: ${ZYLAR_ELASTICSEARCH_USERNAME:-elastic}
+      ZYLAR_ELASTICSEARCH_PASSWORD: ${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - zylar-backend
+
   api:
     build:
       context: .
@@ -99,9 +160,18 @@ services:
       ZYLAR_ELASTICSEARCH_USERNAME: ${ZYLAR_ELASTICSEARCH_USERNAME:-elastic}
       ZYLAR_ELASTICSEARCH_PASSWORD: ${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
       ZYLAR_ENABLE_INGESTION_SCHEDULER: "false"
-      ZYLAR_JWT_SECRET: ${ZYLAR_JWT_SECRET:-dev_jwt_secret_key_minimum_32_chars_long!}
+      ZYLAR_REPORTS_DIR: /app/reports
+      ZYLAR_AUTH_SIGNING_KEY: ${ZYLAR_AUTH_SIGNING_KEY:-dev_jwt_secret_key_minimum_32_chars_long!}
+    volumes:
+      - reports_data:/app/reports
     depends_on:
       migration:
+        condition: service_completed_successfully
+      grant-roles:
+        condition: service_completed_successfully
+      bootstrap-admin:
+        condition: service_completed_successfully
+      init-elasticsearch:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
@@ -111,7 +181,7 @@ services:
       - zylar-frontend
       - zylar-backend
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8000/health/ready >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -135,8 +205,17 @@ services:
       ZYLAR_ELASTICSEARCH_USERNAME: ${ZYLAR_ELASTICSEARCH_USERNAME:-elastic}
       ZYLAR_ELASTICSEARCH_PASSWORD: ${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
       ZYLAR_WORKER_NAME: worker-1
+      ZYLAR_REPORTS_DIR: /app/reports
+    volumes:
+      - reports_data:/app/reports
     depends_on:
       migration:
+        condition: service_completed_successfully
+      grant-roles:
+        condition: service_completed_successfully
+      bootstrap-admin:
+        condition: service_completed_successfully
+      init-elasticsearch:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
@@ -145,7 +224,7 @@ services:
     networks:
       - zylar-backend
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:9102/healthz || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:9102/healthz >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -172,7 +251,7 @@ services:
     networks:
       - zylar-frontend
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8501/_stcore/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 3 http://127.0.0.1:8501/_stcore/health >/dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -204,8 +283,10 @@ services:
     environment:
       - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
       - ELASTICSEARCH_USERNAME=kibana_system
-      - ELASTICSEARCH_PASSWORD=${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
+      - ELASTICSEARCH_PASSWORD=${ZYLAR_KIBANA_PASSWORD:-kibana_dev_password_123}
     depends_on:
+      init-elasticsearch:
+        condition: service_completed_successfully
       elasticsearch:
         condition: service_healthy
     networks:
@@ -225,6 +306,8 @@ services:
       ZYLAR_ELASTICSEARCH_USERNAME: ${ZYLAR_ELASTICSEARCH_USERNAME:-elastic}
       ZYLAR_ELASTICSEARCH_PASSWORD: ${ZYLAR_ELASTICSEARCH_PASSWORD:-elastic_password_123}
     depends_on:
+      init-elasticsearch:
+        condition: service_completed_successfully
       elasticsearch:
         condition: service_healthy
     networks:
@@ -243,4 +326,5 @@ volumes:
     driver: local
   prom_data:
     driver: local
-
+  reports_data:
+    driver: local

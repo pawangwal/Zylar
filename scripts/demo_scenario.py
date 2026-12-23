@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
+import urllib.parse
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,6 +54,7 @@ logger = logging.getLogger("zylar.demo_scenario")
 def run_demo_lifecycle(
     mode: str = "dry_run",
     test_stream_prefix: str = "test-soc",
+    demo_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Runs the demo scenario in either dry_run or live isolated demo mode."""
     settings = get_settings()
@@ -78,27 +81,71 @@ def run_demo_lifecycle(
         }
 
     logger.info("Starting live Zylar isolated demonstration...")
-    demo_run_id = uuid.uuid4().hex[:8]
+    if demo_run_id is None:
+        demo_run_id = uuid.uuid4().hex[:8]
     stream_id = f"{test_stream_prefix}-{demo_run_id}"
-    logger.info("Allocated isolated demo stream: %s", stream_id)
+    demo_ip = f"10.254.{(int(demo_run_id[:4], 16) % 250) + 1}.{(int(demo_run_id[4:], 16) % 250) + 1}"
+    demo_user = f"demo_target_{demo_run_id}"
+    logger.info(
+        "Allocated isolated demo stream: %s (run_id=%s, ip=%s, user=%s)",
+        stream_id,
+        demo_run_id,
+        demo_ip,
+        demo_user,
+    )
+
+    event_ids = [f"demo-ev-{demo_run_id}-{i}" for i in range(5)]
+    ev_params = {f"e{i}": eid for i, eid in enumerate(event_ids)}
+    ev_placeholders = ", ".join(f":e{i}" for i in range(len(event_ids)))
+    raw_db_url = str(settings.database_url)
+    parsed_db = urllib.parse.urlsplit(raw_db_url)
+    query_params = urllib.parse.parse_qs(parsed_db.query, keep_blank_values=True)
+    for override_key in ("dbname", "database"):
+        if override_key in {k.lower() for k in query_params}:
+            raise RuntimeError(
+                f"Live demo refuses database URL containing query parameter override '{override_key}'."
+            )
+    db_name = (parsed_db.path or "").lstrip("/").strip().lower()
+    is_disposable_demo = (
+        raw_db_url.startswith("sqlite")
+        or os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DEMO", "").strip() == "1"
+    )
+    if db_name in ("zylar_db", "postgres") and not is_disposable_demo:
+        raise RuntimeError(
+            f"Live demo refuses shared database '{db_name}' without explicit disposable "
+            "confirmation (ZYLAR_ALLOW_DISPOSABLE_DEMO=1)."
+        )
 
     db_manager = DatabaseManager(settings)
     session_factory = db_manager.session_factory
 
-    # 1. Clean up any previous artifacts for this prefix
+    # 1. Clean up any previous artifacts specifically scoped to this exact run's event IDs
     with db_manager.engine.connect() as conn:
         with conn.begin():
             conn.execute(
-                text("DELETE FROM incidents WHERE incident_id LIKE 'ZYLAR-INC-TEST-%' OR idempotency_key LIKE :pfx"),
-                {"pfx": f"demo-{demo_run_id}%"},
+                text(
+                    "DELETE FROM incidents WHERE id IN ("
+                    f"  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id IN ({ev_placeholders})"
+                    ")"
+                ),
+                ev_params,
             )
             conn.execute(
                 text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
                 {"sid": stream_id},
             )
+            if is_disposable_demo:
+                conn.execute(
+                    text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
+                    {"demo_ip": demo_ip},
+                )
+            conn.execute(
+                text("DELETE FROM user_history WHERE username = :u"),
+                {"u": demo_user},
+            )
 
     t0 = datetime.now(UTC) - timedelta(minutes=1)
-    raw_events = [
+    raw_events: list[dict[str, Any]] = [
         {
             "_id": f"demo-ev-{demo_run_id}-{i}",
             "_source": {
@@ -107,8 +154,8 @@ def run_demo_lifecycle(
                 "event_type": "auth_failure",
                 "status": "failed",
                 "details": f"Failed password attempt {i+1} for admin",
-                "source_ip": "198.51.100.99",
-                "user": f"demo_target_{demo_run_id}",
+                "source_ip": demo_ip,
+                "user": demo_user,
                 "destination_port": 22,
             },
         }
@@ -134,14 +181,13 @@ def run_demo_lifecycle(
         res1 = worker1.run_poll_cycle()
         logger.info("Cycle 1 complete: events_read=%d, events_processed=%d", res1.events_read, res1.events_processed)
 
-        # Authoritatively verify incident created in PostgreSQL via event references
-        ev_pfx = f"demo-ev-{demo_run_id}%"
+        # Authoritatively verify incident created in PostgreSQL via exact event references
         with db_manager.engine.connect() as conn:
             row = conn.execute(
                 text(
-                    "SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id LIKE :pfx"
+                    f"SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id IN ({ev_placeholders})"
                 ),
-                {"pfx": ev_pfx},
+                ev_params,
             ).fetchone()
             incidents_count = int(row[0]) if row and row[0] is not None else 0
 
@@ -165,9 +211,9 @@ def run_demo_lifecycle(
         with db_manager.engine.connect() as conn:
             row_replay = conn.execute(
                 text(
-                    "SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id LIKE :pfx"
+                    f"SELECT count(DISTINCT r.incident_id) FROM incident_event_refs r WHERE r.source_event_id IN ({ev_placeholders})"
                 ),
-                {"pfx": ev_pfx},
+                ev_params,
             ).fetchone()
             replay_incidents_count = int(row_replay[0]) if row_replay and row_replay[0] is not None else 0
 
@@ -190,7 +236,8 @@ def run_demo_lifecycle(
         )
 
         watermark = worker2.get_watermark()
-        expected_last_id = raw_events[-1]["_source"]["event_id"]
+        last_source = raw_events[-1].get("_source", {})
+        expected_last_id = str(last_source.get("event_id", ""))
         worker_restart_resumed = watermark is not None and watermark[1] == expected_last_id
         if not worker_restart_resumed:
             raise RuntimeError(
@@ -209,6 +256,8 @@ def run_demo_lifecycle(
             "mode": "demo",
             "demo_run_id": demo_run_id,
             "stream_id": stream_id,
+            "demo_ip": demo_ip,
+            "demo_user": demo_user,
             "incidents_created": incidents_count,
             "replay_duplicates_created": replay_duplicates_created,
             "worker_restart_resumed": worker_restart_resumed,
@@ -221,24 +270,26 @@ def run_demo_lifecycle(
                 conn.execute(
                     text(
                         "DELETE FROM incidents WHERE id IN ("
-                        "  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id LIKE :pfx"
+                        f"  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id IN ({ev_placeholders})"
                         ")"
                     ),
-                    {"pfx": f"demo-ev-{demo_run_id}%"},
+                    ev_params,
                 )
                 conn.execute(
                     text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
                     {"sid": stream_id},
                 )
+                if is_disposable_demo:
+                    conn.execute(
+                        text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
+                        {"demo_ip": demo_ip},
+                    )
                 conn.execute(
-                    text("DELETE FROM ip_history WHERE ip_address = '198.51.100.99'")
-                )
-                conn.execute(
-                    text("DELETE FROM user_history WHERE username LIKE :u"),
-                    {"u": f"demo_target_{demo_run_id}%"},
+                    text("DELETE FROM user_history WHERE username = :u"),
+                    {"u": demo_user},
                 )
         db_manager.dispose()
-        logger.info("Cleaned up demo stream artifacts. Demo run finished.")
+        logger.info("Cleaned up demo stream artifacts for run %s. Demo run finished.", demo_run_id)
 
 
 def main() -> int:

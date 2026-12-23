@@ -7,7 +7,10 @@ and atomic single-transaction persistence in PostgreSQL.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -32,6 +35,89 @@ from zylar.persistence.exceptions import StaleLeaseError
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-IngestionEngine")
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_MIN_VALID_EPOCH_MS = -62135596800000
+_MAX_VALID_EPOCH_MS = 253402300799999
+
+
+def normalize_cursor_timestamp(timestamp: datetime) -> datetime:
+    """Normalizes a cursor timestamp to UTC with millisecond precision matching ES `date`."""
+    if timestamp.tzinfo is None or timestamp.tzinfo.utcoffset(timestamp) is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    else:
+        timestamp = timestamp.astimezone(UTC)
+    return timestamp.replace(microsecond=(timestamp.microsecond // 1000) * 1000)
+
+
+def _extract_sort_id(hit: dict[str, Any]) -> str | None:
+    hit_sort = hit.get("sort")
+    if (
+        isinstance(hit_sort, list)
+        and len(hit_sort) > 1
+        and hit_sort[1] is not None
+        and str(hit_sort[1]).strip()
+    ):
+        return str(hit_sort[1])
+    return None
+
+
+def _extract_sort_ts(hit: dict[str, Any], *, event_id: str) -> datetime | None:
+    """Extracts a validated UTC millisecond timestamp from Elasticsearch `hit['sort'][0]`, if present."""
+    hit_sort = hit.get("sort")
+    if not isinstance(hit_sort, list) or len(hit_sort) < 1 or hit_sort[0] is None:
+        return None
+    raw_sort_ts = hit_sort[0]
+    if isinstance(raw_sort_ts, (int, float)) and not isinstance(raw_sort_ts, bool):
+        if math.isfinite(raw_sort_ts):
+            ms = int(raw_sort_ts)
+            if _MIN_VALID_EPOCH_MS <= ms <= _MAX_VALID_EPOCH_MS:
+                return _EPOCH_UTC + timedelta(milliseconds=ms)
+    elif isinstance(raw_sort_ts, str) and raw_sort_ts.strip():
+        try:
+            return normalize_cursor_timestamp(
+                parse_event_timestamp(raw_sort_ts, event_id=event_id)
+            )
+        except Exception:
+            return None
+    return None
+
+
+def _extract_authentic_sort_cursor(
+    hit: dict[str, Any],
+    *,
+    event_id: str = "",
+) -> tuple[datetime, str] | None:
+    """Extracts `(sort_ts, sort_id)` strictly from Elasticsearch `hit['sort']` with no fallback."""
+    sort_id = _extract_sort_id(hit)
+    if sort_id is None:
+        return None
+    sort_ts = _extract_sort_ts(hit, event_id=sort_id or event_id)
+    if sort_ts is None:
+        return None
+    return sort_ts, sort_id
+
+
+def _extract_hit_cursor(
+    hit: dict[str, Any],
+    *,
+    parsed_ts: datetime,
+    default_id: str,
+) -> tuple[datetime, str, bool]:
+    """Derives `(cursor_ts, cursor_id, is_authentic_es_sort)` for a valid hit.
+
+    Returns `is_authentic_es_sort=True` strictly when both tuple components come from
+    Elasticsearch `hit['sort']`. Reconstructed `_source`/`_id` fallbacks are marked
+    `is_authentic_es_sort=False`.
+    """
+    authentic = _extract_authentic_sort_cursor(hit, event_id=default_id)
+    if authentic is not None:
+        return authentic[0], authentic[1], True
+    cursor_id = _extract_sort_id(hit) or default_id
+    cursor_ts = _extract_sort_ts(hit, event_id=cursor_id)
+    if cursor_ts is None:
+        cursor_ts = normalize_cursor_timestamp(parsed_ts)
+    return cursor_ts, cursor_id, False
 
 
 @dataclass(frozen=True)
@@ -170,19 +256,18 @@ class CheckpointedIngestionWorker:
                 events_processed=0,
             )
 
-        # 2. Read current committed checkpoint
+        # 2. Read current committed checkpoint and align cursor to ES millisecond granularity
         with UnitOfWork(self._session_factory) as uow:
             assert uow.checkpoints is not None
             cp = uow.checkpoints.get(self.stream_id)
             if cp is None:
-                watermark_ts = datetime.now(UTC) - timedelta(minutes=15)
+                raw_watermark_ts = datetime.now(UTC) - timedelta(minutes=15)
                 watermark_id = None
             else:
-                watermark_ts = cp.last_processed_timestamp
+                raw_watermark_ts = cp.last_processed_timestamp
                 watermark_id = cp.last_processed_id
 
-        if watermark_ts.tzinfo is None:
-            watermark_ts = watermark_ts.replace(tzinfo=UTC)
+        watermark_ts = normalize_cursor_timestamp(raw_watermark_ts)
 
         # 3. Query Elasticsearch with stable ascending order and search_after cursor
         es = self._get_es_client()
@@ -236,26 +321,34 @@ class CheckpointedIngestionWorker:
             doc_id = str(hit.get("_id", ""))
             src = hit.get("_source") or {}
             event_id = str(src.get("event_id") or doc_id) if isinstance(src, dict) else doc_id
-            hit_sort = hit.get("sort")
-            es_sort_id = (
-                str(hit_sort[1])
-                if isinstance(hit_sort, list) and len(hit_sort) > 1 and hit_sort[1] is not None and str(hit_sort[1]).strip()
-                else None
-            )
-            cursor_id = es_sort_id or event_id
             raw_ts = src.get("timestamp") if isinstance(src, dict) else None
 
             try:
                 event_ts = parse_event_timestamp(raw_ts, event_id=event_id)
             except Exception:
-                # Malformed timestamp; keep it for poison pill quarantine
+                # Malformed timestamp or _source; still deduplicate if authentic ES sort tuple exists
+                authentic_sort = _extract_authentic_sort_cursor(hit, event_id=event_id)
+                if authentic_sort is not None:
+                    sort_ts, sort_id = authentic_sort
+                    if sort_ts < watermark_ts:
+                        continue
+                    if (
+                        sort_ts == watermark_ts
+                        and watermark_id is not None
+                        and sort_id <= watermark_id
+                    ):
+                        continue
                 eligible_hits.append(hit)
                 continue
 
+            cursor_ts, cursor_id, _ = _extract_hit_cursor(
+                hit, parsed_ts=event_ts, default_id=event_id
+            )
+
             # Defensive tie-breaker skip for records already committed in previous batches
-            if event_ts < watermark_ts:
+            if cursor_ts < watermark_ts:
                 continue
-            if event_ts == watermark_ts and watermark_id is not None and cursor_id <= watermark_id:
+            if cursor_ts == watermark_ts and watermark_id is not None and cursor_id <= watermark_id:
                 continue
 
             eligible_hits.append(hit)
@@ -284,51 +377,83 @@ class CheckpointedIngestionWorker:
         dead_letters: list[dict[str, Any]] = []
         latest_event_ts: datetime = watermark_ts
         latest_event_id: str | None = watermark_id
+        has_authentic_es_sort = False
+        has_reconstructed_valid_cursor = False
+        unverifiable_malformed_reasons: list[str] = []
+        seen_dead_letter_ids: set[str] = set()
 
         for hit in eligible_hits:
             doc_id = str(hit.get("_id", ""))
             src = hit.get("_source")
-            hit_sort = hit.get("sort")
-            es_sort_id = (
-                str(hit_sort[1])
-                if isinstance(hit_sort, list) and len(hit_sort) > 1 and hit_sort[1] is not None and str(hit_sort[1]).strip()
-                else None
+            event_id = (
+                str(src.get("event_id") or doc_id) if isinstance(src, dict) else doc_id
             )
 
+            poison_entry: dict[str, Any] | None = None
+            parsed_ts: datetime | None = None
             if not isinstance(src, dict):
-                dead_letters.append(
-                    {
-                        "event_id": doc_id,
-                        "raw_payload": {"raw": str(src)},
-                        "error_reason": "INVALID_EVENT_FORMAT",
-                        "error_details": f"Expected dict for _source, got {type(src).__name__}",
-                    }
-                )
-                cursor_id = es_sort_id or doc_id
-                # Advance cursor tie-breaker past unparseable source
-                if latest_event_id is None or cursor_id > latest_event_id:
-                    latest_event_id = cursor_id
-                continue
-
-            event_id = str(src.get("event_id") or doc_id)
-            cursor_id = es_sort_id or event_id
-            try:
-                parsed_ts = parse_event_timestamp(src.get("timestamp"), event_id=event_id)
-            except Exception as exc:
-                dead_letters.append(
-                    {
-                        "event_id": event_id,
+                poison_payload = {"raw": str(src)}
+                poison_hash = hashlib.sha256(
+                    json.dumps(poison_payload, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+                poison_entry = {
+                    "source_doc_id": doc_id.strip() or f"hash:{poison_hash}",
+                    "event_id": doc_id or None,
+                    "raw_event_hash": poison_hash,
+                    "raw_payload": poison_payload,
+                    "error_reason": "INVALID_EVENT_FORMAT",
+                    "error_details": f"Expected dict for _source, got {type(src).__name__}",
+                }
+            else:
+                try:
+                    parsed_ts = parse_event_timestamp(src.get("timestamp"), event_id=event_id)
+                except Exception as exc:
+                    poison_hash = hashlib.sha256(
+                        json.dumps(src, sort_keys=True, default=str).encode("utf-8")
+                    ).hexdigest()
+                    poison_entry = {
+                        "source_doc_id": doc_id.strip() or f"hash:{poison_hash}",
+                        "event_id": event_id or None,
+                        "raw_event_hash": poison_hash,
                         "raw_payload": src,
                         "error_reason": "MALFORMED_TIMESTAMP",
                         "error_details": str(exc),
                     }
-                )
-                # Advance cursor past malformed event without fabricating timestamp
-                if latest_event_id is None or cursor_id > latest_event_id:
-                    latest_event_id = cursor_id
+
+            if poison_entry is not None:
+                dl_doc_id = str(poison_entry.get("source_doc_id") or "").strip()
+                dl_event_id = str(poison_entry.get("event_id") or "").strip()
+                if not dl_doc_id:
+                    unverifiable_malformed_reasons.append(
+                        "malformed hit lacks a non-empty quarantine source_doc_id"
+                    )
+                elif dl_doc_id in seen_dead_letter_ids:
+                    unverifiable_malformed_reasons.append(
+                        f"duplicate quarantine source_doc_id '{dl_doc_id}' in batch"
+                    )
+                else:
+                    seen_dead_letter_ids.add(dl_doc_id)
+
+                authentic = _extract_authentic_sort_cursor(hit, event_id=dl_event_id or dl_doc_id)
+                if authentic is None:
+                    unverifiable_malformed_reasons.append(
+                        f"malformed hit '{dl_doc_id}' lacks authentic ES (sort_ts, sort_id)"
+                    )
+                else:
+                    sort_ts, es_sort_id = authentic
+                    has_authentic_es_sort = True
+                    if sort_ts > latest_event_ts or (
+                        sort_ts == latest_event_ts
+                        and (latest_event_id is None or es_sort_id > latest_event_id)
+                    ):
+                        latest_event_ts = sort_ts
+                        latest_event_id = es_sort_id
+                dead_letters.append(poison_entry)
                 continue
 
-            # Ensure event carries deterministic ID
+            assert parsed_ts is not None
+            assert isinstance(src, dict)
+            # Preserve full-precision original event timestamp in record for downstream incidents/reports
             record = dict(src)
             if "_id" not in record:
                 record["_id"] = doc_id
@@ -337,30 +462,99 @@ class CheckpointedIngestionWorker:
 
             valid_records.append(record)
 
-            if parsed_ts > latest_event_ts or (
-                parsed_ts == latest_event_ts
+            cursor_ts, cursor_id, is_authentic_sort = _extract_hit_cursor(
+                hit, parsed_ts=parsed_ts, default_id=event_id
+            )
+            if is_authentic_sort:
+                has_authentic_es_sort = True
+                norm_parsed_ts = normalize_cursor_timestamp(parsed_ts)
+                if cursor_ts != norm_parsed_ts or cursor_id != event_id:
+                    logger.warning(
+                        "Source/sort cursor discrepancy on hit '%s' for stream '%s': "
+                        "source=(%s, %s), sort=(%s, %s); using ES sort tuple for pagination.",
+                        doc_id,
+                        self.stream_id,
+                        norm_parsed_ts.isoformat(),
+                        event_id,
+                        cursor_ts.isoformat(),
+                        cursor_id,
+                    )
+            else:
+                has_reconstructed_valid_cursor = True
+            if cursor_ts > latest_event_ts or (
+                cursor_ts == latest_event_ts
                 and (latest_event_id is None or cursor_id > latest_event_id)
             ):
-                latest_event_ts = parsed_ts
+                latest_event_ts = cursor_ts
                 latest_event_id = cursor_id
 
-        # 6. If all hits were poisoned (no valid records), advance checkpoint and quarantine in one transaction
+        # 6. Preserve checkpoint whenever malformed-hit pagination integrity or batch quarantine
+        # uniqueness cannot be verified from authentic ES sort tuples.
+        if unverifiable_malformed_reasons:
+            reason_summary = "; ".join(unverifiable_malformed_reasons[:3])
+            if len(unverifiable_malformed_reasons) > 3:
+                reason_summary += f" (+{len(unverifiable_malformed_reasons) - 3} more)"
+            err = ValueError(
+                f"Cannot advance checkpoint for stream '{self.stream_id}': {reason_summary}."
+            )
+            logger.error("%s", err)
+            return self._handle_failure(
+                err,
+                lease_generation=lease_generation,
+                is_transient=False,
+            )
+
+        if has_reconstructed_valid_cursor:
+            logger.warning(
+                "Stream '%s' advancing valid batch cursor from reconstructed _source/_id fallback "
+                "(has_authentic_es_sort=%s); complete ES sort tuple absent on at least one hit.",
+                self.stream_id,
+                has_authentic_es_sort,
+            )
+
+        # If all hits were poisoned (no valid records), advance checkpoint strictly when
+        # authentic ES sort cursor tuples were observed; otherwise fail safely.
         if not valid_records:
-            with UnitOfWork(self._session_factory) as uow:
-                assert uow.checkpoints is not None
-                if dead_letters:
-                    uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
-                uow.checkpoints.advance_checkpoint(
-                    stream_id=self.stream_id,
-                    new_timestamp=latest_event_ts,
-                    last_id=latest_event_id,
-                    processed_count=0,
-                    worker_id=self.worker_id,
-                    lease_generation=lease_generation,
-                    lease_seconds=self.lease_duration_seconds,
+            if not has_authentic_es_sort:
+                err = ValueError(
+                    f"Cannot advance checkpoint for stream '{self.stream_id}': "
+                    "malformed batch has no verified Elasticsearch sort cursor tuple."
                 )
-                uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
-                uow.commit()
+                logger.error("%s", err)
+                return self._handle_failure(
+                    err,
+                    lease_generation=lease_generation,
+                    is_transient=False,
+                )
+            try:
+                with UnitOfWork(self._session_factory) as uow:
+                    assert uow.checkpoints is not None
+                    if dead_letters:
+                        uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
+                    uow.checkpoints.advance_checkpoint(
+                        stream_id=self.stream_id,
+                        new_timestamp=latest_event_ts,
+                        last_id=latest_event_id,
+                        processed_count=0,
+                        worker_id=self.worker_id,
+                        lease_generation=lease_generation,
+                        lease_seconds=self.lease_duration_seconds,
+                    )
+                    uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
+                    uow.commit()
+            except Exception as exc:
+                logger.exception(
+                    "Error committing quarantined poison batch for stream '%s'; watermark will NOT advance: %s",
+                    self.stream_id,
+                    type(exc).__name__,
+                )
+                # Note: _handle_failure() currently ignores is_transient; record_failure() always
+                # retries with exponential backoff until retry_count >= max_consecutive_failures.
+                return self._handle_failure(
+                    exc,
+                    lease_generation=lease_generation,
+                    is_transient=not isinstance(exc, ValueError),
+                )
 
             collector.record_checkpoint_advance()
             if dead_letters:
@@ -477,14 +671,22 @@ class CheckpointedIngestionWorker:
                     lease_seconds=self.lease_duration_seconds,
                 )
                 uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
-                uow.commit()
 
-            collector.record_events_processed(len(valid_records))
-            collector.record_checkpoint_advance()
-            if incident_dto is not None:
-                collector.record_incidents_persisted(1)
-            if dead_letters:
-                collector.record_events_quarantined(len(dead_letters))
+                # 8. Register transaction-bound metrics to execute strictly post-commit
+                processed_len = len(valid_records)
+                uow.add_post_commit_action(
+                    lambda: collector.record_events_processed(processed_len)
+                )
+                uow.add_post_commit_action(
+                    lambda: collector.record_checkpoint_advance()
+                )
+                if dead_letters:
+                    dl_len = len(dead_letters)
+                    uow.add_post_commit_action(
+                        lambda: collector.record_events_quarantined(dl_len)
+                    )
+
+                uow.commit()
 
             # 9. Save file artifacts outside the transaction (failure does not compromise DB state)
             if incident_dto is not None:
@@ -515,6 +717,11 @@ class CheckpointedIngestionWorker:
         lease_generation: int,
         is_transient: bool,
     ) -> IngestionBatchResult:
+        # `is_transient` is retained for caller signature compatibility but is not currently
+        # forwarded to CheckpointRepository.record_failure(), which always transitions to
+        # 'RETRYING' (with exponential backoff) until retry_count >= max_consecutive_failures,
+        # then transitions to terminal 'FAILED' (next_retry_at=None).
+        del is_transient
         try:
             with UnitOfWork(self._session_factory) as uow:
                 assert uow.checkpoints is not None
@@ -529,10 +736,10 @@ class CheckpointedIngestionWorker:
                     backoff_max_seconds=self.backoff_max_seconds,
                 )
                 uow.commit()
-            status_code = "TRANSIENT_FAILURE" if cp.status == "RETRYING" else "PERMANENT_FAILURE"
-            retry_count = cp.retry_count
-            last_ts = cp.last_processed_timestamp
-            last_id = cp.last_processed_id
+                status_code = "TRANSIENT_FAILURE" if cp.status == "RETRYING" else "PERMANENT_FAILURE"
+                retry_count = cp.retry_count
+                last_ts = cp.last_processed_timestamp
+                last_id = cp.last_processed_id
         except StaleLeaseError:
             logger.warning(
                 "Worker '%s' with generation %d is stale; cannot record failure for stream '%s'",

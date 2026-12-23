@@ -1,14 +1,17 @@
-"""Zylar Autonomous SOC Dashboard — Real-time telemetry, threat intelligence, and observability.
+"""Zylar SOC Dashboard — Real-time telemetry, threat intelligence, and observability.
 
 Operational Constraints & Boundaries:
-- In production multi-user deployments, operators authenticate interactively with least-privilege credentials.
-- In local single-user sandbox development, credentials default to configured bootstrap administrator settings.
-- Threat graph visualization strictly renders bounded canonical output from the Task 3 correlation service (/api/threat-graph).
-- Unavailable metrics are explicitly marked as 'Unavailable' rather than showing misleading zero counters.
+- Operators authenticate interactively with explicit credentials (no automatic admin login
+  and no server bootstrap secrets exposed to visitors).
+- Threat graph visualization renders bounded canonical output from /api/threat-graph.
+- Unavailable or unauthorized metrics are explicitly marked as 'Unavailable' rather than
+  displaying misleading zero counters.
+- Untrusted backend text is sanitized before Markdown rendering.
 """
 
 from __future__ import annotations
 
+import html
 import re
 import time
 from typing import Any
@@ -35,6 +38,79 @@ def escape_dot_identifier(val: str) -> str:
         .replace("\n", "\\n")
         .replace("\r", "\\r")
     )
+
+
+def sanitize_markdown_text(val: Any, max_len: int = 1000) -> str:
+    """Escapes HTML and neutralizes control characters in untrusted backend strings for Markdown."""
+    if val is None:
+        return ""
+    cleaned = str(val).replace("\r", " ").replace("\n", " ").strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len] + "...[truncated]"
+    return html.escape(cleaned, quote=True)
+
+
+def clear_auth_session(session_state: Any) -> None:
+    """Removes all authentication session entries."""
+    for key in ("auth_token", "auth_user", "auth_role", "auth_expires_at"):
+        session_state.pop(key, None)
+
+
+def is_session_token_valid(session_state: Any, now_ts: float | None = None) -> bool:
+    """Returns True only when a non-empty bearer token is present and unexpired."""
+    token = session_state.get("auth_token")
+    expires_at = session_state.get("auth_expires_at")
+    if not token or not isinstance(token, str) or not token.strip():
+        return False
+    if expires_at is None:
+        return False
+    current = time.time() if now_ts is None else now_ts
+    try:
+        return float(expires_at) > current
+    except (TypeError, ValueError):
+        return False
+
+
+def authenticate_operator(
+    api_url: str,
+    username: str,
+    password: str,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Submits explicit operator credentials to POST /api/auth/token with sanitized error handling."""
+    clean_user = username.strip()
+    if not clean_user or not password:
+        return {"ok": False, "error": "Username and password are required."}
+
+    url = f"{api_url.rstrip('/')}/api/auth/token"
+    try:
+        res = requests.post(
+            url,
+            json={"username": clean_user, "password": password},
+            timeout=timeout,
+        )
+        if res.status_code == 200:
+            payload = res.json()
+            token = payload.get("access_token")
+            expires_in = payload.get("expires_in", 0)
+            if not token or not isinstance(token, str) or not expires_in or int(expires_in) <= 0:
+                return {"ok": False, "error": "Authentication response was invalid."}
+            return {
+                "ok": True,
+                "access_token": token,
+                "role": str(payload.get("role", "")),
+                "username": clean_user.lower(),
+                "expires_in": int(expires_in),
+            }
+        if res.status_code == 401:
+            return {"ok": False, "error": "Invalid username or password."}
+        if res.status_code == 429:
+            return {"ok": False, "error": "Too many failed login attempts. Please retry later."}
+        return {"ok": False, "error": f"Authentication service error (HTTP {res.status_code})."}
+    except requests.Timeout:
+        return {"ok": False, "error": "Authentication request timed out."}
+    except Exception:
+        return {"ok": False, "error": "Unable to reach authentication service."}
 
 
 def fetch_backend_health(api_url: str, timeout: float = 3.0) -> dict[str, Any]:
@@ -84,6 +160,8 @@ def fetch_ingestion_status(
         res = requests.get(url, headers=auth_headers, timeout=timeout)
         if res.status_code == 200:
             return res.json()
+        if res.status_code == 401:
+            return {"status": "unauthorized", "unauthorized": True, "error": "Authentication required."}
         return {"status": "error", "error": f"HTTP {res.status_code}"}
     except requests.Timeout:
         return {"status": "unreachable", "error": "Ingestion status request timeout"}
@@ -192,6 +270,18 @@ def fetch_threat_graph(
             data = res.json()
             data["status"] = "available"
             return data
+        if res.status_code == 401:
+            return {
+                "status": "unavailable",
+                "unauthorized": True,
+                "error": "Authentication required.",
+                "dot_graph": "",
+                "top_entities": [],
+                "centrality_score": 0.0,
+                "total_nodes": 0,
+                "total_edges": 0,
+                "truncated": False,
+            }
         return {
             "status": "unavailable",
             "error": f"Search backend failure (HTTP {res.status_code})",
@@ -226,57 +316,79 @@ def fetch_threat_graph(
         }
 
 
-def get_auth_token(api_url: str, username: str, password: str, timeout: float = 3.0) -> str:
-    """Obtains a JWT bearer token for authenticated API requests."""
-    if "auth_token" in st.session_state and st.session_state["auth_token"]:
-        return str(st.session_state["auth_token"])
+def fetch_json_resource(
+    url: str, auth_headers: dict[str, str], timeout: float = 3.0
+) -> dict[str, Any]:
+    """Fetches an authenticated JSON endpoint, distinguishing unavailable/unauthorized states from empty data."""
     try:
-        res = requests.post(
-            f"{api_url.rstrip('/')}/api/auth/token",
-            json={"username": username, "password": password},
-            timeout=timeout,
-        )
+        res = requests.get(url, headers=auth_headers, timeout=timeout)
         if res.status_code == 200:
-            tok = res.json().get("access_token", "")
-            st.session_state["auth_token"] = tok
-            return str(tok)
+            return {"status": "available", "data": res.json()}
+        if res.status_code == 401:
+            return {"status": "unauthorized", "unauthorized": True, "error": "Authentication required."}
+        return {"status": "unavailable", "error": f"Backend error (HTTP {res.status_code})."}
+    except requests.Timeout:
+        return {"status": "unavailable", "error": "Backend request timed out."}
     except Exception:
-        pass
-    return ""
+        return {"status": "unavailable", "error": "Unable to reach backend service."}
 
 
 def main() -> None:
-    st.set_page_config(page_title="ZYLAR Autonomous SOC", layout="wide", page_icon="🛡️")
-
-    # Auto-refresh every 15 seconds
-    st_autorefresh(interval=15000, limit=None, key="zylar_autorefresh")
+    st.set_page_config(page_title="ZYLAR SOC", layout="wide", page_icon="🛡️")
 
     settings = get_settings()
-    api_url = f"http://{settings.api_host}:{settings.api_port}"
+    api_url = settings.effective_api_url
 
-    st.title("🛡️ ZYLAR v2 – Autonomous Self-Evolving SOC AI System")
+    st.title("🛡️ ZYLAR — AI-Assisted SOC Dashboard")
 
-    # Authentication credentials: allow interactive login with bootstrap fallback for local dev
+    # Enforce session expiration before making any authenticated call
+    if "auth_token" in st.session_state and not is_session_token_valid(st.session_state):
+        clear_auth_session(st.session_state)
+        st.sidebar.warning("Your session has expired. Please sign in again.")
+
     st.sidebar.markdown("### 🔐 SOC Operator Access")
-    username = st.sidebar.text_input(
-        "Username",
-        value=settings.bootstrap_admin_username,
-        key="login_user",
-    )
-    password = st.sidebar.text_input(
-        "Password",
-        value=settings.bootstrap_admin_password.get_secret_value(),
-        type="password",
-        key="login_pass",
-    )
+    if not is_session_token_valid(st.session_state):
+        with st.sidebar.form("login_form", clear_on_submit=True):
+            username_input = st.text_input("Username", value="", key="login_user")
+            password_input = st.text_input("Password", value="", type="password", key="login_pass")
+            submitted = st.form_submit_button("Sign in")
 
-    token = get_auth_token(
-        api_url=api_url,
-        username=username,
-        password=password,
-        timeout=settings.request_timeout_seconds,
+        if submitted:
+            auth_res = authenticate_operator(
+                api_url=api_url,
+                username=username_input,
+                password=password_input,
+                timeout=settings.request_timeout_seconds,
+            )
+            if auth_res["ok"]:
+                clear_auth_session(st.session_state)
+                st.session_state["auth_token"] = auth_res["access_token"]
+                st.session_state["auth_user"] = auth_res["username"]
+                st.session_state["auth_role"] = auth_res["role"]
+                st.session_state["auth_expires_at"] = time.time() + int(auth_res["expires_in"])
+                st.rerun()
+            else:
+                st.sidebar.error(auth_res["error"])
+
+        health_data = fetch_backend_health(api_url, timeout=settings.request_timeout_seconds)
+        if health_data["reachable"]:
+            st.info("Sign in using your SOC operator credentials in the sidebar to view telemetry.")
+        else:
+            st.error("Backend API unavailable. Sign in once the backend is reachable.")
+        return
+
+    # Auto-refresh only for authenticated active sessions
+    st_autorefresh(interval=15000, limit=None, key="zylar_autorefresh")
+
+    st.sidebar.caption(
+        f"Signed in as `{sanitize_markdown_text(st.session_state.get('auth_user', ''))}` "
+        f"(`{sanitize_markdown_text(st.session_state.get('auth_role', ''))}`)"
     )
-    auth_headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if st.sidebar.button("Sign out"):
+        clear_auth_session(st.session_state)
+        st.rerun()
+
+    auth_headers = {"Authorization": f"Bearer {st.session_state['auth_token']}"}
 
     # Query operational health from /health/ready
     health_data = fetch_backend_health(api_url, timeout=settings.request_timeout_seconds)
@@ -287,79 +399,75 @@ def main() -> None:
     ingestion_data = fetch_ingestion_status(
         api_url, auth_headers, timeout=settings.request_timeout_seconds
     )
-    scheduler_info = ingestion_data.get("scheduler", {})
-    scheduler_running = scheduler_info.get("running", False)
-    scheduler_status_str = scheduler_info.get("status", "unknown")
+    if ingestion_data.get("unauthorized"):
+        clear_auth_session(st.session_state)
+        st.error("Session rejected by backend (HTTP 401). Please sign in again.")
+        st.stop()
 
-    # Autonomous Mode Status derived truthfully from verified backend state
+    ingestion_available = ingestion_data.get("status") not in ("error", "unreachable", "unauthorized")
+    scheduler_info = ingestion_data.get("scheduler", {}) if ingestion_available else {}
+    scheduler_running = scheduler_info.get("running", False)
+    scheduler_status_str = scheduler_info.get("status", "unavailable")
+
     if not health_data["reachable"]:
         autonomous_mode_text = "**OFFLINE**"
+    elif not ingestion_available:
+        autonomous_mode_text = "**UNAVAILABLE**"
     elif scheduler_running:
         autonomous_mode_text = "**ACTIVE**"
     else:
-        autonomous_mode_text = f"**{scheduler_status_str.upper()}**"
+        autonomous_mode_text = f"**{sanitize_markdown_text(str(scheduler_status_str).upper())}**"
 
-    st.sidebar.markdown(f"### 🤖 Autonomous Mode: {autonomous_mode_text}")
+    st.sidebar.markdown(f"### 🤖 Worker Mode: {autonomous_mode_text}")
     st.sidebar.markdown(f"*Last refresh: {time.strftime('%H:%M:%S')}*")
     st.sidebar.markdown("---")
 
     # System Status Banner
     if backend_status == "ready":
-        st.success("🟢 **System Operational**: All dependencies (PostgreSQL, Elasticsearch) healthy.")
+        st.success("🟢 **System Operational**: Core dependencies (PostgreSQL, Elasticsearch) healthy.")
     elif backend_status == "degraded":
-        st.warning("🟡 **System Degraded**: Core services up; optional LLM offline with deterministic fallback active.")
+        st.warning("🟡 **System Degraded**: Core services up; optional LLM offline with deterministic fallback.")
     else:
-        st.error("🔴 **System Unhealthy / Unreachable**: Backend API or critical storage dependency unavailable.")
+        st.error("🔴 **System Unhealthy / Unreachable**: Backend API or critical dependency unavailable.")
 
     # Sidebar System Monitor
     st.sidebar.markdown("**System Monitor**")
-    es_status = checks.get("elasticsearch", "offline")
-    es_icon = "✔️" if es_status == "healthy" else "❌"
-    st.sidebar.markdown(f"{es_icon} **Elasticsearch**: {es_status.capitalize()}")
-
-    api_icon = "✔️" if health_data["reachable"] else "❌"
-    st.sidebar.markdown(f"{api_icon} **FastAPI Backend**: {'Online' if health_data['reachable'] else 'Offline'}")
-
-    db_status = checks.get("database", "offline")
-    db_icon = "✔️" if db_status == "healthy" else "❌"
-    st.sidebar.markdown(f"{db_icon} **PostgreSQL DB**: {db_status.capitalize()}")
-
-    ollama_status = checks.get("ollama", "offline")
+    es_status = str(checks.get("elasticsearch", "offline"))
+    st.sidebar.markdown(f"{'✔️' if es_status == 'healthy' else '❌'} **Elasticsearch**: {sanitize_markdown_text(es_status.capitalize())}")
+    st.sidebar.markdown(f"{'✔️' if health_data['reachable'] else '❌'} **FastAPI Backend**: {'Online' if health_data['reachable'] else 'Offline'}")
+    db_status = str(checks.get("database", "offline"))
+    st.sidebar.markdown(f"{'✔️' if db_status == 'healthy' else '❌'} **PostgreSQL DB**: {sanitize_markdown_text(db_status.capitalize())}")
+    ollama_status = str(checks.get("ollama", "offline"))
     ollama_icon = "✔️" if ollama_status == "healthy" else ("⚠️" if ollama_status == "degraded" else "❌")
-    st.sidebar.markdown(f"{ollama_icon} **Ollama Runtime**: {ollama_status.capitalize()}")
-
+    st.sidebar.markdown(f"{ollama_icon} **Ollama Runtime**: {sanitize_markdown_text(ollama_status.capitalize())}")
     sched_icon = "✔️" if scheduler_running else ("⚠️" if scheduler_status_str == "stopped" else "❌")
-    st.sidebar.markdown(f"{sched_icon} **Autonomous Scheduler**: {scheduler_status_str.capitalize()}")
+    st.sidebar.markdown(f"{sched_icon} **Scheduler**: {sanitize_markdown_text(str(scheduler_status_str).capitalize())}")
 
-    # Ingestion Worker Status (queried from PostgreSQL worker_instances via /api/ingestion/status)
     st.sidebar.markdown("---")
     st.sidebar.markdown("**Ingestion Worker Status**")
-    active_workers = ingestion_data.get("active_workers", [])
-    if active_workers:
-        for w in active_workers:
-            w_name = w.get("worker_name", "worker")
-            w_status = str(w.get("status", "UNKNOWN")).upper()
-            w_lag = w.get("heartbeat_lag_seconds")
-            w_host = w.get("hostname", "unknown")
-            is_healthy = w_status == "ACTIVE" and (w_lag is None or w_lag <= 30.0)
-            w_icon = "✔️" if is_healthy else "⚠️"
-            st.sidebar.markdown(f"{w_icon} **{w_name}** (`{w_status}`)")
-            st.sidebar.caption(
-                f"Host: `{w_host}` | Lag: `{f'{w_lag:.1f}s' if w_lag is not None else 'N/A'}`"
-            )
-            if w_lag is not None and w_lag > 30.0:
-                st.sidebar.warning(
-                    f"⚠️ Worker `{w_name}` heartbeat lag ({w_lag:.1f}s) exceeds 30s threshold!"
-                )
+    if not ingestion_available:
+        st.sidebar.caption("Worker status unavailable.")
     else:
-        st.sidebar.caption("No dedicated workers registered in PostgreSQL.")
+        active_workers = ingestion_data.get("active_workers", [])
+        if active_workers:
+            for w in active_workers:
+                w_name = sanitize_markdown_text(w.get("worker_name", "worker"))
+                w_status = sanitize_markdown_text(str(w.get("status", "UNKNOWN")).upper())
+                w_lag = w.get("heartbeat_lag_seconds")
+                w_host = sanitize_markdown_text(w.get("hostname", "unknown"))
+                is_healthy = w_status == "ACTIVE" and (w_lag is None or w_lag <= 30.0)
+                st.sidebar.markdown(f"{'✔️' if is_healthy else '⚠️'} **{w_name}** (`{w_status}`)")
+                st.sidebar.caption(
+                    f"Host: `{w_host}` | Lag: `{f'{w_lag:.1f}s' if w_lag is not None else 'N/A'}`"
+                )
+        else:
+            st.sidebar.caption("No dedicated workers registered in PostgreSQL.")
 
-    lease_owner = ingestion_data.get("lease_owner")
-    lease_gen = ingestion_data.get("lease_generation")
-    if lease_owner:
-        st.sidebar.caption(f"Lease Owner: `{lease_owner}` (Gen {lease_gen})")
+        lease_owner = ingestion_data.get("lease_owner")
+        lease_gen = ingestion_data.get("lease_generation")
+        if lease_owner:
+            st.sidebar.caption(f"Lease Owner: `{sanitize_markdown_text(lease_owner)}` (Gen {lease_gen})")
 
-    # Fetch Prometheus Metrics
     prom_raw = fetch_metrics(api_url, timeout=settings.request_timeout_seconds)
     prom_metrics = parse_prometheus_metrics(prom_raw)
 
@@ -372,87 +480,76 @@ def main() -> None:
         ]
     )
 
+    logs_res = fetch_json_resource(
+        f"{api_url}/api/logs/recent?minutes=10", auth_headers, timeout=settings.request_timeout_seconds
+    )
+    reports_res = fetch_json_resource(
+        f"{api_url}/api/reports", auth_headers, timeout=settings.request_timeout_seconds
+    )
+    offenders_res = fetch_json_resource(
+        f"{api_url}/api/offenders", auth_headers, timeout=settings.request_timeout_seconds
+    )
+
+    if any(r.get("unauthorized") for r in (logs_res, reports_res, offenders_res)):
+        clear_auth_session(st.session_state)
+        st.error("Session expired or unauthorized (HTTP 401). Please sign in again.")
+        st.stop()
+
+    reports_list: list[dict[str, Any]] | None = (
+        reports_res["data"].get("reports", []) if reports_res["status"] == "available" else None
+    )
+    recent_logs: list[dict[str, Any]] | None = (
+        logs_res["data"].get("logs", []) if logs_res["status"] == "available" else None
+    )
+    offenders_data: dict[str, Any] | None = (
+        offenders_res["data"].get("data", {}) if offenders_res["status"] == "available" else None
+    )
+    top_ips = offenders_data.get("top_ips", []) if offenders_data is not None else None
+    top_users = offenders_data.get("top_users", []) if offenders_data is not None else None
+
     with tab1:
         col_kpi1, col_kpi2, col_kpi3 = st.columns(3)
+        col_kpi1.metric("Recent Logs (10m)", len(recent_logs) if recent_logs is not None else "Unavailable")
+        col_kpi2.metric("Detected Incidents", len(reports_list) if reports_list is not None else "Unavailable")
+        col_kpi3.metric("Known Malicious IPs", len(top_ips) if top_ips is not None else "Unavailable")
 
-        recent_logs = []
-        attacks_count = 0
-        top_ips = []
-        top_users = []
-        reports = []
-
-        try:
-            res = requests.get(
-                f"{api_url}/api/logs/recent?minutes=10",
-                headers=auth_headers,
-                timeout=settings.request_timeout_seconds,
-            )
-            if res.status_code == 200:
-                recent_logs = res.json().get("logs", [])
-
-            rep_res = requests.get(
-                f"{api_url}/api/reports",
-                headers=auth_headers,
-                timeout=settings.request_timeout_seconds,
-            )
-            if rep_res.status_code == 200:
-                reports = rep_res.json().get("reports", [])
-                attacks_count = len(reports)
-
-            off_res = requests.get(
-                f"{api_url}/api/offenders",
-                headers=auth_headers,
-                timeout=settings.request_timeout_seconds,
-            )
-            if off_res.status_code == 200:
-                data = off_res.json().get("data", {})
-                top_ips = data.get("top_ips", [])
-                top_users = data.get("top_users", [])
-
-        except Exception as e:
-            st.error(f"Error connecting to backend API: {e}")
-
-        with col_kpi1:
-            st.metric("Recent Logs (10m)", len(recent_logs))
-        with col_kpi2:
-            st.metric("Detected Incidents", attacks_count)
-        with col_kpi3:
-            st.metric("Known Malicious IPs", len(top_ips))
+        if any(r["status"] != "available" for r in (logs_res, reports_res, offenders_res)):
+            st.warning("One or more backend endpoints are currently unavailable.")
 
         st.subheader("🔥 Top Malicious Offenders")
         c1, c2 = st.columns(2)
         with c1:
             st.markdown("**Top Source IPs by Failed/Rejected Activity**")
-            if top_ips:
+            if top_ips is None:
+                st.warning("Offender IP data unavailable.")
+            elif top_ips:
                 st.dataframe(pd.DataFrame(top_ips), use_container_width=True)
             else:
                 st.info("No offender IP records in database.")
         with c2:
             st.markdown("**Top Targeted Users by Failed Activity**")
-            if top_users:
+            if top_users is None:
+                st.warning("Offender user data unavailable.")
+            elif top_users:
                 st.dataframe(pd.DataFrame(top_users), use_container_width=True)
             else:
                 st.info("No offender user records in database.")
 
     with tab2:
         st.header("SOC Ingestion & Prometheus Metrics")
-        st.markdown(
-            "Operational telemetry from checkpointed ingestion worker and SOC detection rules."
-        )
-
         st.subheader("Checkpoint Ingestion Status")
-        col_ing1, col_ing2, col_ing3, col_ing4 = st.columns(4)
-
-        watermark_ts = ingestion_data.get("last_processed_timestamp") or "None"
-        lag_sec = ingestion_data.get("lag_seconds")
-        lag_display = f"{lag_sec:.1f}s" if lag_sec is not None else "N/A"
-        events_processed = ingestion_data.get("events_processed_count", 0)
-        dead_letters = ingestion_data.get("dead_letters_count", 0)
-
-        col_ing1.metric("Watermark Timestamp", str(watermark_ts)[:19])
-        col_ing2.metric("Ingestion Lag", lag_display)
-        col_ing3.metric("Events Processed (DB)", events_processed)
-        col_ing4.metric("Quarantined Dead Letters", dead_letters)
+        if not ingestion_available:
+            st.warning("⚠️ Checkpoint ingestion status currently unavailable.")
+        else:
+            col_ing1, col_ing2, col_ing3, col_ing4 = st.columns(4)
+            watermark_ts = ingestion_data.get("last_processed_timestamp")
+            lag_sec = ingestion_data.get("lag_seconds")
+            events_processed = ingestion_data.get("events_processed_count")
+            dead_letters = ingestion_data.get("dead_letters_count")
+            col_ing1.metric("Watermark Timestamp", str(watermark_ts)[:19] if watermark_ts else "None")
+            col_ing2.metric("Ingestion Lag", f"{lag_sec:.1f}s" if lag_sec is not None else "N/A")
+            col_ing3.metric("Events Processed (DB)", events_processed if events_processed is not None else "Unavailable")
+            col_ing4.metric("Quarantined Dead Letters", dead_letters if dead_letters is not None else "Unavailable")
 
         st.subheader("Prometheus Operational Counters")
         if prom_metrics.get("status") == "unavailable":
@@ -463,17 +560,10 @@ def main() -> None:
             col_pm2.metric("Events Processed (Durable)", prom_metrics["events_processed"])
             col_pm3.metric("Events Deduplicated", prom_metrics["events_deduplicated"])
             col_pm4.metric("Events Quarantined", prom_metrics["events_quarantined"])
-
             col_pm5, col_pm6, col_pm7 = st.columns(3)
-            col_pm5.metric(
-                "Workflow Events Completed", prom_metrics.get("workflow_events_completed", 0)
-            )
-            col_pm6.metric(
-                "Incidents Persisted (PostgreSQL)", prom_metrics.get("incidents_persisted", 0)
-            )
-            col_pm7.metric(
-                "Checkpoint Advances (PostgreSQL)", prom_metrics.get("checkpoint_advances", 0)
-            )
+            col_pm5.metric("Workflow Events Completed", prom_metrics.get("workflow_events_completed", 0))
+            col_pm6.metric("Incidents Persisted (PostgreSQL)", prom_metrics.get("incidents_persisted", 0))
+            col_pm7.metric("Checkpoint Advances (PostgreSQL)", prom_metrics.get("checkpoint_advances", 0))
 
         st.subheader("Deterministic SOC Rules Triggered")
         rules_map = prom_metrics.get("rules_fired", {})
@@ -482,9 +572,8 @@ def main() -> None:
                 [{"Rule Identifier": r, "Triggers Count": cnt} for r, cnt in rules_map.items()]
             )
             st.dataframe(rules_df, use_container_width=True)
-        else:
-            if prom_metrics.get("status") == "available":
-                st.info("No detection rules triggered in current metric epoch.")
+        elif prom_metrics.get("status") == "available":
+            st.info("No detection rules triggered in current metric epoch.")
 
         st.subheader("Autonomous Workflow Executions")
         wf_counts = prom_metrics.get("workflows", {})
@@ -492,89 +581,70 @@ def main() -> None:
             col_w1, col_w2 = st.columns(2)
             col_w1.metric("Workflows Completed (Success)", str(wf_counts.get("success", 0)))
             col_w2.metric("Workflows Failed", str(wf_counts.get("failed", 0)))
-        else:
-            if prom_metrics.get("status") == "available":
-                st.info("No workflow executions recorded yet.")
+        elif prom_metrics.get("status") == "available":
+            st.info("No workflow executions recorded yet.")
 
     with tab3:
-        st.header("Autonomous Incident Timeline")
-        if reports:
-            for rep in reports:
+        st.header("Incident Timeline")
+        if reports_list is None:
+            st.warning("Incident reports unavailable.")
+        elif reports_list:
+            for rep in reports_list:
                 risk = rep.get("risk_score", 0)
                 category = rep.get("risk_category") or DEFAULT_RISK_POLICY.get_category_for_score(risk)
-                color_map = {
-                    "Critical": "🔴",
-                    "High": "🟠",
-                    "Medium": "🟡",
-                    "Low": "🟢",
-                }
+                color_map = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}
                 color = color_map.get(category, "⚪")
+                ts_label = sanitize_markdown_text(rep.get("timestamp", ""))
+                cls_label = sanitize_markdown_text(rep.get("attack_classification", "Unknown"))
+                cat_label = sanitize_markdown_text(category)
 
-                with st.expander(
-                    f"{color} {rep.get('timestamp')} | {rep.get('attack_classification')} ({category} - Risk: {risk}/100)"
-                ):
-                    st.markdown(f"**Incident ID:** `{rep.get('incident_id')}`")
-                    st.markdown(f"**Anomalous Events Triaged:** {rep.get('anomalous_events_count')}")
+                with st.expander(f"{color} {ts_label} | {cls_label} ({cat_label} - Risk: {risk}/100)"):
+                    st.markdown(f"**Incident ID:** `{sanitize_markdown_text(rep.get('incident_id'))}`")
+                    st.markdown(f"**Anomalous Events Triaged:** {rep.get('anomalous_events_count', 'N/A')}")
                     if rep.get("risk_policy_version"):
-                        st.markdown(f"**Risk Policy Version:** `{rep.get('risk_policy_version')}`")
-
-                    st.subheader("Mitigation Plan (Ollama AI / Fallback)")
+                        st.markdown(f"**Risk Policy Version:** `{sanitize_markdown_text(rep.get('risk_policy_version'))}`")
+                    st.subheader("Advisory Mitigation Plan (Human Review Required)")
                     for step in rep.get("mitigation_plan", []):
-                        st.markdown(f"- {step}")
-
+                        st.markdown(f"- {sanitize_markdown_text(step)}")
                     st.subheader("Threat Intelligence")
                     st.json(rep.get("threat_intel"))
         else:
-            st.info("No incidents generated by autonomous workflow yet.")
+            st.info("No incidents generated yet.")
 
     with tab4:
-        st.header("Real-Time Threat Correlation Graph")
-        st.markdown(
-            "Visualizes canonical entity relationships (IPs, Users, Destination Ports) "
-            "and degree/betweenness centrality computed by the bounded SOC Correlation Service."
-        )
-
+        st.header("Threat Correlation Graph")
         graph_data = fetch_threat_graph(
             api_url=api_url,
             auth_headers=auth_headers,
             minutes=15,
             timeout=settings.request_timeout_seconds,
         )
-
+        if graph_data.get("unauthorized"):
+            clear_auth_session(st.session_state)
+            st.error("Session expired or unauthorized (HTTP 401). Please sign in again.")
+            st.stop()
         if graph_data.get("status") == "unavailable":
-            st.error(f"🔴 Threat Graph Unavailable: {graph_data.get('error', 'Unable to query backend')}")
+            st.error(f"🔴 Threat Graph Unavailable: {sanitize_markdown_text(graph_data.get('error', 'Unable to query backend'))}")
         else:
             dot_graph = graph_data.get("dot_graph", "")
             top_entities = graph_data.get("top_entities", [])
             centrality_score = graph_data.get("centrality_score", 0.0)
             total_nodes = graph_data.get("total_nodes", 0)
             total_edges = graph_data.get("total_edges", 0)
-            truncated = graph_data.get("truncated", False)
-
             c_g1, c_g2, c_g3 = st.columns(3)
             c_g1.metric("Graph Entities (Nodes)", total_nodes)
             c_g2.metric("Correlated Links (Edges)", total_edges)
             c_g3.metric("Max Centrality Score", f"{centrality_score:.1f}/100")
-
-            if truncated:
-                reasons = []
-                if graph_data.get("event_limit_reached"):
-                    reasons.append(f"events capped at 500 (from {graph_data.get('input_event_count', 0)})")
-                if graph_data.get("node_limit_reached"):
-                    reasons.append("node limit reached (250)")
-                if graph_data.get("edge_limit_reached"):
-                    reasons.append("edge limit reached (600)")
-                reason_str = ", ".join(reasons) or "safety bounds exceeded"
-                st.warning(f"⚠️ Threat graph bounded: {reason_str}.")
-
+            if graph_data.get("truncated"):
+                st.warning("⚠️ Threat graph bounded by safety limits.")
             if dot_graph and total_nodes > 0:
                 st.graphviz_chart(dot_graph)
                 if top_entities:
-                    st.markdown("**Top Highly Connected Entities (Graph Centrality)**")
+                    st.markdown("**Top Highly Connected Entities**")
                     for ent in top_entities:
-                        st.markdown(f"- `{ent}`")
+                        st.markdown(f"- `{sanitize_markdown_text(ent)}`")
             else:
-                st.info("No active threat relationships to display in the current time window.")
+                st.info("No active threat relationships in the current time window.")
 
 
 if __name__ == "__main__":

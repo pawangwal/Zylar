@@ -208,3 +208,179 @@ def test_dry_run_execution(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCa
     assert exit_code == 0
     assert "[DRY RUN] Mode active" in caplog.text
     assert "secret" not in caplog.text  # Password must be masked in log
+
+
+def test_grants_only_dry_run(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    """--grants-only mode runs without role passwords and never leaks admin password."""
+    caplog.set_level(logging.INFO, logger="zylar.setup_roles")
+    logger.propagate = True
+    monkeypatch.setenv("ZYLAR_ENVIRONMENT", "production")
+    monkeypatch.setenv(
+        "ZYLAR_ADMIN_DATABASE_URL", "postgresql://postgres:topsecret_pg@127.0.0.1:5432/zylar_db"
+    )
+    monkeypatch.delenv("ZYLAR_MIGRATION_DB_PASSWORD", raising=False)
+    monkeypatch.delenv("ZYLAR_APP_DB_PASSWORD", raising=False)
+    monkeypatch.delenv("ZYLAR_READ_DB_PASSWORD", raising=False)
+    monkeypatch.setattr("sys.argv", ["setup_postgres_roles.py", "--grants-only", "--dry-run"])
+
+    exit_code = main()
+    assert exit_code == 0
+    assert "grants_only=True" in caplog.text
+    assert "topsecret_pg" not in caplog.text
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_validate_bootstrap_config_rejects_defaults_in_restricted_env(env: str):
+    from scripts.bootstrap_admin import validate_bootstrap_config
+
+    with pytest.raises(ValueError, match="must be explicitly set"):
+        validate_bootstrap_config(env, None, "admin", "StrongAdminPass!99")
+    with pytest.raises(ValueError, match="must be explicitly set"):
+        validate_bootstrap_config(env, "postgresql://u:p@db:5432/z", "admin", None)
+    with pytest.raises(ValueError, match="known placeholder"):
+        validate_bootstrap_config(env, "postgresql://u:p@db:5432/z", "admin", "dev_admin_password_123")
+    with pytest.raises(ValueError, match="at least 12"):
+        validate_bootstrap_config(env, "postgresql://u:p@db:5432/z", "admin", "Short!12")
+
+    url, user, pwd = validate_bootstrap_config(
+        env, "postgresql://u:p@db:5432/z", " AdminUser ", "StrongAdminPass!99"
+    )
+    assert url == "postgresql://u:p@db:5432/z"
+    assert user == "adminuser"
+    assert pwd == "StrongAdminPass!99"
+
+
+def test_init_postgres_sh_normalizes_and_validates_environment():
+    """init-postgres.sh must normalize ZYLAR_ENVIRONMENT and fail closed on unknown or restricted-missing envs."""
+    init_sh_bytes = (SQL_FILE_PATH.parent / "init-postgres.sh").read_bytes()
+    assert b"\r\n" not in init_sh_bytes, "init-postgres.sh must maintain LF line endings"
+    init_sh = init_sh_bytes.decode("utf-8")
+    assert "tr '[:upper:]' '[:lower:]'" in init_sh
+    assert "case \"${ENV_NAME}\" in" in init_sh
+    assert "production|staging)" in init_sh
+    assert "development|test|testing)" in init_sh
+    assert "*)" in init_sh
+    assert "Invalid ZYLAR_ENVIRONMENT" in init_sh
+
+
+def test_migration_0005_collision_normalize_and_safe_downgrade(tmp_path, monkeypatch):
+    """Verifies migration 0005 logic directly (collision preflight, lowercase normalization,
+    CHECK constraint, event_source widen, and fail-closed downgrade guard) via SQLite dialect.
+
+    Note: Full 0001->0005 Alembic chain requires PostgreSQL (0001 uses JSONB) and is executed
+    against disposable Docker PostgreSQL 16 during container/DB verification.
+    """
+    import importlib.util
+    import uuid
+    from datetime import UTC, datetime
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.exc import IntegrityError
+
+    mig_path = SQL_FILE_PATH.parents[2] / "alembic" / "versions" / "0005_user_lc_and_source_len.py"
+    spec = importlib.util.spec_from_file_location("mig_0005", mig_path)
+    assert spec is not None and spec.loader is not None
+    mig_0005 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig_0005)
+
+    def _seed_0004_tables(eng):
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE users ("
+                    "  id TEXT PRIMARY KEY,"
+                    "  username VARCHAR(128) NOT NULL UNIQUE,"
+                    "  hashed_password TEXT NOT NULL,"
+                    "  role VARCHAR(32) NOT NULL,"
+                    "  disabled BOOLEAN NOT NULL DEFAULT 0,"
+                    "  created_at TEXT NOT NULL,"
+                    "  updated_at TEXT NOT NULL"
+                    ")"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE incident_event_refs ("
+                    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    "  incident_id TEXT NOT NULL,"
+                    "  event_source VARCHAR(64) NOT NULL,"
+                    "  source_event_id TEXT NOT NULL,"
+                    "  raw_event_hash TEXT NOT NULL,"
+                    "  event_timestamp TEXT NOT NULL"
+                    ")"
+                )
+            )
+
+    def _run_op(eng, fn):
+        with eng.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            ops = Operations(ctx)
+            monkeypatch.setattr(mig_0005, "op", ops)
+            fn()
+
+    now_iso = datetime.now(UTC).isoformat()
+
+    # 1. Collision preflight rejects mixed-case duplicates
+    eng_coll = create_engine(f"sqlite:///{tmp_path / 'collision.db'}")
+    _seed_0004_tables(eng_coll)
+    with eng_coll.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (id, username, hashed_password, role, disabled, created_at, updated_at) "
+                "VALUES (:id1, 'Alice', 'h1', 'analyst', 0, :t, :t), "
+                "       (:id2, 'alice', 'h2', 'analyst', 0, :t, :t)"
+            ),
+            {"id1": uuid.uuid4().hex, "id2": uuid.uuid4().hex, "t": now_iso},
+        )
+    with pytest.raises(RuntimeError, match="collision"):
+        _run_op(eng_coll, mig_0005.upgrade)
+    eng_coll.dispose()
+
+    # 2. Clean upgrade normalizes username, enforces lowercase CHECK, widens event_source, guards downgrade
+    eng_ok = create_engine(f"sqlite:///{tmp_path / 'ok.db'}")
+    _seed_0004_tables(eng_ok)
+    with eng_ok.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (id, username, hashed_password, role, disabled, created_at, updated_at) "
+                "VALUES (:id1, 'MixedCaseUser', 'h1', 'analyst', 0, :t, :t)"
+            ),
+            {"id1": uuid.uuid4().hex, "t": now_iso},
+        )
+
+    _run_op(eng_ok, mig_0005.upgrade)
+
+    with eng_ok.begin() as conn:
+        uname = conn.execute(text("SELECT username FROM users")).scalar()
+        assert uname == "mixedcaseuser"
+
+        # CHECK constraint rejects uppercase insert
+        with pytest.raises(IntegrityError):
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, username, hashed_password, role, disabled, created_at, updated_at) "
+                    "VALUES (:id1, 'BadUpper', 'h2', 'analyst', 0, :t, :t)"
+                ),
+                {"id1": uuid.uuid4().hex, "t": now_iso},
+            )
+
+        # Insert 100-char event_source -> downgrade must refuse to truncate
+        conn.execute(
+            text(
+                "INSERT INTO incident_event_refs (incident_id, event_source, source_event_id, raw_event_hash, event_timestamp) "
+                "VALUES (:iid, :src, 'ev-1', :h, :t)"
+            ),
+            {"iid": uuid.uuid4().hex, "src": "s" * 100, "h": "a" * 64, "t": now_iso},
+        )
+
+    with pytest.raises(RuntimeError, match="Refusing downgrade"):
+        _run_op(eng_ok, mig_0005.downgrade)
+
+    # After replacing oversized value, downgrade succeeds cleanly
+    with eng_ok.begin() as conn:
+        conn.execute(text("UPDATE incident_event_refs SET event_source = 'short_src'"))
+
+    _run_op(eng_ok, mig_0005.downgrade)
+    eng_ok.dispose()

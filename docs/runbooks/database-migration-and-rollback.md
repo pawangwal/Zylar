@@ -1,55 +1,45 @@
 # Database Migration & Rollback Runbook
 
+> [!WARNING]
+> **Verification Status: `UNVERIFIED` (commands not executed in Phase 8).** Operational verification against disposable PostgreSQL is scheduled for Phase 10 (`P10.07`) and Phase 12 (`P12.08`). Note fresh-DB grant ordering blocker **`ZYL-SUP-005`**.
+>
+> **Prerequisite before consequential migrations:** Verified logical backup and isolated restore capability must pass before running destructive or irreversible schema/data migrations (see [disaster-recovery-and-backup.md](disaster-recovery-and-backup.md) and `ZYL-SUP-011`).
+
 ## 1. Principles & Privilege Boundaries
 
-Zylar uses Alembic for declarative, transactional schema migrations against PostgreSQL.
+Zylar uses Alembic for schema migrations against PostgreSQL. Actual revisions at baseline: `0001_initial_schema` → `0002_checkpointed_ingestion` → `0003_ingestion_hardening` → `0004_identity_and_heartbeats`.
 
 ### Least-Privilege Role Separation
-1. **`zylar_migration`**:
-   - Schema owner (`public`) and owner of all tables and sequences.
-   - Authorized to perform `CREATE`, `ALTER`, `DROP`, and DDL operations.
-   - Used exclusively by the one-shot `migration` container during deployments and administrative CLI operations.
-2. **`zylar_app`**:
-   - Runtime application role for `api` and `worker`.
-   - Table-specific DML only: `SELECT`, `INSERT`, `UPDATE`, `DELETE`.
-   - Explicitly prohibited from DDL: cannot `DROP`, `TRUNCATE`, or `ALTER` tables.
-   - Column-level insert restrictions on `users` prevent arbitrary privilege elevation.
-3. **`zylar_read`**:
-   - Read-only audit role (`SELECT` only, excluding sensitive credential columns).
+1. **`zylar_migration`:** Schema owner (`public`) and DDL owner. Used by one-shot `migration` and authorized admin CLI runs.
+2. **`zylar_app`:** Intended DML-only role (`SELECT`, `INSERT`, `UPDATE` on operational tables; `SELECT`, `INSERT` only on `audit_logs` and `incident_event_refs`; **no `DELETE`**; column-restricted `users` grants excluding `role` on `INSERT`). *Blocker `ZYL-SUP-005`:* `scripts/sql/00_init_roles.sql` currently runs before Alembic on fresh boot, leaving grants unapplied.
+3. **`zylar_read`:** Read-only audit role (`SELECT` only; `public.users_public_view` excludes `hashed_password`).
 
 ---
 
 ## 2. Executing Schema Migrations
 
-### 2.1 Standard Automated Deployment
-
-In Docker Compose, migrations run automatically via the dedicated one-shot `migration` service before `api` or `worker` containers launch:
+### 2.1 Automated Deployment (One-Shot Service)
 
 ```bash
 docker compose up migration
 ```
 
+*(Note: Fresh Compose startup currently has blocking defects `ZYL-SUP-001`–`005`.)*
+
 ### 2.2 Manual Migration Execution via CLI
 
-To manually apply pending migrations using administrative credentials:
+Inject `ZYLAR_DATABASE_URL` via your secrets manager / environment loader without embedding plaintext passwords in command history or shell commands:
 
 ```bash
-# Export migration role database connection
-export ZYLAR_DATABASE_URL="postgresql+psycopg://zylar_migration:${ZYLAR_MIGRATION_DB_PASSWORD}@127.0.0.1:5432/zylar_db"
-
-# Check current revision
+# Assumes ZYLAR_DATABASE_URL is injected securely for the zylar_migration role
 alembic current
-
-# Check pending migrations
 alembic history
-
-# Upgrade to latest revision
 alembic upgrade head
 ```
 
 ### 2.3 Post-Migration Privilege Refresh
 
-Whenever a migration introduces new tables or sequences, run the role setup script to ensure least-privilege permissions are applied to `zylar_app` and `zylar_read`:
+Whenever a migration creates new tables, views, or sequences, re-apply least-privilege grants after verifying `ZYL-SUP-009` fixes in `scripts/setup_postgres_roles.py` (with credentials injected via environment/vault, never hardcoded defaults):
 
 ```bash
 python scripts/setup_postgres_roles.py
@@ -59,60 +49,44 @@ python scripts/setup_postgres_roles.py
 
 ## 3. Migration Rollback Procedure
 
-### 3.1 Step 1: Pre-Rollback Impact Assessment
+> [!CAUTION]
+> Verify every downgrade on a **disposable restored copy** first. For irreversible schema/data changes (`DROP COLUMN`, `DROP TABLE`, lossy transforms), prefer **tested forward-recovery or backup-based restore** over `alembic downgrade`.
 
-Before downgrading:
-1. Identify the target revision:
+1. **Inspect target revision and downgrade script:** `alembic history --verbose`.
+2. **Capture and verify pre-rollback backup** (generate filename once, checksum, catalog check — use `.pgpass` via `PGPASSFILE`, mode `0600`):
    ```bash
-   alembic history --verbose
+   set -euo pipefail
+   BACKUP_DIR="/var/backups/zylar"
+   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+   BACKUP_FILE="${BACKUP_DIR}/pre_rollback_${STAMP}.dump"
+   install -d -m 0700 "${BACKUP_DIR}"
+   export PGPASSFILE="/run/secrets/zylar_pgpass"
+   pg_dump -h "${PGHOST}" -p "${PGPORT:-5432}" -U zylar_migration -d "${PGDATABASE:-zylar_db}" \
+     -Fc -Z 6 --file="${BACKUP_FILE}"
+   pg_restore --list "${BACKUP_FILE}" > /dev/null
+   sha256sum "${BACKUP_FILE}" > "${BACKUP_FILE}.sha256"
    ```
-2. Verify whether the downgrade script contains destructive drops (`DROP COLUMN`, `DROP TABLE`).
-3. Ensure an immediate pre-rollback database backup is generated:
+3. **Stop runtime services:** `docker compose stop api worker`.
+4. **Execute authorized downgrade** (actual revision IDs only):
    ```bash
-   pg_dump -U zylar_migration -d zylar_db -Fc -f "/var/backups/zylar/pre_rollback_$(date +%Y%m%d_%H%M%S).dump"
+   alembic downgrade -1
+   # Or specific revision (e.g., 0003_ingestion_hardening — NOT 0003_alembic_dead_letter_queue)
    ```
-
-### 3.2 Step 2: Stop Application Runtime Services
-
-To prevent lock contention or schema mismatches:
-
-```bash
-docker compose stop api worker
-```
-
-### 3.3 Step 3: Execute Downgrade
-
-```bash
-# Downgrade one revision
-alembic downgrade -1
-
-# Or downgrade to specific revision
-alembic downgrade 0003_alembic_dead_letter_queue
-```
-
-### 3.4 Step 4: Verify Schema & Restart Services
-
-```bash
-# Verify current schema version
-alembic current
-
-# Restart runtime services
-docker compose up -d api worker
-
-# Verify service health
-curl -f http://127.0.0.1:8000/api/health
-```
+5. **Verify schema, grants, and health:**
+   ```bash
+   alembic current
+   docker compose up -d api worker
+   curl --fail --silent --show-error http://127.0.0.1:8000/health/ready
+   ```
 
 ---
 
 ## 4. Troubleshooting Common Failures
 
 ### Deadlock / Lock Timeout During Migration
-If a migration hangs waiting for an `ACCESS EXCLUSIVE` lock on a table:
 ```sql
 SELECT pid, query, age(clock_timestamp(), query_start), state
 FROM pg_stat_activity
 WHERE state != 'idle' AND pid <> pg_backend_pid();
 ```
-Cancel the blocking background query or gracefully drain worker instances before retrying.
-
+Quiesce workers before retrying. Verify rollback behavior on a disposable database before rerunning against any shared environment.

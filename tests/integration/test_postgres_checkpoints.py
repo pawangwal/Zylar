@@ -35,10 +35,13 @@ _IS_STRICT = os.environ.get("ZYLAR_REQUIRE_POSTGRES", "").strip().lower() in (
 ) or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
 _PG_AVAILABLE, _PG_ERROR = check_postgres_availability()
 
-pytestmark = pytest.mark.skipif(
-    not _IS_STRICT and not _PG_AVAILABLE,
-    reason=f"PostgreSQL not reachable at configured ZYLAR_DATABASE_URL ({_PG_ERROR})",
-)
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(
+        not _IS_STRICT and not _PG_AVAILABLE,
+        reason=f"PostgreSQL not reachable at configured ZYLAR_DATABASE_URL ({_PG_ERROR})",
+    ),
+]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -312,7 +315,7 @@ def test_postgres_checkpoint_release_with_stale_generation_rejected(session_fact
 
 
 def test_postgres_dead_letter_deduplication_and_null_event_id(session_factory):
-    """Verifies that duplicate non-null event_id records are ignored, while null event_id records are preserved."""
+    """Verifies (stream_id, source_doc_id) deduplication including deterministic hash fallback for null event_ids."""
     stream_id = f"stream-dlq-{uuid.uuid4().hex[:8]}"
 
     items: list[dict[str, Any]] = [
@@ -327,13 +330,18 @@ def test_postgres_dead_letter_deduplication_and_null_event_id(session_factory):
             "error_reason": "INVALID_SCHEMA",
         },
         {
-            "event_id": None,  # Null event_id 1
-            "raw_payload": {"unparseable": True},
+            "event_id": None,  # Null event_id 1 (deterministic hash fallback)
+            "raw_payload": {"unparseable": True, "seq": 1},
             "error_reason": "UNPARSEABLE",
         },
         {
-            "event_id": None,  # Null event_id 2
-            "raw_payload": {"unparseable": True},
+            "event_id": None,  # Null event_id 1 duplicate payload -> deduplicated by hash:<sha256>
+            "raw_payload": {"unparseable": True, "seq": 1},
+            "error_reason": "UNPARSEABLE",
+        },
+        {
+            "event_id": None,  # Null event_id 2 distinct payload -> preserved
+            "raw_payload": {"unparseable": True, "seq": 2},
             "error_reason": "UNPARSEABLE",
         },
     ]
@@ -341,7 +349,7 @@ def test_postgres_dead_letter_deduplication_and_null_event_id(session_factory):
     with UnitOfWork(session_factory) as uow:
         assert uow.checkpoints is not None
         count1 = uow.checkpoints.quarantine_events(stream_id, items)
-        assert count1 == 3  # 1 for evt-dup-1 + 2 for the two null event_ids
+        assert count1 == 3  # 1 for evt-dup-1 + 2 distinct null-event_id payloads
         uow.commit()
 
     # Re-insert the duplicate event_id again in a separate transaction
