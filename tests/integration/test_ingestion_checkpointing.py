@@ -753,3 +753,83 @@ def test_search_after_multiple_pages_with_equal_timestamps(session_factory):
         assert cp.last_processed_timestamp == t_shared
         assert cp.last_processed_id == "doc-03"
         assert cp.events_processed_count == 3
+
+
+def test_pure_poison_commit_failure_rolls_back_retries_and_transitions_to_failed(session_factory):
+    """Isolated PostgreSQL regression: pure-poison DB/quarantine failure rolls back, schedules backoff, and transitions to FAILED."""
+    from unittest.mock import patch
+
+    stream_id = "test-stream-pure-poison-fail"
+    t0 = datetime(2026, 10, 28, 14, 0, 0, tzinfo=UTC)
+    t_poison = t0 + timedelta(seconds=5)
+
+    with UnitOfWork(session_factory) as uow:
+        uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
+        uow.commit()
+
+    # 1. Poison hit with oversized payload (> 64 KiB) triggers ValueError inside quarantine_events()
+    oversized_hit = {
+        "_id": "doc-pure-poison-big",
+        "_source": {"timestamp": "NOT_A_VALID_TS", "blob": "X" * 70_000},
+        "sort": [int(t_poison.timestamp() * 1000), "doc-pure-poison-big"],
+    }
+    mock_es = MagicMock()
+    mock_es.search.return_value = {"hits": {"hits": [oversized_hit]}}
+
+    worker = CheckpointedIngestionWorker(
+        stream_id=stream_id,
+        worker_id="test-worker-poison-fail",
+        es_client=mock_es,
+        session_factory=session_factory,
+        max_consecutive_failures=2,
+        backoff_initial_seconds=5.0,
+    )
+
+    res1 = worker.poll_and_process_batch()
+    assert res1.status == "TRANSIENT_FAILURE"
+    assert res1.retry_count == 1
+    assert res1.checkpoint_timestamp == t0
+    assert res1.checkpoint_id is None
+
+    with UnitOfWork(session_factory) as uow:
+        dl_count = uow.checkpoints.get_dead_letter_count(stream_id)
+        assert dl_count == 0
+        cp1 = uow.checkpoints.get(stream_id)
+        assert cp1 is not None
+        assert cp1.status == "RETRYING"
+        assert cp1.lease_owner is None
+        assert cp1.retry_count == 1
+        assert cp1.next_retry_at is not None
+        assert cp1.last_processed_timestamp == t0
+        assert cp1.last_processed_id is None
+        # Expire cooldown so next cycle exercises terminal FAILED transition
+        cp1.next_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        uow.commit()
+
+    # 2. DB error on advance_checkpoint in pure-poison path also rolls back DLQ write and trips FAILED
+    normal_poison_hit = {
+        "_id": "doc-pure-poison-db-err",
+        "_source": {"timestamp": "NOT_A_VALID_TS", "details": "bad ts"},
+        "sort": [int(t_poison.timestamp() * 1000), "doc-pure-poison-db-err"],
+    }
+    mock_es.search.return_value = {"hits": {"hits": [normal_poison_hit]}}
+
+    with patch(
+        "zylar.persistence.repositories.CheckpointRepository.advance_checkpoint",
+        side_effect=RuntimeError("Simulated PG checkpoint failure on poison batch"),
+    ):
+        res2 = worker.poll_and_process_batch()
+
+    assert res2.status == "PERMANENT_FAILURE"
+    assert res2.retry_count == 2
+
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints.get_dead_letter_count(stream_id) == 0
+        cp2 = uow.checkpoints.get(stream_id)
+        assert cp2 is not None
+        assert cp2.status == "FAILED"
+        assert cp2.lease_owner is None
+        assert cp2.retry_count == 2
+        assert cp2.next_retry_at is None
+        assert cp2.last_processed_timestamp == t0
+        assert cp2.last_processed_id is None

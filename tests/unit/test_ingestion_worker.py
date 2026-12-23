@@ -1386,3 +1386,59 @@ def test_worker_valid_hit_without_sort_does_not_claim_authentic_es_sort(mock_uow
     assert result.checkpoint_timestamp == datetime(2026, 12, 21, 18, 10, 5, 123000, tzinfo=UTC)
     assert result.checkpoint_id == "ev-no-sort"
     assert any("reconstructed _source/_id fallback" in rec.message for rec in caplog.records)
+
+
+def test_worker_pure_poison_commit_failure_routes_through_handle_failure(mock_uow_ctx):
+    """DB/validation failure while committing a pure-poison batch must route through _handle_failure."""
+    from zylar.core.metrics import get_metrics_collector
+
+    collector = get_metrics_collector()
+    collector.reset()
+
+    t0 = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    t_poison = t0 + timedelta(seconds=5)
+    mock_uow_ctx.checkpoints.acquire_lease.return_value = (True, 1)
+    mock_uow_ctx.checkpoints.get.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        lease_generation=1,
+    )
+    mock_uow_ctx.checkpoints.quarantine_events.side_effect = ValueError(
+        "Dead-letter payload exceeds 64 KiB limit"
+    )
+    mock_uow_ctx.checkpoints.record_failure.return_value = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        status="RETRYING",
+        retry_count=1,
+    )
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-poison-oversized",
+                    "_source": {"timestamp": "BAD_TS", "blob": "X" * 100},
+                    "sort": [int(t_poison.timestamp() * 1000), "doc-poison-oversized"],
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+    )
+    result = worker.poll_and_process_batch()
+
+    assert result.status == "TRANSIENT_FAILURE"
+    assert result.retry_count == 1
+    assert "64 KiB" in (result.error or "")
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    mock_uow_ctx.checkpoints.record_failure.assert_called_once()
+    assert collector._checkpoint_advances == 0
+    assert collector._events_quarantined == 0

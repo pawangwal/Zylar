@@ -512,21 +512,35 @@ class CheckpointedIngestionWorker:
                     lease_generation=lease_generation,
                     is_transient=False,
                 )
-            with UnitOfWork(self._session_factory) as uow:
-                assert uow.checkpoints is not None
-                if dead_letters:
-                    uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
-                uow.checkpoints.advance_checkpoint(
-                    stream_id=self.stream_id,
-                    new_timestamp=latest_event_ts,
-                    last_id=latest_event_id,
-                    processed_count=0,
-                    worker_id=self.worker_id,
-                    lease_generation=lease_generation,
-                    lease_seconds=self.lease_duration_seconds,
+            try:
+                with UnitOfWork(self._session_factory) as uow:
+                    assert uow.checkpoints is not None
+                    if dead_letters:
+                        uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
+                    uow.checkpoints.advance_checkpoint(
+                        stream_id=self.stream_id,
+                        new_timestamp=latest_event_ts,
+                        last_id=latest_event_id,
+                        processed_count=0,
+                        worker_id=self.worker_id,
+                        lease_generation=lease_generation,
+                        lease_seconds=self.lease_duration_seconds,
+                    )
+                    uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
+                    uow.commit()
+            except Exception as exc:
+                logger.exception(
+                    "Error committing quarantined poison batch for stream '%s'; watermark will NOT advance: %s",
+                    self.stream_id,
+                    type(exc).__name__,
                 )
-                uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
-                uow.commit()
+                # Note: _handle_failure() currently ignores is_transient; record_failure() always
+                # retries with exponential backoff until retry_count >= max_consecutive_failures.
+                return self._handle_failure(
+                    exc,
+                    lease_generation=lease_generation,
+                    is_transient=not isinstance(exc, ValueError),
+                )
 
             collector.record_checkpoint_advance()
             if dead_letters:
@@ -689,6 +703,11 @@ class CheckpointedIngestionWorker:
         lease_generation: int,
         is_transient: bool,
     ) -> IngestionBatchResult:
+        # `is_transient` is retained for caller signature compatibility but is not currently
+        # forwarded to CheckpointRepository.record_failure(), which always transitions to
+        # 'RETRYING' (with exponential backoff) until retry_count >= max_consecutive_failures,
+        # then transitions to terminal 'FAILED' (next_retry_at=None).
+        del is_transient
         try:
             with UnitOfWork(self._session_factory) as uow:
                 assert uow.checkpoints is not None
@@ -703,10 +722,10 @@ class CheckpointedIngestionWorker:
                     backoff_max_seconds=self.backoff_max_seconds,
                 )
                 uow.commit()
-            status_code = "TRANSIENT_FAILURE" if cp.status == "RETRYING" else "PERMANENT_FAILURE"
-            retry_count = cp.retry_count
-            last_ts = cp.last_processed_timestamp
-            last_id = cp.last_processed_id
+                status_code = "TRANSIENT_FAILURE" if cp.status == "RETRYING" else "PERMANENT_FAILURE"
+                retry_count = cp.retry_count
+                last_ts = cp.last_processed_timestamp
+                last_id = cp.last_processed_id
         except StaleLeaseError:
             logger.warning(
                 "Worker '%s' with generation %d is stale; cannot record failure for stream '%s'",

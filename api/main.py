@@ -436,7 +436,9 @@ async def get_ingestion_status(
         sched = getattr(request.app.state, "scheduler", None)
         sched_running = sched is not None and getattr(sched, "running", False)
         worker = getattr(request.app.state, "ingestion_worker", None)
-        worker_status = worker.get_worker_status() if worker else {}
+        worker_status = dict(worker.get_worker_status()) if worker else {}
+        if worker_status.get("last_error"):
+            worker_status["last_error"] = sanitize_audit_details(str(worker_status["last_error"]))
         scheduler_info = {
             "status": "active" if sched_running else ("offline" if sched is None else "stopped"),
             "running": sched_running,

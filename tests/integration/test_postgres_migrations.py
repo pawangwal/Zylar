@@ -636,3 +636,111 @@ def test_alembic_migration_lifecycle(disposable_test_db):
     cp_cols_reup = {c["name"] for c in inspector_reupgrade.get_columns("ingestion_checkpoints")}
     assert "lease_generation" in cp_cols_reup
     assert "next_retry_at" in cp_cols_reup
+
+
+def test_migration_0005_populated_rows_collision_lowercase_and_safe_downgrade(disposable_test_db):
+    """Real PostgreSQL 16 test for 0005: collision abort, normalization, CHECK 23514, 128-char event_source, and downgrade guard."""
+    from datetime import UTC, datetime
+
+    engine, alembic_config = disposable_test_db
+    now_dt = datetime.now(UTC)
+
+    # 1. Start at 0004_identity_and_heartbeats
+    command.upgrade(alembic_config, "0004_identity_and_heartbeats")
+
+    # 2. Seed colliding mixed-case usernames -> 0005 upgrade must fail cleanly
+    alice_upper_id = uuid.uuid4()
+    alice_lower_id = uuid.uuid4()
+    mixed_id = uuid.uuid4()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (id, username, hashed_password, role, disabled, created_at, updated_at) "
+                "VALUES (:id1, 'Alice', 'h1', 'analyst', false, :t, :t), "
+                "       (:id2, 'alice', 'h2', 'analyst', false, :t, :t), "
+                "       (:id3, 'MixedCaseUser', 'h3', 'viewer', false, :t, :t)"
+            ),
+            {"id1": alice_upper_id, "id2": alice_lower_id, "id3": mixed_id, "t": now_dt},
+        )
+
+    with pytest.raises(RuntimeError, match="collision"):
+        command.upgrade(alembic_config, "head")
+
+    # Verify failed migration rolled back cleanly without mutating rows or adding CHECK constraint
+    with engine.connect() as conn:
+        alice_row = conn.execute(
+            text("SELECT username FROM users WHERE id = :id1"), {"id1": alice_upper_id}
+        ).scalar()
+        assert alice_row == "Alice"
+
+    # 3. Resolve collision, keep MixedCaseUser, and upgrade to 0005
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM users WHERE id = :id1"), {"id1": alice_upper_id})
+
+    command.upgrade(alembic_config, "head")
+
+    with engine.begin() as conn:
+        names = {
+            r[0]
+            for r in conn.execute(text("SELECT username FROM users ORDER BY username")).fetchall()
+        }
+        assert names == {"alice", "mixedcaseuser"}
+
+    # Verify chk_users_username_lowercase rejects uppercase insert with SQLSTATE 23514
+    with pytest.raises(IntegrityError) as exc_info:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO users (id, username, hashed_password, role, disabled, created_at, updated_at) "
+                    "VALUES (:id, 'BadUpper', 'h4', 'viewer', false, :t, :t)"
+                ),
+                {"id": uuid.uuid4(), "t": now_dt},
+            )
+    orig = exc_info.value.orig
+    assert getattr(orig, "sqlstate", None) == "23514"
+
+    # 4. Seed widened 100-char event_source -> downgrade must fail closed without truncating data
+    inc_id = uuid.uuid4()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO incidents (id, incident_id, idempotency_key, timestamp, attack_classification, risk_score, risk_category, status) "
+                "VALUES (:id, 'ZYLAR-INC-MIG0005', 'mig0005-idem-1', :t, 'Port Scan', 40, 'Medium', 'NEW')"
+            ),
+            {"id": inc_id, "t": now_dt},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO incident_event_refs (incident_id, event_source, source_event_id, raw_event_hash, event_timestamp) "
+                "VALUES (:iid, :src, 'ev-mig-1', :h, :t)"
+            ),
+            {"iid": inc_id, "src": "s" * 100, "h": "a" * 64, "t": now_dt},
+        )
+
+    with pytest.raises(RuntimeError, match="Refusing downgrade"):
+        command.downgrade(alembic_config, "0004_identity_and_heartbeats")
+
+    with engine.connect() as conn:
+        persisted_src = conn.execute(
+            text("SELECT event_source FROM incident_event_refs WHERE incident_id = :iid"),
+            {"iid": inc_id},
+        ).scalar()
+        assert persisted_src == "s" * 100
+
+    # 5. Once oversized rows are brought within <= 64 chars, downgrade succeeds cleanly
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE incident_event_refs SET event_source = 'short_src' WHERE incident_id = :iid"),
+            {"iid": inc_id},
+        )
+
+    command.downgrade(alembic_config, "0004_identity_and_heartbeats")
+
+    with engine.connect() as conn:
+        chk_exists = conn.execute(
+            text(
+                "SELECT 1 FROM pg_constraint c JOIN pg_class t ON c.conrelid = t.oid "
+                "WHERE t.relname = 'users' AND c.conname = 'chk_users_username_lowercase'"
+            )
+        ).fetchone()
+        assert chk_exists is None

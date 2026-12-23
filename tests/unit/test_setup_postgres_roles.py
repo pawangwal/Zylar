@@ -250,6 +250,18 @@ def test_validate_bootstrap_config_rejects_defaults_in_restricted_env(env: str):
     assert pwd == "StrongAdminPass!99"
 
 
+def test_init_postgres_sh_normalizes_and_validates_environment():
+    """init-postgres.sh must normalize ZYLAR_ENVIRONMENT and fail closed on unknown or restricted-missing envs."""
+    init_sh = (SQL_FILE_PATH.parent / "init-postgres.sh").read_text(encoding="utf-8")
+    assert "\r\n" not in init_sh, "init-postgres.sh must maintain LF line endings"
+    assert "tr '[:upper:]' '[:lower:]'" in init_sh
+    assert "case \"${ENV_NAME}\" in" in init_sh
+    assert "production|staging)" in init_sh
+    assert "development|test|testing)" in init_sh
+    assert "*)" in init_sh
+    assert "Invalid ZYLAR_ENVIRONMENT" in init_sh
+
+
 def test_migration_0005_collision_normalize_and_safe_downgrade(tmp_path, monkeypatch):
     """Verifies migration 0005 logic directly (collision preflight, lowercase normalization,
     CHECK constraint, event_source widen, and fail-closed downgrade guard) via SQLite dialect.

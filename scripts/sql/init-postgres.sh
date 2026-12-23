@@ -3,19 +3,27 @@ set -euo pipefail
 
 echo "Initializing Zylar PostgreSQL database roles..."
 
-ENV_NAME="${ZYLAR_ENVIRONMENT:-development}"
-if [[ "${ENV_NAME}" == "production" || "${ENV_NAME}" == "staging" ]]; then
-  : "${ZYLAR_MIGRATION_DB_PASSWORD:?ZYLAR_MIGRATION_DB_PASSWORD must be set in ${ENV_NAME}}"
-  : "${ZYLAR_APP_DB_PASSWORD:?ZYLAR_APP_DB_PASSWORD must be set in ${ENV_NAME}}"
-  : "${ZYLAR_READ_DB_PASSWORD:?ZYLAR_READ_DB_PASSWORD must be set in ${ENV_NAME}}"
-  MIG_PW="${ZYLAR_MIGRATION_DB_PASSWORD}"
-  APP_PW="${ZYLAR_APP_DB_PASSWORD}"
-  READ_PW="${ZYLAR_READ_DB_PASSWORD}"
-else
-  MIG_PW="${ZYLAR_MIGRATION_DB_PASSWORD:-dev_migration_pass_123}"
-  APP_PW="${ZYLAR_APP_DB_PASSWORD:-dev_app_pass_123}"
-  READ_PW="${ZYLAR_READ_DB_PASSWORD:-dev_read_pass_123}"
-fi
+RAW_ENV_NAME="${ZYLAR_ENVIRONMENT:-development}"
+ENV_NAME="$(printf '%s' "${RAW_ENV_NAME}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+case "${ENV_NAME}" in
+  production|staging)
+    : "${ZYLAR_MIGRATION_DB_PASSWORD:?ZYLAR_MIGRATION_DB_PASSWORD must be set in ${ENV_NAME}}"
+    : "${ZYLAR_APP_DB_PASSWORD:?ZYLAR_APP_DB_PASSWORD must be set in ${ENV_NAME}}"
+    : "${ZYLAR_READ_DB_PASSWORD:?ZYLAR_READ_DB_PASSWORD must be set in ${ENV_NAME}}"
+    MIG_PW="${ZYLAR_MIGRATION_DB_PASSWORD}"
+    APP_PW="${ZYLAR_APP_DB_PASSWORD}"
+    READ_PW="${ZYLAR_READ_DB_PASSWORD}"
+    ;;
+  development|test|testing)
+    MIG_PW="${ZYLAR_MIGRATION_DB_PASSWORD:-dev_migration_pass_123}"
+    APP_PW="${ZYLAR_APP_DB_PASSWORD:-dev_app_pass_123}"
+    READ_PW="${ZYLAR_READ_DB_PASSWORD:-dev_read_pass_123}"
+    ;;
+  *)
+    echo "ERROR: Invalid ZYLAR_ENVIRONMENT '${RAW_ENV_NAME}'." >&2
+    exit 1
+    ;;
+esac
 
 # Reject empty passwords and ASCII control characters (incl. CR, LF, TAB, NUL)
 # before feeding psql \set over stdin so control chars cannot break out of \set.

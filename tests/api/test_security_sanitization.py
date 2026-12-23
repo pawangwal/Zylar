@@ -249,3 +249,62 @@ def test_untrusted_proxy_ignores_forwarded_for():
 
     resolved_ip = get_client_ip(mock_req)
     assert resolved_ip == "198.51.100.5"
+
+
+def test_ingestion_status_masks_scheduler_last_error():
+    """Verifies that /api/ingestion/status redacts credentials and tokens in scheduler.last_error."""
+    from unittest.mock import MagicMock, patch
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from zylar.core.security import Role, create_access_token, get_user_store, reset_user_store
+    from zylar.persistence.models import Base
+
+    reset_user_store()
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine, tables=[Base.metadata.tables["users"]])
+    store = get_user_store(session_factory=sessionmaker(bind=engine))
+    store.create_user("viewer_sched_err", "ViewerPass123!", Role.VIEWER)
+
+    fake_worker = MagicMock()
+    fake_worker.get_worker_status.return_value = {
+        "worker_id": "worker-sched-1",
+        "stream_id": "elasticsearch-soc-events",
+        "last_error": (
+            "Failed postgresql://zylar_app:SECRET_SCHED_PASS@db:5432/zylar_db "
+            "Authorization: Bearer super_secret_jwt_token_value"
+        ),
+    }
+    orig_worker = getattr(app.state, "ingestion_worker", None)
+    app.state.ingestion_worker = fake_worker
+
+    try:
+        token = create_access_token("viewer_sched_err", role=Role.VIEWER)
+        headers = {"Authorization": f"Bearer {token}"}
+        with patch("api.main.UnitOfWork") as mock_uow_cls:
+            mock_uow = MagicMock()
+            mock_uow.checkpoints.get.return_value = None
+            mock_uow.checkpoints.get_checkpoint_lag_seconds.return_value = None
+            mock_uow.checkpoints.get_dead_letter_count.return_value = 0
+            mock_uow.workers.get_active_workers.return_value = []
+            mock_uow_cls.return_value.__enter__.return_value = mock_uow
+
+            res = client.get("/api/ingestion/status", headers=headers)
+
+        assert res.status_code == 200
+        assert "SECRET_SCHED_PASS" not in res.text
+        assert "super_secret_jwt_token_value" not in res.text
+        sched_err = res.json()["scheduler"]["last_error"]
+        assert "postgresql://zylar_app:***@db:5432/zylar_db" in sched_err
+        assert "Bearer [REDACTED]" in sched_err
+    finally:
+        app.state.ingestion_worker = orig_worker
+        Base.metadata.drop_all(engine, tables=[Base.metadata.tables["users"]])
+        engine.dispose()
+        reset_user_store()

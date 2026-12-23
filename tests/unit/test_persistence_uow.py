@@ -275,3 +275,45 @@ def test_persist_incident_lifecycle_replay_does_not_emit_metric():
 
         # Duplicate replay must not increment persisted incidents counter
         assert collector._incidents_persisted == 0
+
+
+def test_user_repository_create_user_savepoint_preserves_outer_transaction():
+    """UserRepository.create_user() uses a savepoint so caught ConstraintViolationError keeps earlier outer writes."""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from zylar.persistence.exceptions import ConstraintViolationError
+    from zylar.persistence.models import Base, IPHistoryModel
+    from zylar.persistence.repositories import UserRepository
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[Base.metadata.tables["users"], Base.metadata.tables["ip_history"]],
+    )
+    session_factory = sessionmaker(bind=engine)
+
+    with session_factory() as session:
+        UserRepository(session).create_user("existing_op", "hash1", "analyst")
+        session.commit()
+
+    with session_factory() as session:
+        session.add(
+            IPHistoryModel(
+                ip_address="198.51.100.77",
+                offense_count=1,
+                last_seen=datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+                last_risk_score=50,
+            )
+        )
+        session.flush()
+        with pytest.raises(ConstraintViolationError, match="already exists"):
+            UserRepository(session).create_user("existing_op", "hash2", "analyst")
+        session.commit()
+
+    with session_factory() as session:
+        assert session.query(IPHistoryModel).count() == 1
+
+    engine.dispose()

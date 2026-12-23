@@ -942,13 +942,22 @@ class UserRepository:
             user_kwargs["role"] = clean_role
 
         user = UserModel(**user_kwargs)
-        self._session.add(user)
         try:
-            self._session.flush()
+            with self._session.begin_nested():
+                self._session.add(user)
+                self._session.flush()
         except IntegrityError as exc:
-            self._session.rollback()
+            err_msg = str(exc.orig or exc).lower()
+            if "username" in err_msg or "ix_users_username" in err_msg or "users_username_key" in err_msg:
+                if "chk_users_username_lowercase" in err_msg or "chk_users_username_not_blank" in err_msg:
+                    raise ConstraintViolationError(
+                        f"Username '{clean_username}' violates database user constraint."
+                    ) from exc
+                raise ConstraintViolationError(
+                    f"User with username '{clean_username}' already exists."
+                ) from exc
             raise ConstraintViolationError(
-                f"User with username '{clean_username}' already exists."
+                f"Integrity constraint violation during user creation ({type(exc.orig).__name__ if exc.orig else 'IntegrityError'})."
             ) from exc
 
         return user

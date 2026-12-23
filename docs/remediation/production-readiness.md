@@ -43,7 +43,7 @@
 | 10 | CI/CD | Lint, type, security, fail-closed PG, collection & image jobs | `PARTIAL` | `023-A` mandatory PG/ES CI gate passed (`51046265395`, `643/643`); `023-B` (`P12.05`) scans, coverage ratchet & Playwright open |
 | 11 | Documentation | Accurate, safe, reconciled docs | `PARTIAL` | Phase 9 evidence reconciled (`209499c`); root `README.md` held untouched; runbooks `UNVERIFIED` until `P12.08` |
 | 12 | AI/ML | Evaluated or disabled/experimental with clear authority | `FAIL` | `012` containment passed; `ZYL-SUP-018`, `021`, `022` open (Phases 10/13) |
-| 13 | Review | Independent, security, DB reviews; residual risks accepted | `NOT EXECUTED` | Awaiting Phase 9 human approval; CodeRabbit & Phase 10–13 Gate 1/2 reviews pending |
+| 13 | Review | Independent, security, DB reviews; residual risks accepted | `PARTIAL` | Historical pre-implementation Gate 1 noncompliance disclosed (no retrospective approval claimed); current-state independent security/DB/scope reviews completed (`6162d42` + `[WT]` findings fixes); CodeRabbit `NOT PERFORMED`; Phase 10–13 Gate 1/2 pending |
 | 14 | Release approval | Explicit authorized sign-off | `BLOCKED` | Phase 9 `VERIFIED — AWAITING FINAL APPROVAL`; Gates 1–13 unsatisfied for production release |
 
 ---
