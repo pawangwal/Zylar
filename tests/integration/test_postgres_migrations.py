@@ -546,6 +546,18 @@ def test_alembic_migration_lifecycle(disposable_test_db):
                     )
                 )
 
+        # Conditional downgrade guard on live PostgreSQL 16: MUST fail closed while duplicate (stream_id, event_id) exist
+        with pytest.raises(RuntimeError, match="duplicate"):
+            command.downgrade(alembic_config, "0005_user_lc_and_source_len")
+
+        # Remove the synthetic duplicate-event_id row so the subsequent base downgrade lifecycle check passes
+        with conn.begin():
+            conn.execute(
+                text(
+                    "DELETE FROM dead_letter_events WHERE stream_id = 'stream-dlq-1' AND source_doc_id = 'doc-poison-2'"
+                )
+            )
+
         # Valid insert and uniqueness test
         with conn.begin():
             conn.execute(
