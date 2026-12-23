@@ -1,7 +1,7 @@
 # Zylar — Remediation Progress Tracker
 
-**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (preserved) | **Qualified Implementation SHA:** `209499c1ee805e1c5698da97ba079842499c7c84` (`phase-9-ci-qualification`)  
-**Last Updated:** 2026-12-22 (**Phase 8 CLOSED; Phase 9 `VERIFIED — AWAITING FINAL APPROVAL` (`9/9` Phase 9 WPs verified: `209499c` hosted CI `51046265395` + Phase 9 Final Exit Review `[WT]` corrections for `R9-01`–`R9-04` and `R9-10`–`R9-12` verified locally on Python 3.13.17 / PG 16.8 / ES 8.17.2; `0/9 CLOSED` pending commit/push approval & human exit approval); Phases 10–13 not started; two Phase 12 deferrals retained conditionally**)
+**Baseline:** `phase-7.9-p0-operational-hardening` @ `7dc5102e8f6981b6a8afa09cd49e3419e8a002b5` (preserved) | **Frozen Phase 9 Technical Baseline:** `80853d6642023c47d529ccedcd4a2ea695a83c37` (`phase-9-ci-qualification`)  
+**Last Updated:** 2026-12-23 (**Phase 8 `CLOSED (12/12)`; `Phase 9 — Conditionally Closed` (`2026-12-23`, non-production milestone only, frozen at `80853d6642023c47d529ccedcd4a2ea695a83c37`; documentation closure commit is separate from frozen technical baseline); Phases 10–13 `OPEN` / not authorized**)
 
 > [!IMPORTANT]
 > Separate states are tracked explicitly: **Authored/Implemented** ≠ **Technically Verified** ≠ **Human Approved** ≠ **Closed** (`definition-of-done.md` §1). Phase 9 is **Verified — Awaiting Final Approval** (`0/9 CLOSED` until human sign-off). All **11** purely-Phase-9 `ZYL-SUP-*` parent findings are `VERIFIED` (or `DEFERRED` for `024`), **4** multi-child parents remain `OPEN` with their Phase 9 children verified (`013-A`, `014-A`, `015-A`, `016-A`, `023-A`, `026-A`), and **10** Phase 10–13 parent findings remain `OPEN`.
@@ -17,15 +17,15 @@
 | **Phase 8 structural & pattern checks** | **12 / 12** | Automated structural checks + selected hazard-pattern scans passed (*does **not** establish operational safety or runtime correctness*) |
 | **Phase 8 independent semantic review** | **ACCEPTED** | Final Phase 8 acceptance review accepted Findings A–D corrections and Phase 8–13 renumbering (with `statement_timeout` vs whole-tx deadline noted for `P10.03`) |
 | **Phase 8 human approved & closed** | **12 / 12 (`CLOSED`)** | Explicit human exit approval recorded 2026-12-20 |
-| **Phase 9 work packages (`VERIFIED`)** | **8 / 9 (`VERIFIED`), 1 / 9 (`PENDING RE-VERIFICATION`)** | Core packages qualified across `209499c` (hosted CI `51046265395`), `6162d42` (`51081808622`), and `12a5f71` (`51311094464`); **`P9.09` remains pending post-fix CI re-verification** after CodeRabbit remediation fixes; **`0/9 CLOSED`** pending final human approval; `P12.04` Kibana & `P12.05` Playwright explicitly deferred |
+| **Phase 9 work packages** | **9 / 9 (`CONDITIONALLY CLOSED`)** | **`Phase 9 — Conditionally Closed`** (`2026-12-23`, non-production milestone only) at frozen technical baseline `80853d6642023c47d529ccedcd4a2ea695a83c37`. Hosted CI run `51334300416` (`quality` `SUCCESS` 3m40s, `container-smoke` `SUCCESS` 3m48s), `CodeQL` (`158589466655` `SUCCESS`), `Analyze (actions)` (`158589130509` `SUCCESS`), `Analyze (python)` (`158589130885` `SUCCESS`). CodeRabbit completed on `80853d6` (`PRR_kwDOVWuxEs8AAAABgkhLIA`). Residual non-prod risks accepted conditionally; carried-forward backlog recorded in §7. **`P12.04` Kibana & `P12.05` Playwright remain deferred.** |
 | **Phase 10–13 work packages (`OPEN`)** | **31 / 31** | Not started / not authorized (`P10`–`P13`) |
 | **Overall closed work packages (`CLOSED`)** | **12 / 52 (23.1%)** | Phase 8 closed (`12/12`); Phase 9 (`9/9 VERIFIED`, `0/9 CLOSED`); Phases 10–13 (`0/31`) |
 | **Original finding allocations (`ZYL-001`–`038`)** | **38 *(unverified metadata)*** | Source audit unavailable — not verified defects |
 | **Confirmed supplementary findings (`ZYL-SUP-*`)** | **14 OPEN / 1 DEFERRED / 11 VERIFIED / 0 CLOSED** | **11** Phase-9-owned findings (`001`, `002`, `004`–`010`, `012`, `025`) `VERIFIED` awaiting approval; `024` `DEFERRED` (`P12.04`); **14** `OPEN` (`003`, `013`–`016`, `023`, `026` with Phase 9 child criteria verified + `011`, `017`–`022` Phases 10–13). Plus `ZYL-P9-001`–`005` (`VERIFIED`). |
 | **Production qualification** | **Not qualified** | See [production-readiness.md](production-readiness.md) (Phase 9 functional baseline verified; Phases 10–13 release gates remain open) |
-| **CodeRabbit review** | **`COMPLETED — FINDINGS REMEDIATED (#19 OPEN)`** | Initial PR #1 review of `12a5f71` returned 28 threads (6 Major, 22 Minor). 27/28 remediated in post-review commit; **Finding #19 (`dead_letter_events` duplicate malformed `event_id`) remains OPEN — proposed for Phase 10 (`P10.04`), NOT approved as a merge exception.** |
-| **Gate 1 governance record** | **Owner-approved retrospective governance exception** | Pre-implementation Gate 1 `security-review` / `database-review` / scoped plan approval **did NOT occur** prior to historical Phase 9 implementation. Owner granted a **retrospective governance exception** with compensating independent security/DB/scope reviews completed on `6162d42`, `12a5f71`, and this CodeRabbit remediation cycle. |
-| **Branch protection (`main`)** | **`GAP — NOT CONFIGURED`** | `GET /repos/pawangwal/Zylar/branches/main/protection` returned `404` and `/rulesets` returned `[]`. Absence of GitHub enforcement must not be treated as satisfying required-review policy; configure protection rules separately. |
+| **CodeRabbit review** | **`COMPLETED — 29 RESOLVED / 16 UNRESOLVED (CONDITIONALLY DEFERRED)`** | Final review on frozen commit `80853d6642023c47d529ccedcd4a2ea695a83c37` (`PRR_kwDOVWuxEs8AAAABgkhLIA`, `2026-12-23T14:07:24Z`) resolved `29/45` threads. Of `16` unresolved: **3 Major already fixed** (admin reconciliation only), **3 open Major** deferred to **`P10.04`** (mandatory before prod/populated-DB upgrade), **10 Minor** assigned across Phases 10–12 (§7). |
+| **Gate 1 governance record** | **Owner-approved retrospective governance exception** | Pre-implementation Gate 1 `security-review` / `database-review` / scoped plan approval **did NOT occur** prior to historical Phase 9 implementation. Owner granted a **retrospective governance exception** with compensating independent security/DB/scope reviews completed on `6162d42`, `12a5f71`, `800df9c`, and `80853d6`. |
+| **Branch protection (`main`)** | **`GAP — NOT CONFIGURED (SINGLE MAINTAINER)`** | `GET /repos/pawangwal/Zylar/branches/main/protection` returned `404` and `/rulesets` returned `[]`. Repository has only **1 collaborator** (`pawangwal`, `admin`); activating `required_approving_review_count: 1` with `enforce_admins: true` would deadlock PR #1 due to GitHub self-approval prohibition. Add an eligible reviewer or issue a separate merge-governance decision before merging PR #1. |
 
 ---
 
@@ -160,17 +160,46 @@
 
 ---
 
-## 7. CodeRabbit Finding #19 — Proposed Phase 10 `P10.04` Deferral Assessment (NOT Approved as Merge Exception)
+## 7. Phase 9 — Conditionally Closed Exit Record & Phase 10–12 Carry-Forward Backlog (`2026-12-23`)
 
-> [!WARNING]
-> **Status: `OPEN` — NOT approved as a merge exception.** Merge of PR #1 remains suspended until Finding #19 is either resolved in code or explicitly accepted via separate documented owner risk approval.
+> [!IMPORTANT]
+> **Status: `Phase 9 — Conditionally Closed`** (non-production milestone only; **NOT** "Production Ready" and **NOT** an unconditional completion).
+> - **Frozen technical baseline:** `80853d6642023c47d529ccedcd4a2ea695a83c37` (`phase-9-ci-qualification`).
+> - **Documentation closure commit:** separate docs-only commit following `80853d6` (no code, migration, test, infrastructure, or CI changes introduced).
+> - **Explicit prohibitions:** **NO production deployment**, **NO populated persistent-database upgrade**, **NO merge of PR #1** (requires separate merge-governance disposition), and **NO Phase 10 implementation** (requires separate authorization).
 
-| Dimension | Assessment |
-| :--- | :--- |
-| **Location** | `src/zylar/ingestion/engine.py:418` (`seen_dead_letter_ids`), `src/zylar/persistence/models.py:326` (`dead_letter_events` `UniqueConstraint("stream_id", "event_id")`), `src/zylar/persistence/repositories.py:830` (`ON CONFLICT (stream_id, event_id) DO NOTHING`). |
-| **Failure conditions** | Two or more malformed Elasticsearch hits (missing/invalid `timestamp` or non-dict `_source`) in the **same poll page** share an identical raw `_source.event_id`. |
-| **Operational impact** | Batch fails closed and keeps the prior watermark. Subsequent poll cycles reread the same page and fail repeatedly until retries exhaust and the checkpoint transitions to `FAILED`, clearing the lease and setting `next_retry_at=None` so subsequent polls can re-acquire the lease, reset status to `PROCESSING`, and retry again rather than leaving a terminal `FAILED` state. |
-| **Current `R9-10` fail-safe** | **Intentional and verified** in Phase 9 (`docs/remediation/findings-register.md`, `R9-10`): prevents silently dropping a duplicate malformed hit or advancing the checkpoint past an unquarantined poison record. |
-| **Residual risk** | **Availability:** stream stalls in repeating retry/`FAILED` cycles. **Data integrity:** no silent data loss occurs on same-batch duplicates (fail-closed watermark preserves position), *however* cross-batch `ON CONFLICT (stream_id, event_id) DO NOTHING` can still suppress distinct malformed payloads sharing `event_id` across separate batches. **Replay/checkpoint:** manual intervention required to clear/quarantine the colliding upstream document before replay advances the watermark. |
-| **Mitigations & monitoring** | Checkpoint status and sanitized `last_error` are exposed via `/api/ingestion/status` (worker metrics on `:9102/metrics` track counters separately and do not expose `last_error` or checkpoint status); upstream Elasticsearch producers must supply unique document/event IDs; operator remediation follows `docs/runbooks/worker-failover-and-recovery.md`. |
-| **Proposed Phase 10 `P10.04` remediation & acceptance criteria** | 1. Add Alembic migration replacing `dead_letter_events` `UniqueConstraint("stream_id", "event_id")` with a document-scoped unique identity (e.g., `(stream_id, source_doc_id)` backed by ES `_id`, retaining raw `event_id` as an indexed attribute).<br>2. Update `quarantine_events` `ON CONFLICT` target and SQLite dialect fallback together.<br>3. Remove batch-level `seen_dead_letter_ids` stall for distinct ES `_id` documents sharing raw `_source.event_id`.<br>4. Add PostgreSQL integration tests verifying: (a) two malformed hits sharing `_source.event_id` with distinct ES `_id` both persist in `dead_letter_events`, (b) valid records on the same page persist and watermark advances, and (c) replaying the exact same ES `_id` remains idempotent. |
+### 7.1 Frozen Baseline Verification Evidence (`80853d6642023c47d529ccedcd4a2ea695a83c37`)
+- `quality` (`51334300416` / job `158589158950`): **SUCCESS** (3m40s — lint incl. `0006_dead_letter_doc_key.py`, mypy, non-superuser `zylar_migration` bootstrap, isolated ephemeral PG 16 migration/privilege suite incl. live `0006` downgrade guard, real ES+PG checkpoint regressions, full suite with zero-skip PG reconciliation, clean wheel smoke test).
+- `container-smoke` (`51334300416` / job `158591791350`): **SUCCESS** (3m48s — Compose validation, 3 locked Py 3.13 images, lockfile parity, health probes).
+- `CodeQL` (`158589466655`), `Analyze (actions)` (`158589130509`), `Analyze (python)` (`158589130885`): **SUCCESS**.
+- `CodeRabbit` (`PRR_kwDOVWuxEs8AAAABgkhLIA`, `2026-12-23T14:07:24Z`): **COMPLETED / SUCCESS** (`29/45` resolved, `16` unresolved).
+
+### 7.2 Mandatory `P10.04` Carry-Forward Items (3 Open Major — Required Before Prod / Populated-DB Upgrade)
+
+| Finding | Location | Defect Summary | Non-Prod Risk | Mandatory Acceptance Criteria (`P10.04`) |
+| :--- | :--- | :--- | :---: | :--- |
+| **Legacy doc identity collision** | `alembic/versions/0006_dead_letter_doc_key.py:54` | Backfill copies historical `event_id` into `source_doc_id`, risking collision with a later distinct doc whose ES `_id` equals that value. | `LOW` *(prod: `MEDIUM`)* | Backfill legacy rows into a non-colliding `legacy:<id>` namespace while preserving `event_id` unchanged for telemetry provenance. |
+| **Populated-DB upgrade collision** | `alembic/versions/0006_dead_letter_doc_key.py:83` | Upgrade fails closed (`RuntimeError`) on legacy duplicate `(stream_id, raw_event_hash)` NULL-ID rows or whitespace variants (`'ev-1'` / `' ev-1 '`). | `LOW` *(zero silent loss; prod: `MEDIUM`)* | Disambiguate historical rows deterministically using unique `legacy:<id>` keys without deleting any row before creating `uq_dead_letter_stream_doc`. |
+| **Oversized ES `_id` overflow key** | `src/zylar/persistence/repositories.py:810` | `_id` values > 256 chars fall back to `hash:<raw_payload_hash>` instead of hashing the full `doc_id`, collapsing distinct over-length docs with identical malformed `_source`. | `LOW` | Derive overflow key from `doc_hash:<sha256(doc_id)>` so distinct over-length IDs never collide while identical IDs stay idempotent. |
+
+### 7.3 Already-Fixed Major Threads (Administrative Reconciliation Only — 3)
+
+| Thread | Evidence on `80853d6` | Follow-Up |
+| :--- | :--- | :--- |
+| `scripts/sql/init-postgres.sh:55` | Backslash-before-quote escaping fixed in `800df9c` (`test_pg_isolation_guard.py`). | Add **real `psql` backslash password round-trip test** in isolated PG CI (**`P10.07` / `P12.05`**). |
+| `src/zylar/ingestion/engine.py:418` *(Finding #19)* | Fixed via `0006_dead_letter_doc_key.py` (`91d43bb`/`dd77c21`/`80853d6`) and verified on live PG 16 (`51334300416`). | Superseded by §7.2 `P10.04` hardening items. |
+| `src/zylar/analysis/detection_rules.py:209` | Fixed via `RuleMatch.matched_event_keys` → `agents/anomaly_agent.py` (`91d43bb`). | Minor tuple-key follow-up assigned to `P11.05` (§7.4). |
+
+### 7.4 Unresolved Minor Threads Transferred to Phases 10–12 (10)
+
+| Thread | Target WP | Scope / Residual Risk (`LOW`) |
+| :--- | :---: | :--- |
+| `agents/anomaly_agent.py:108` | `P11.05` | Use tuple `("id", source, eid)` key instead of colon-delimited string during anomaly deduplication. |
+| `scripts/drills/worker_crash_drill.py:164` | `P10.07` | Parse DB URL with SQLAlchemy `make_url()` instead of `urlsplit` + `parse_qs`. |
+| `scripts/drills/worker_crash_drill.py:221` | `P10.07` | Strengthen disposable-DB verification beyond name/env guard. |
+| `scripts/demo_scenario.py:115` | `P10.07` | Isolate demo `ip_history` writes/cleanup by ownership or disposable DB. |
+| `docs/runbooks/disaster-recovery-and-backup.md:109` | `P12.06` / `P12.08` | Preserve injected role passwords through `psql` escaping and verify DR runbook end-to-end. |
+| `docs/architecture/system-architecture.md:4` | `P11.08` | Reconcile historical snapshot details with Phase 9–11 implemented architecture. |
+| `docs/remediation/progress-tracker.md:62` & `:175` | `P10.01` | Administrative tracker reconciliation (already superseded by this §7 exit record). |
+| `tests/unit/test_api_workflow_conflict.py:71` | `P11.06` | Confirm `workflow_client` teardown assertion in consolidated test suite. |
+| `tests/integration/test_postgres_migrations.py:70` | `P11.06` | Surface unexpected `docker rm` errors cleanly without masking primary setup exceptions. |
