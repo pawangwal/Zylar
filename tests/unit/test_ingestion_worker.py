@@ -1200,7 +1200,7 @@ def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mo
         lease_generation=1,
     )
 
-    # 1. Duplicate quarantine event_id across two malformed hits in the same batch
+    # 1. Distinct ES _id values sharing raw _source.event_id MUST both quarantine and NOT stall batch (0006)
     mock_es = MagicMock()
     mock_es.search.return_value = {
         "hits": {
@@ -1233,13 +1233,37 @@ def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mo
         es_client=mock_es,
         workflow_invoker=MagicMock(return_value={}),
     )
+    res_distinct = worker.poll_and_process_batch()
+    assert res_distinct.status == "SUCCESS"
+    assert res_distinct.dead_letters_count == 2
+    assert res_distinct.events_processed == 1
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_called_once()
+    mock_uow_ctx.checkpoints.advance_checkpoint.reset_mock()
+
+    # 2. Duplicate quarantine source_doc_id (identical ES _id) MUST still fail closed
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "doc-same",
+                    "_source": {"event_id": "dup-poison-a", "timestamp": "BAD_1"},
+                    "sort": [int(t1.timestamp() * 1000), "dup-poison-1"],
+                },
+                {
+                    "_id": "doc-same",
+                    "_source": {"event_id": "dup-poison-b", "timestamp": "BAD_2"},
+                    "sort": [int(t1.timestamp() * 1000), "dup-poison-2"],
+                },
+            ]
+        }
+    }
     res_dup = worker.poll_and_process_batch()
     assert res_dup.status == "TRANSIENT_FAILURE"
     assert res_dup.checkpoint_timestamp == t0
     assert res_dup.checkpoint_id == "ev-00"
     mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
 
-    # 2. Empty quarantine event_id (_id == "" and no _source.event_id)
+    # 3. Missing ES _id uses deterministic hash:<sha256> source_doc_id fallback without stalling
     mock_es.search.return_value = {
         "hits": {
             "hits": [
@@ -1251,9 +1275,11 @@ def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mo
             ]
         }
     }
-    res_empty = worker.poll_and_process_batch()
-    assert res_empty.status == "TRANSIENT_FAILURE"
-    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    res_hash = worker.poll_and_process_batch()
+    assert res_hash.status == "QUARANTINED"
+    assert res_hash.dead_letters_count == 1
+    q_entries = mock_uow_ctx.checkpoints.quarantine_events.call_args.args[1]
+    assert q_entries[0]["source_doc_id"].startswith("hash:")
 
 
 def test_authentic_sort_cursor_and_fallback_contract_matrix():

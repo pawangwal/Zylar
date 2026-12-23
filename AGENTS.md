@@ -46,7 +46,7 @@ This file defines repository-level engineering rules for AI coding agents and hu
 - Run relevant tests alongside every implementation package (not only at the end of a phase). Use real PostgreSQL for locking, privilege, migration, and concurrency invariants.
 - **Exact reporting:** Record exact commands executed, exit codes, passed/failed/skipped counts, skip reasons, commit SHA, and working-tree provenance (`[WT]` vs `[HEAD]`). Distinguish `Source-confirmed`, `Runtime-confirmed`, `Probable`, and `Unverified`. Never claim unexecuted or skipped checks passed.
 - **Baseline verification commands (run only when authorized for the active phase):**
-  - `ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py` *(matches current CI scope in `.github/workflows/ci.yml`)*
+  - `ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py alembic/versions/0006_dead_letter_doc_key.py` *(matches current CI scope in `.github/workflows/ci.yml`)*
   - `mypy src/zylar` *(current CI scope)*
   - `alembic history` *(read-only)* / `alembic current` *(reachable DB)* / `alembic upgrade head` *(state-mutating; authorized disposable/target DB only)*
   - `pytest` *(PG tests currently skip if unreachable — fix fail-closed in P9.09)*

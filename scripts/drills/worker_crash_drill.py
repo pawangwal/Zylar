@@ -15,7 +15,7 @@ Validates process-boundary crash resilience and optimistic lease fencing:
   10. Cleans up all drill artifacts.
 
 Usage:
-  python scripts/drills/worker_crash_drill.py [--db-url URL] [--lease-seconds 3] [--dry-run]
+  ZYLAR_DRILL_DATABASE_URL="postgresql+psycopg://..." python scripts/drills/worker_crash_drill.py [--lease-seconds 3] [--dry-run]
 """
 
 from __future__ import annotations
@@ -161,6 +161,12 @@ def _validate_disposable_drill_target(target_url: str, *, explicit_db_url: bool)
             "and avoid shared operational databases."
         )
     parsed = urllib.parse.urlsplit(target_url)
+    query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    for override_key in ("dbname", "database"):
+        if override_key in {k.lower() for k in query_params}:
+            raise RuntimeError(
+                f"Live worker crash drill refuses database URL containing query parameter override '{override_key}'."
+            )
     db_name = (parsed.path or "").lstrip("/").strip().lower()
     if db_name in ("", "zylar_db", "postgres") and os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DRILL", "").strip() != "1":
         raise RuntimeError(

@@ -30,13 +30,29 @@ def detect_anomalies_node(state: AgentState) -> dict[str, Any]:
     # 1. Evaluate deterministic detection rules
     detection = evaluate_detection_rules(events)
 
-    # 2. Extract rule-matched event IDs
-    rule_matched_ids: set[str] = set()
+    # 2. Extract producer-scoped (source, event_id) keys with bare-ID fallback
+    rule_matched_keys: set[tuple[str, str]] = set()
+    rule_matched_bare_ids: set[str] = set()
     for rm in detection.rule_matches:
-        rule_matched_ids.update(rm.matched_event_ids)
+        if rm.matched_event_keys:
+            rule_matched_keys.update(rm.matched_event_keys)
+        else:
+            rule_matched_bare_ids.update(rm.matched_event_ids)
 
     rule_matched_events = [
-        e for e in events if isinstance(e, dict) and str(e.get("event_id")) in rule_matched_ids
+        e
+        for e in events
+        if isinstance(e, dict)
+        and (
+            (
+                (str(e.get("source") or "").strip(), str(e.get("event_id")).strip())
+                in rule_matched_keys
+            )
+            or (
+                e.get("event_id") is not None
+                and str(e.get("event_id")).strip() in rule_matched_bare_ids
+            )
+        )
     ]
 
     # 3. Statistical Anomaly Detection (Isolation Forest)
@@ -88,7 +104,8 @@ def detect_anomalies_node(state: AgentState) -> dict[str, Any]:
     def _event_key(e: dict[str, Any]) -> str:
         eid = e.get("event_id") or e.get("_id") or e.get("doc_id")
         if eid:
-            return f"id:{eid}"
+            source = str(e.get("source") or "").strip()
+            return f"id:{source}:{eid}"
         return f"repr:{sorted((k, str(v)) for k, v in e.items())}"
 
     # Rule-matched events have priority as confirmed deterministic evidence

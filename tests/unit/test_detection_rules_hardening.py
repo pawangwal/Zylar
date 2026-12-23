@@ -281,3 +281,25 @@ def test_canonical_username_case_preserved_in_grouping():
     ]
     res = evaluate_detection_rules(auth_events)
     assert not any(rm.rule_id == "RULE_BRUTE_FORCE_AUTH" for rm in res.rule_matches)
+
+
+def test_producer_scoped_identity_preserved_in_anomaly_consumer():
+    """Five distinct sources sharing event_id='1' must all remain in detect_anomalies_node output."""
+    from agents.anomaly_agent import detect_anomalies_node
+
+    now = datetime.now(UTC)
+    events = [
+        {
+            "source": f"producer-{i}",
+            "event_id": "1",
+            "source_ip": "198.51.100.88",
+            "user": f"user_{i}",
+            "event_type": "authentication",
+            "status": "failed",
+            "timestamp": (now + timedelta(seconds=i)).isoformat(),
+        }
+        for i in range(5)
+    ]
+    out = detect_anomalies_node({"parsed_events": events})  # type: ignore[arg-type]
+    assert len(out["anomalies"]) == 5
+    assert {e["source"] for e in out["anomalies"]} == {f"producer-{i}" for i in range(5)}

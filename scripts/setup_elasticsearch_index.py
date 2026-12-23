@@ -94,7 +94,7 @@ class ElasticsearchInitSettings(BaseSettings):
     request_timeout_seconds: PositiveInt = 10
     elasticsearch_url: AnyHttpUrl = cast(AnyHttpUrl, "http://127.0.0.1:9200")
     elasticsearch_index: str = Field(default="zylar-logs", min_length=1, max_length=255)
-    elasticsearch_username: str | None = None
+    elasticsearch_username: str | None = Field(default=None, max_length=128)
     elasticsearch_password: SecretStr | None = None
     elasticsearch_api_key: SecretStr | None = None
     elasticsearch_verify_certs: bool = True
@@ -163,6 +163,18 @@ class ElasticsearchInitSettings(BaseSettings):
                 raise ValueError(
                     f"In {env_name}, Elasticsearch authentication is required."
                 )
+            if self.elasticsearch_password:
+                if not self.elasticsearch_username or not self.elasticsearch_username.strip():
+                    raise ValueError(
+                        f"In {env_name}, ZYLAR_ELASTICSEARCH_USERNAME must be explicitly set "
+                        "when using password authentication."
+                    )
+            if self.elasticsearch_api_key:
+                api_key_val = self.elasticsearch_api_key.get_secret_value().strip()
+                if len(api_key_val) < 8:
+                    raise ValueError(
+                        f"In {env_name}, ZYLAR_ELASTICSEARCH_API_KEY must be at least 8 characters long."
+                    )
         return self
 
 

@@ -800,9 +800,19 @@ class CheckpointRepository:
                     json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")
                 ).hexdigest()
 
+            raw_source_doc_id = item.get("source_doc_id") or item.get("doc_id") or item.get("event_id")
+            source_doc_id = (
+                str(raw_source_doc_id).strip()
+                if raw_source_doc_id is not None and str(raw_source_doc_id).strip()
+                else f"hash:{raw_hash}"
+            )
+            if len(source_doc_id) > 256:
+                source_doc_id = f"hash:{raw_hash}"
+
             records_to_insert.append(
                 {
                     "stream_id": stream_id,
+                    "source_doc_id": source_doc_id,
                     "event_id": item.get("event_id"),
                     "raw_event_hash": raw_hash,
                     "raw_payload": payload_dict,
@@ -827,7 +837,7 @@ class CheckpointRepository:
             stmt = (
                 pg_insert(DeadLetterEventModel)
                 .values(records_to_insert)
-                .on_conflict_do_nothing(index_elements=["stream_id", "event_id"])
+                .on_conflict_do_nothing(index_elements=["stream_id", "source_doc_id"])
                 .returning(DeadLetterEventModel.id)
             )
             inserted_ids = self._session.execute(stmt).scalars().all()
@@ -838,19 +848,18 @@ class CheckpointRepository:
         inserted_count = 0
         seen_in_batch: set[str] = set()
         for r in records_to_insert:
-            evt_id = r.get("event_id")
-            if evt_id is not None:
-                if evt_id in seen_in_batch:
-                    continue
-                seen_in_batch.add(evt_id)
-                exists = self._session.execute(
-                    select(DeadLetterEventModel).where(
-                        DeadLetterEventModel.stream_id == stream_id,
-                        DeadLetterEventModel.event_id == evt_id,
-                    )
-                ).scalar_one_or_none()
-                if exists is not None:
-                    continue
+            src_doc_id = r["source_doc_id"]
+            if src_doc_id in seen_in_batch:
+                continue
+            seen_in_batch.add(src_doc_id)
+            exists = self._session.execute(
+                select(DeadLetterEventModel).where(
+                    DeadLetterEventModel.stream_id == stream_id,
+                    DeadLetterEventModel.source_doc_id == src_doc_id,
+                )
+            ).scalar_one_or_none()
+            if exists is not None:
+                continue
 
             record = DeadLetterEventModel(**r)
             self._session.add(record)

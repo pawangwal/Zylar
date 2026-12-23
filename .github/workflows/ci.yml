@@ -75,7 +75,7 @@ jobs:
           uv lock --check --python 3.13
           uv pip check --python .venv/bin/python
       - name: Lint
-        run: .venv/bin/ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py
+        run: .venv/bin/ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py alembic/versions/0006_dead_letter_doc_key.py
       - name: Type check application package
         run: .venv/bin/mypy src/zylar
       - name: Verify complete mandatory PostgreSQL test inventory collection

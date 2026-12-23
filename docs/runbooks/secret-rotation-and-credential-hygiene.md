@@ -87,10 +87,10 @@ Changing a role password while `api` and `worker` are still configured with the 
      --data-binary "@${ES_NEW_PW_FILE}"
    ```
    *(For local HTTP dev only, replace URL with `http://127.0.0.1:9200` and omit `--cacert`. Never use `-k` in production.)*
-3. Update `ZYLAR_ELASTICSEARCH_PASSWORD` (and any API key / `kibana_system` secret — note `ZYL-SUP-024`) in the secrets manager / environment.
-4. Recreate `api` and `worker` (`docker compose up -d --force-recreate --no-deps api worker`). If the `sim` profile was running, also recreate `simulator` with the new credential (`docker compose --profile sim up -d --force-recreate --no-deps simulator`).
+3. Update `ZYLAR_ELASTICSEARCH_PASSWORD` and `ELASTIC_PASSWORD` (plus any API key / `kibana_system` secret — note `ZYL-SUP-024`) in the secrets manager / environment.
+4. Refresh the `elasticsearch` container so its healthcheck picks up the rotated `ELASTIC_PASSWORD` while preserving its data volume (`docker compose up -d --force-recreate --no-deps elasticsearch`), wait for `elasticsearch` to report healthy, then recreate `api` and `worker` (`docker compose up -d --force-recreate --no-deps api worker`). If the `sim` profile was running, also recreate `simulator` with the new credential (`docker compose --profile sim up -d --force-recreate --no-deps simulator`).
 5. Verify `/health/ready` reports `elasticsearch: "healthy"` and remove `${ES_NEW_PW_FILE}`.
-6. **Rollback:** Prepare a protected curl config file containing the **new** password (or a separate authorized credential — the old `${ES_CURL_CONFIG_FILE}` is invalid after step 2), revert the Elasticsearch user password via API, revert env config, and recreate `api`/`worker` (plus `simulator` if active).
+6. **Rollback:** Prepare a protected curl config file containing the **new** password (or a separate authorized credential — the old `${ES_CURL_CONFIG_FILE}` is invalid after step 2), revert the Elasticsearch user password via API, revert `ZYLAR_ELASTICSEARCH_PASSWORD` and `ELASTIC_PASSWORD`, refresh `elasticsearch` (preserving its data volume), and recreate `api`/`worker` (plus `simulator` if active).
 
 ---
 

@@ -37,6 +37,7 @@ class RuleMatch(BaseModel):
     rule_name: str
     confidence: float
     matched_event_ids: tuple[str, ...] = Field(default_factory=tuple)
+    matched_event_keys: tuple[tuple[str, str], ...] = Field(default_factory=tuple)
     indicators: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -259,12 +260,18 @@ def evaluate_detection_rules(
 
     if rw_indicator_events:
         matched_ids = [str(e["event_id"]) for e in rw_indicator_events if e.get("event_id")]
+        matched_keys = [
+            (str(e.get("source") or "").strip(), str(e["event_id"]).strip())
+            for e in rw_indicator_events
+            if e.get("event_id")
+        ]
         rule_matches.append(
             RuleMatch(
                 rule_id="RULE_RANSOMWARE_INDICATOR",
                 rule_name="Ransomware File Extension/Keyword Indicator",
                 confidence=0.90,
                 matched_event_ids=tuple(matched_ids),
+                matched_event_keys=tuple(matched_keys),
                 indicators={"count": len(rw_indicator_events)},
             )
         )
@@ -300,12 +307,18 @@ def evaluate_detection_rules(
         matched_window = _find_windowed_events(attempts, window_seconds=window_seconds, min_count=20)
         if matched_window:
             matched_ids = [str(e["event_id"]) for e in matched_window if e.get("event_id")]
+            matched_keys = [
+                (str(e.get("source") or "").strip(), str(e["event_id"]).strip())
+                for e in matched_window
+                if e.get("event_id")
+            ]
             rule_matches.append(
                 RuleMatch(
                     rule_id="RULE_RANSOMWARE_MASS_ENCRYPTION",
                     rule_name="Mass File Encryption Attack",
                     confidence=0.98,
                     matched_event_ids=tuple(matched_ids),
+                    matched_event_keys=tuple(matched_keys),
                     indicators={
                         "source_ip": ip,
                         "user": user,
@@ -346,12 +359,18 @@ def evaluate_detection_rules(
         matched_window = _find_windowed_events(attempts, window_seconds=window_seconds, min_count=5)
         if matched_window:
             matched_ids = [str(e["event_id"]) for e in matched_window if e.get("event_id")]
+            matched_keys = [
+                (str(e.get("source") or "").strip(), str(e["event_id"]).strip())
+                for e in matched_window
+                if e.get("event_id")
+            ]
             rule_matches.append(
                 RuleMatch(
                     rule_id="RULE_BRUTE_FORCE_AUTH",
                     rule_name="Repeated Failed Authentication Attempts",
                     confidence=0.85,
                     matched_event_ids=tuple(matched_ids),
+                    matched_event_keys=tuple(matched_keys),
                     indicators={
                         "source_ip": ip,
                         "user": user,
@@ -367,12 +386,18 @@ def evaluate_detection_rules(
         if spray_match:
             unique_users, matched_slice = spray_match
             matched_ids = [str(e["event_id"]) for e in matched_slice if e.get("event_id")]
+            matched_keys = [
+                (str(e.get("source") or "").strip(), str(e["event_id"]).strip())
+                for e in matched_slice
+                if e.get("event_id")
+            ]
             rule_matches.append(
                 RuleMatch(
                     rule_id="RULE_PASSWORD_SPRAY",
                     rule_name="Multi-Account Password Spraying",
                     confidence=0.85,
                     matched_event_ids=tuple(matched_ids),
+                    matched_event_keys=tuple(matched_keys),
                     indicators={
                         "source_ip": ip,
                         "unique_users_count": len(unique_users),
@@ -397,12 +422,18 @@ def evaluate_detection_rules(
         if scan_match:
             unique_ports, matched_slice = scan_match
             matched_ids = [str(e["event_id"]) for e in matched_slice if e.get("event_id")]
+            matched_keys = [
+                (str(e.get("source") or "").strip(), str(e["event_id"]).strip())
+                for e in matched_slice
+                if e.get("event_id")
+            ]
             rule_matches.append(
                 RuleMatch(
                     rule_id="RULE_PORT_SCAN_REJECT",
                     rule_name="Multi-Port Connection Probing",
                     confidence=0.80,
                     matched_event_ids=tuple(matched_ids),
+                    matched_event_keys=tuple(matched_keys),
                     indicators={
                         "source_ip": ip,
                         "unique_ports_count": len(unique_ports),

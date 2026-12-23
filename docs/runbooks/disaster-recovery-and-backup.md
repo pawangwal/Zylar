@@ -95,8 +95,21 @@ pg_restore --list "${BACKUP_FILE}" > /dev/null
 
 # 2. Provision required least-privilege roles on a fresh isolated PostgreSQL instance
 #    (before creating the restore database owned by zylar_migration).
-psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres \
-  -f scripts/sql/00_init_roles.sql
+#    Feed escaped psql \set password variables via stdin so passwords never appear in CLI argv.
+: "${ZYLAR_MIGRATION_DB_PASSWORD:?Set ZYLAR_MIGRATION_DB_PASSWORD via secret injection}"
+: "${ZYLAR_APP_DB_PASSWORD:?Set ZYLAR_APP_DB_PASSWORD via secret injection}"
+: "${ZYLAR_READ_DB_PASSWORD:?Set ZYLAR_READ_DB_PASSWORD via secret injection}"
+sql_escape() {
+  local raw="$1"
+  raw="${raw//\\/\\\\}"
+  printf '%s' "${raw//\'/\'\'}"
+}
+{
+  printf "\\set migration_password '%s'\n" "$(sql_escape "${ZYLAR_MIGRATION_DB_PASSWORD}")"
+  printf "\\set app_password '%s'\n" "$(sql_escape "${ZYLAR_APP_DB_PASSWORD}")"
+  printf "\\set read_password '%s'\n" "$(sql_escape "${ZYLAR_READ_DB_PASSWORD}")"
+  cat scripts/sql/00_init_roles.sql
+} | psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres
 
 # 3. Fail if target database ALREADY exists (no DROP DATABASE in default restore path!)
 psql -v ON_ERROR_STOP=1 -h "${TARGET_PGHOST}" -p "${TARGET_PGPORT}" -U postgres -d postgres \

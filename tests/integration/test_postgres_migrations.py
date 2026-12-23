@@ -509,24 +509,38 @@ def test_alembic_migration_lifecycle(disposable_test_db):
                 text(
                     """
                     INSERT INTO dead_letter_events (
-                        stream_id, event_id, raw_event_hash, error_reason, status
+                        stream_id, source_doc_id, event_id, raw_event_hash, error_reason, status
                     ) VALUES (
-                        'stream-dlq-1', 'evt-poison-1', '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'malformed', 'QUARANTINED'
+                        'stream-dlq-1', 'doc-poison-1', 'evt-poison-1', '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'malformed', 'QUARANTINED'
                     )
                     """
                 )
             )
 
-        # Unique constraint test: duplicate (stream_id, event_id) on dead_letter_events (uq_dead_letter_stream_event)
+        # Distinct source_doc_id sharing raw event_id MUST succeed (Finding #19 / 0006)
+        with conn.begin():
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO dead_letter_events (
+                        stream_id, source_doc_id, event_id, raw_event_hash, error_reason, status
+                    ) VALUES (
+                        'stream-dlq-1', 'doc-poison-2', 'evt-poison-1', 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210', 'distinct doc same event_id', 'QUARANTINED'
+                    )
+                    """
+                )
+            )
+
+        # Unique constraint test: duplicate (stream_id, source_doc_id) on dead_letter_events (uq_dead_letter_stream_doc)
         with pytest.raises((IntegrityError, DBAPIError)):
             with conn.begin():
                 conn.execute(
                     text(
                         """
                         INSERT INTO dead_letter_events (
-                            stream_id, event_id, raw_event_hash, error_reason, status
+                            stream_id, source_doc_id, event_id, raw_event_hash, error_reason, status
                         ) VALUES (
-                            'stream-dlq-1', 'evt-poison-1', 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789', 'duplicate poison', 'QUARANTINED'
+                            'stream-dlq-1', 'doc-poison-1', 'evt-poison-other', 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789', 'duplicate doc_id', 'QUARANTINED'
                         )
                         """
                     )

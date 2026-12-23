@@ -97,10 +97,17 @@ def run_demo_lifecycle(
     event_ids = [f"demo-ev-{demo_run_id}-{i}" for i in range(5)]
     ev_params = {f"e{i}": eid for i, eid in enumerate(event_ids)}
     ev_placeholders = ", ".join(f":e{i}" for i in range(len(event_ids)))
-    parsed_db = urllib.parse.urlsplit(str(settings.database_url))
+    raw_db_url = str(settings.database_url)
+    parsed_db = urllib.parse.urlsplit(raw_db_url)
+    query_params = urllib.parse.parse_qs(parsed_db.query, keep_blank_values=True)
+    for override_key in ("dbname", "database"):
+        if override_key in {k.lower() for k in query_params}:
+            raise RuntimeError(
+                f"Live demo refuses database URL containing query parameter override '{override_key}'."
+            )
     db_name = (parsed_db.path or "").lstrip("/").strip().lower()
     is_disposable_demo = (
-        str(settings.database_url).startswith("sqlite")
+        raw_db_url.startswith("sqlite")
         or os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DEMO", "").strip() == "1"
     )
     if db_name in ("zylar_db", "postgres") and not is_disposable_demo:

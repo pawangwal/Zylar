@@ -7,6 +7,8 @@ and atomic single-transaction persistence in PostgreSQL.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import time
@@ -390,9 +392,15 @@ class CheckpointedIngestionWorker:
             poison_entry: dict[str, Any] | None = None
             parsed_ts: datetime | None = None
             if not isinstance(src, dict):
+                poison_payload = {"raw": str(src)}
+                poison_hash = hashlib.sha256(
+                    json.dumps(poison_payload, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
                 poison_entry = {
-                    "event_id": doc_id,
-                    "raw_payload": {"raw": str(src)},
+                    "source_doc_id": doc_id.strip() or f"hash:{poison_hash}",
+                    "event_id": doc_id or None,
+                    "raw_event_hash": poison_hash,
+                    "raw_payload": poison_payload,
                     "error_reason": "INVALID_EVENT_FORMAT",
                     "error_details": f"Expected dict for _source, got {type(src).__name__}",
                 }
@@ -400,30 +408,36 @@ class CheckpointedIngestionWorker:
                 try:
                     parsed_ts = parse_event_timestamp(src.get("timestamp"), event_id=event_id)
                 except Exception as exc:
+                    poison_hash = hashlib.sha256(
+                        json.dumps(src, sort_keys=True, default=str).encode("utf-8")
+                    ).hexdigest()
                     poison_entry = {
-                        "event_id": event_id,
+                        "source_doc_id": doc_id.strip() or f"hash:{poison_hash}",
+                        "event_id": event_id or None,
+                        "raw_event_hash": poison_hash,
                         "raw_payload": src,
                         "error_reason": "MALFORMED_TIMESTAMP",
                         "error_details": str(exc),
                     }
 
             if poison_entry is not None:
+                dl_doc_id = str(poison_entry.get("source_doc_id") or "").strip()
                 dl_event_id = str(poison_entry.get("event_id") or "").strip()
-                if not dl_event_id:
+                if not dl_doc_id:
                     unverifiable_malformed_reasons.append(
-                        "malformed hit lacks a non-empty quarantine event_id"
+                        "malformed hit lacks a non-empty quarantine source_doc_id"
                     )
-                elif dl_event_id in seen_dead_letter_ids:
+                elif dl_doc_id in seen_dead_letter_ids:
                     unverifiable_malformed_reasons.append(
-                        f"duplicate quarantine event_id '{dl_event_id}' in batch"
+                        f"duplicate quarantine source_doc_id '{dl_doc_id}' in batch"
                     )
                 else:
-                    seen_dead_letter_ids.add(dl_event_id)
+                    seen_dead_letter_ids.add(dl_doc_id)
 
-                authentic = _extract_authentic_sort_cursor(hit, event_id=dl_event_id)
+                authentic = _extract_authentic_sort_cursor(hit, event_id=dl_event_id or dl_doc_id)
                 if authentic is None:
                     unverifiable_malformed_reasons.append(
-                        f"malformed hit '{dl_event_id or doc_id}' lacks authentic ES (sort_ts, sort_id)"
+                        f"malformed hit '{dl_doc_id}' lacks authentic ES (sort_ts, sort_id)"
                     )
                 else:
                     sort_ts, es_sort_id = authentic
