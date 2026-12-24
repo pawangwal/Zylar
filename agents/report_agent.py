@@ -6,17 +6,21 @@ import json
 import logging
 import os
 import re
+import stat
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fpdf import FPDF, XPos, YPos
+from sqlalchemy import select
 
 from agents.state import AgentState
 from zylar.analysis.risk_scoring import parse_valid_port
+from zylar.core.llm_resilience import sanitize_untrusted_telemetry_text
 from zylar.core.settings import get_settings
 from zylar.domain.events import compute_incident_idempotency_key, compute_raw_event_hash
 from zylar.persistence.dtos import EventRefData, IncidentCreate
+from zylar.persistence.models import ReportArtifactModel
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-ReportAgent")
@@ -27,6 +31,47 @@ REPORTS_DIR: Path | None = None
 
 _SAFE_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _ALLOWED_REPORT_EXTS = frozenset({"json", "pdf"})
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+ARTIFACT_SCHEMA_VERSION = 1
+MAX_PDF_TEXT_CHARS = 4000
+_VENDORED_FONT_PATH = (
+    Path(__file__).resolve().parents[1] / "src" / "zylar" / "assets" / "fonts" / "DejaVuSans.ttf"
+)
+_SYSTEM_DEJAVU_FONT_PATH = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Checks for POSIX symlinks and Windows NTFS reparse points without following."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(file_attrs & reparse_flag)
+
+
+def _fsync_directory_best_effort(directory: Path) -> None:
+    """Calls `fsync` on the directory FD on POSIX (explicit no-op on Windows)."""
+    if os.name != "posix":
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(str(directory), dir_flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def get_reports_dir() -> Path:
@@ -44,13 +89,15 @@ def resolve_safe_report_path(
     """Validates report identifier and resolves a contained, non-symlink path under base_dir."""
     if not isinstance(report_id, str) or not _SAFE_REPORT_ID_RE.fullmatch(report_id):
         raise ValueError("Invalid report identifier; must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$.")
+    if report_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("Invalid report identifier; reserved device name is forbidden.")
     ext = extension.strip().lower().lstrip(".")
     if ext not in _ALLOWED_REPORT_EXTS:
         raise ValueError(f"Unsupported report extension '{extension}'.")
 
     root = (base_dir if base_dir is not None else get_reports_dir()).resolve()
     candidate = root / f"{report_id}.{ext}"
-    if candidate.is_symlink():
+    if _is_reparse_or_symlink(candidate):
         raise ValueError("Refusing to access symlink report target.")
     resolved = candidate.resolve(strict=False)
     try:
@@ -60,15 +107,235 @@ def resolve_safe_report_path(
     return resolved
 
 
+def resolve_immutable_artifact_path(
+    incident_id: str,
+    content_version: int,
+    content_sha256: str,
+    extension: str,
+    base_dir: Path | None = None,
+) -> tuple[Path, str]:
+    """Resolves an immutable digest-addressed artifact path `<id>/v<N>.<sha[:12]>.<ext>`."""
+    if not isinstance(incident_id, str) or not _SAFE_REPORT_ID_RE.fullmatch(incident_id):
+        raise ValueError("Invalid report identifier.")
+    if incident_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("Invalid report identifier; reserved device name is forbidden.")
+    if content_version < 1:
+        raise ValueError("content_version must be >= 1.")
+    ext = extension.strip().lower().lstrip(".")
+    if ext not in _ALLOWED_REPORT_EXTS:
+        raise ValueError(f"Unsupported report extension '{extension}'.")
+    digest = content_sha256.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("content_sha256 must be a 64-character lowercase hex SHA-256 digest.")
+
+    root = (base_dir if base_dir is not None else get_reports_dir()).resolve()
+    relpath = f"{incident_id}/v{content_version}.{digest[:12]}.{ext}"
+    inc_dir = root / incident_id
+    if _is_reparse_or_symlink(inc_dir):
+        raise ValueError("Refusing to access symlink incident report directory.")
+    target = inc_dir / f"v{content_version}.{digest[:12]}.{ext}"
+    if _is_reparse_or_symlink(target):
+        raise ValueError("Refusing to access symlink report target.")
+    resolved = target.resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("Artifact target escapes REPORTS_DIR containment boundary.") from exc
+    return resolved, relpath
+
+
 def _write_bytes_safely(target: Path, data: bytes) -> None:
-    """Writes report bytes without following a final symlink when supported by the OS."""
+    """Atomically writes bytes via unique same-directory temp file, fsync, os.replace, and dir fsync."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    if target.is_symlink():
-        raise ValueError("Refusing to overwrite symlink report target.")
-    fd = os.open(str(target), flags, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
+    if _is_reparse_or_symlink(target.parent) or _is_reparse_or_symlink(target):
+        raise ValueError("Refusing to overwrite symlink/reparse report target.")
+
+    tmp_name = f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    tmp_path = target.parent / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        _fsync_directory_best_effort(target.parent)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_unicode_font() -> Path | None:
+    """Resolves a trusted Unicode TTF font with optional SHA-256 verification."""
+    env_font = os.environ.get("ZYLAR_PDF_FONT_PATH", "").strip()
+    env_sha = os.environ.get("ZYLAR_PDF_FONT_SHA256", "").strip().lower()
+    if env_font:
+        fp = Path(env_font)
+        if not fp.is_file():
+            raise ValueError("Configured ZYLAR_PDF_FONT_PATH does not exist.")
+        if env_sha:
+            actual = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
+            if actual != env_sha:
+                raise ValueError("Configured ZYLAR_PDF_FONT_PATH failed SHA-256 verification.")
+        return fp
+
+    for candidate in (_VENDORED_FONT_PATH, _SYSTEM_DEJAVU_FONT_PATH):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _is_latin1_safe(text: str) -> bool:
+    try:
+        text.encode("latin-1")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def render_incident_pdf_bytes(
+    report_content: dict[str, Any],
+    mitigation_plan: list[str] | None = None,
+) -> bytes:
+    """Renders incident report PDF with multi_cell wrapping, control stripping, and Unicode safety.
+
+    Raises `UnicodeEncodeError` if non-Latin-1 characters are present and no trusted
+    Unicode TTF font is installed (never silently transliterates/corrupts Unicode).
+    """
+    authoritative_id = sanitize_untrusted_telemetry_text(
+        report_content.get("incident_id", "UNKNOWN"), 64
+    )
+    timestamp_str = sanitize_untrusted_telemetry_text(report_content.get("timestamp", ""), 64)
+    attack_classification = sanitize_untrusted_telemetry_text(
+        report_content.get("attack_classification", ""), 128
+    )
+    risk_score = report_content.get("risk_score", 0)
+    risk_category = sanitize_untrusted_telemetry_text(report_content.get("risk_category", ""), 64)
+    steps = [
+        sanitize_untrusted_telemetry_text(s, MAX_PDF_TEXT_CHARS)
+        for s in (mitigation_plan or report_content.get("mitigation_plan") or [])
+    ]
+
+    all_text = "\n".join(
+        [authoritative_id, timestamp_str, attack_classification, str(risk_score), risk_category, *steps]
+    )
+    font_path = _resolve_unicode_font()
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    if font_path is not None:
+        pdf.add_font("ZylarUnicode", "", str(font_path))
+        pdf.set_font("ZylarUnicode", size=11)
+    else:
+        if not _is_latin1_safe(all_text):
+            raise UnicodeEncodeError(
+                "latin-1",
+                all_text,
+                0,
+                1,
+                "UNICODE_FONT_UNAVAILABLE: non-Latin-1 content requires a Unicode TTF font.",
+            )
+        pdf.set_font("helvetica", size=11)
+
+    pdf.cell(0, 10, text="ZYLAR INCIDENT REPORT", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C")
+    for line in (
+        f"Incident ID: {authoritative_id}",
+        f"Time: {timestamp_str}",
+        f"Classification: {attack_classification}",
+        f"Risk: {risk_score} ({risk_category})",
+        "Mitigation Plan:",
+    ):
+        pdf.multi_cell(0, 7, text=line, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    for step in steps:
+        pdf.multi_cell(0, 7, text=f"- {step}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+    return bytes(pdf.output())
+
+
+def publish_report_artifact_atomic(
+    *,
+    incident_id: str,
+    fmt: str,
+    data: bytes,
+    content_version: int = 1,
+    session_factory: Any | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Publishes an immutable digest-addressed artifact and updates its DB pointer via CAS.
+
+    Guarantees:
+    - Rejected/stale writers (`version < current_version`) never overwrite a published file.
+    - Same-version identical SHA-256 is an idempotent no-op.
+    - Same-version differing SHA-256 is rejected with status `CONFLICT`.
+    - JSON and PDF states are tracked independently.
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    target, relpath = resolve_immutable_artifact_path(
+        incident_id=incident_id,
+        content_version=content_version,
+        content_sha256=digest,
+        extension=fmt,
+        base_dir=base_dir,
+    )
+    if target.exists():
+        existing_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        if existing_digest != digest:
+            raise ValueError("Immutable artifact prefix collision detected.")
+    else:
+        _write_bytes_safely(target, data)
+
+    if session_factory is None:
+        return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+
+    with session_factory() as session:
+        row = session.execute(
+            select(ReportArtifactModel)
+            .where(
+                ReportArtifactModel.incident_id == incident_id,
+                ReportArtifactModel.format == fmt,
+            )
+            .with_for_update()
+        ).scalar_one_or_none()
+        if row is None:
+            row = ReportArtifactModel(
+                incident_id=incident_id,
+                format=fmt,
+                status="AVAILABLE",
+                current_version=content_version,
+                artifact_relpath=relpath,
+                content_sha256=digest,
+                artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
+                error_code=None,
+            )
+            session.add(row)
+            session.commit()
+            return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+
+        if content_version < int(row.current_version):
+            session.rollback()
+            return {"status": "STALE_REJECTED", "relpath": row.artifact_relpath, "version": row.current_version}
+
+        if content_version == int(row.current_version):
+            if row.content_sha256 == digest:
+                session.rollback()
+                return {"status": "IDEMPOTENT_NOOP", "relpath": row.artifact_relpath, "sha256": digest, "version": content_version}
+            session.rollback()
+            return {"status": "CONFLICT", "relpath": row.artifact_relpath, "sha256": row.content_sha256, "version": row.current_version}
+
+        row.status = "AVAILABLE"
+        row.current_version = content_version
+        row.artifact_relpath = relpath
+        row.content_sha256 = digest
+        row.artifact_schema_version = ARTIFACT_SCHEMA_VERSION
+        row.error_code = None
+        session.commit()
+        return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
 
 
 def log_incident(incident_data: dict[str, Any]) -> None:
@@ -223,76 +490,112 @@ def compute_canonical_batch_fingerprint(anomalies: list[dict[str, Any]] | None) 
     return hashlib.sha256("||".join(signatures).encode("utf-8")).hexdigest()
 
 
-def save_report_artifacts(
-    report_content: dict[str, Any], mitigation_plan: list[str] | None = None
+def _record_artifact_failure_if_absent(
+    session_factory: Any,
+    incident_id: str,
+    fmt: str,
+    error_code: str,
 ) -> None:
-    """Saves JSON and PDF report artifacts to REPORTS_DIR without database coupling."""
-    authoritative_id = report_content.get("incident_id", "UNKNOWN")
-    timestamp_str = str(report_content.get("timestamp", ""))
-    attack_classification = str(report_content.get("attack_classification", ""))
-    risk_score = report_content.get("risk_score", 0)
-    risk_category = str(report_content.get("risk_category", ""))
-    steps = mitigation_plan or report_content.get("mitigation_plan") or []
-
-    # 1. Save JSON report artifact (strict ID allowlist + containment + no symlink follow)
+    """Records a FAILED artifact row only if no row exists (never clobbers AVAILABLE)."""
     try:
-        json_path = resolve_safe_report_path(str(authoritative_id), "json")
-        _write_bytes_safely(json_path, json.dumps(report_content, indent=4).encode("utf-8"))
+        with session_factory() as session:
+            row = session.execute(
+                select(ReportArtifactModel)
+                .where(
+                    ReportArtifactModel.incident_id == incident_id,
+                    ReportArtifactModel.format == fmt,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if row is None:
+                session.add(
+                    ReportArtifactModel(
+                        incident_id=incident_id,
+                        format=fmt,
+                        status="FAILED",
+                        current_version=0,
+                        error_code=error_code[:64],
+                    )
+                )
+                session.commit()
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist artifact failure status for %s/%s (%s).",
+            incident_id,
+            fmt,
+            type(exc).__name__,
+        )
+
+
+def save_report_artifacts(
+    report_content: dict[str, Any],
+    mitigation_plan: list[str] | None = None,
+    *,
+    content_version: int = 1,
+    session_factory: Any | None = None,
+) -> dict[str, str]:
+    """Saves JSON and PDF report artifacts atomically without database failure coupling."""
+    authoritative_id = str(report_content.get("incident_id", "UNKNOWN"))
+    statuses: dict[str, str] = {"json": "FAILED", "pdf": "FAILED"}
+
+    # 1. Save JSON report artifact (atomic temp + fsync + replace; immutable versioned if session_factory given)
+    try:
+        json_bytes = json.dumps(report_content, indent=4, ensure_ascii=False).encode("utf-8")
+        if session_factory is not None:
+            res_j = publish_report_artifact_atomic(
+                incident_id=authoritative_id,
+                fmt="json",
+                data=json_bytes,
+                content_version=content_version,
+                session_factory=session_factory,
+            )
+            statuses["json"] = str(res_j["status"])
+        else:
+            json_path = resolve_safe_report_path(authoritative_id, "json")
+            _write_bytes_safely(json_path, json_bytes)
+            statuses["json"] = "AVAILABLE"
     except Exception as exc:
         logger.warning(
             "Failed to write JSON report artifact (%s).",
             type(exc).__name__,
         )
+        if session_factory is not None:
+            _record_artifact_failure_if_absent(session_factory, authoritative_id, "json", type(exc).__name__)
 
-    # 2. Save PDF report artifact (failures do not compromise database state)
+    # 2. Save PDF report artifact (independent of JSON; Unicode-safe when font present)
     try:
-        pdf_path = resolve_safe_report_path(str(authoritative_id), "pdf")
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_font("helvetica", size=12)
-
-        pdf.cell(
-            200, 10, text="ZYLAR INCIDENT REPORT", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="C"
-        )
-        pdf.cell(
-            200,
-            10,
-            text=f"Incident ID: {authoritative_id}",
-            new_x=XPos.LMARGIN,
-            new_y=YPos.NEXT,
-            align="L",
-        )
-        pdf.cell(
-            200, 10, text=f"Time: {timestamp_str}", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="L"
-        )
-        pdf.cell(
-            200,
-            10,
-            text=f"Classification: {attack_classification}",
-            new_x=XPos.LMARGIN,
-            new_y=YPos.NEXT,
-            align="L",
-        )
-        pdf.cell(
-            200,
-            10,
-            text=f"Risk: {risk_score} ({risk_category})",
-            new_x=XPos.LMARGIN,
-            new_y=YPos.NEXT,
-            align="L",
-        )
-
-        pdf.cell(200, 10, text="Mitigation Plan:", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="L")
-        for step in steps:
-            pdf.cell(200, 10, text=f"- {step}", new_x=XPos.LMARGIN, new_y=YPos.NEXT, align="L")
-
-        pdf_bytes = bytes(pdf.output())
-        _write_bytes_safely(pdf_path, pdf_bytes)
+        pdf_bytes = render_incident_pdf_bytes(report_content, mitigation_plan)
+        if session_factory is not None:
+            res_p = publish_report_artifact_atomic(
+                incident_id=authoritative_id,
+                fmt="pdf",
+                data=pdf_bytes,
+                content_version=content_version,
+                session_factory=session_factory,
+            )
+            statuses["pdf"] = str(res_p["status"])
+        else:
+            pdf_path = resolve_safe_report_path(authoritative_id, "pdf")
+            _write_bytes_safely(pdf_path, pdf_bytes)
+            statuses["pdf"] = "AVAILABLE"
+    except UnicodeEncodeError:
+        statuses["pdf"] = "FAILED:UNICODE_FONT_UNAVAILABLE"
+        logger.warning("Failed to render PDF report artifact (UNICODE_FONT_UNAVAILABLE).")
+        if session_factory is not None:
+            _record_artifact_failure_if_absent(
+                session_factory, authoritative_id, "pdf", "UNICODE_FONT_UNAVAILABLE"
+            )
     except Exception as exc:
         logger.warning(
             "Failed to render PDF report artifact (%s).",
             type(exc).__name__,
         )
+        if session_factory is not None:
+            _record_artifact_failure_if_absent(
+                session_factory, authoritative_id, "pdf", type(exc).__name__
+            )
+
+    return statuses
 
 
 def generate_report_node(state: AgentState) -> dict[str, Any]:

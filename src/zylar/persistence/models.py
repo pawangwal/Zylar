@@ -432,3 +432,43 @@ class WorkerInstanceModel(Base):
         Index("ix_worker_instances_name_heartbeat", "worker_name", "last_heartbeat_at"),
         Index("ix_worker_instances_last_heartbeat", "last_heartbeat_at"),
     )
+
+
+class ReportArtifactModel(Base):
+    """DB-controlled publication pointer for immutable versioned report artifacts (M10.7)."""
+
+    __tablename__ = "report_artifacts"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    incident_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    format: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="PENDING", server_default=text("'PENDING'")
+    )
+    current_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    artifact_relpath: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    artifact_schema_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("incident_id", "format", name="uq_report_artifacts_incident_format"),
+        CheckConstraint("format IN ('json', 'pdf')", name="chk_report_artifacts_format"),
+        CheckConstraint(
+            "status IN ('PENDING', 'AVAILABLE', 'FAILED')",
+            name="chk_report_artifacts_status",
+        ),
+        CheckConstraint("current_version >= 0", name="chk_report_artifacts_version_nonneg"),
+        CheckConstraint(
+            "length(trim(incident_id)) > 0",
+            name="chk_report_artifacts_incident_not_blank",
+        ),
+        Index("ix_report_artifacts_status", "status"),
+    )

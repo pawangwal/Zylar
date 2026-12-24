@@ -652,41 +652,102 @@ async def get_recent_logs(
         ) from exc
 
 
+MAX_REPORT_FILE_BYTES = 1 * 1024 * 1024  # 1 MiB per JSON report
+
+
 @app.get("/api/reports")
 async def get_reports(
     request: Request,
     current_user: Annotated[UserPrincipal, Depends(get_current_user)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
-    """Fetches generated incident reports for authenticated users."""
+    """Fetches bounded, paginated incident reports for authenticated users."""
 
-    def read_reports() -> list[dict[str, Any]]:
+    def read_reports() -> tuple[list[dict[str, Any]], int, int]:
+        import re as _re
+        import stat as _stat
         from pathlib import Path
 
+        reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        version_re = _re.compile(r"^v(\d+)\.[0-9a-f]{12}\.json$")
+
+        def _is_link_or_reparse(path: Path) -> bool:
+            st = os.lstat(path)
+            return _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse)
+
         loaded: list[dict[str, Any]] = []
+        skipped = 0
         root = Path(_get_reports_dir()).resolve()
-        if root.exists():
-            for entry in os.listdir(root):
-                if not entry.endswith(".json"):
+        if not root.exists():
+            return [], 0, 0
+
+        candidates: list[Path] = []
+        for entry in sorted(root.iterdir()):
+            try:
+                if _is_link_or_reparse(entry):
+                    skipped += 1
                     continue
-                candidate = root / entry
-                if candidate.is_symlink():
-                    continue
-                try:
-                    resolved = candidate.resolve(strict=True)
-                    resolved.relative_to(root)
-                except (OSError, ValueError):
-                    continue
-                with open(resolved, encoding="utf-8") as f:
+            except OSError:
+                skipped += 1
+                continue
+            if entry.is_file() and entry.suffix.lower() == ".json":
+                candidates.append(entry)
+            elif entry.is_dir():
+                versioned: list[tuple[int, str, Path]] = []
+                for p in entry.iterdir():
                     try:
-                        loaded.append(json.load(f))
-                    except Exception:
-                        pass
-        loaded.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
-        return loaded
+                        if _is_link_or_reparse(p) or not p.is_file() or p.name.startswith("."):
+                            continue
+                    except OSError:
+                        continue
+                    if p.suffix.lower() != ".json":
+                        continue
+                    m = version_re.match(p.name)
+                    ver = int(m.group(1)) if m else 0
+                    versioned.append((ver, p.name, p))
+                if versioned:
+                    versioned.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    candidates.append(versioned[0][2])
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        for candidate in candidates:
+            try:
+                st = os.lstat(candidate)
+                if _stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & reparse):
+                    skipped += 1
+                    continue
+                if st.st_size > MAX_REPORT_FILE_BYTES:
+                    skipped += 1
+                    logger.warning("Skipping oversized report artifact (%d bytes).", st.st_size)
+                    continue
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(root)
+                fd = os.open(str(resolved), flags)
+                with os.fdopen(fd, "rb") as f:
+                    raw = f.read(MAX_REPORT_FILE_BYTES + 1)
+                if len(raw) > MAX_REPORT_FILE_BYTES:
+                    skipped += 1
+                    logger.warning("Skipping report artifact that exceeded size cap during read.")
+                    continue
+                loaded.append(json.loads(raw.decode("utf-8")))
+            except Exception as exc:
+                skipped += 1
+                logger.warning("Skipping unreadable report artifact (%s).", type(exc).__name__)
+
+        loaded.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
+        total = len(loaded)
+        return loaded[offset : offset + limit], total, skipped
 
     try:
-        reports = await anyio.to_thread.run_sync(read_reports)
-        return {"reports": reports}
+        reports, total, skipped = await anyio.to_thread.run_sync(read_reports)
+        return {
+            "reports": reports,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "skipped": skipped,
+        }
     except Exception as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
         logger.exception("Failed to read reports [%s]: %s", corr_id, type(exc).__name__)
