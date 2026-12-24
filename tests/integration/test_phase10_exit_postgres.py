@@ -869,7 +869,7 @@ def test_pg16_report_reconciliation_fairness_beyond_scan_limit(
                             status="AVAILABLE",
                             current_version=1,
                             artifact_relpath=f"{hid}/{fname}",
-                            artifact_sha256=digest,
+                            content_sha256=digest,
                         )
                     )
             s.commit()

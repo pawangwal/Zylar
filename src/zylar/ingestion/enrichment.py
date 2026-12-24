@@ -48,14 +48,16 @@ _MAX_COOLDOWN_ENTRIES = 512
 _RECONCILE_STATE_LOCK = threading.Lock()
 _RECONCILE_FAILURE_COOLDOWN: dict[uuid.UUID, float] = {}
 _MISSING_FILE_SCAN_CURSOR: tuple[str, str] | None = None
+_DB_RECONCILE_CURSOR: tuple[datetime, uuid.UUID] | None = None
 
 
 def reset_report_reconciliation_state() -> None:
-    """Clears in-process report reconciliation cursor and failure cooldown state (testing/maintenance)."""
-    global _MISSING_FILE_SCAN_CURSOR
+    """Clears in-process report reconciliation cursors and failure cooldown state (testing/maintenance)."""
+    global _MISSING_FILE_SCAN_CURSOR, _DB_RECONCILE_CURSOR
     with _RECONCILE_STATE_LOCK:
         _RECONCILE_FAILURE_COOLDOWN.clear()
         _MISSING_FILE_SCAN_CURSOR = None
+        _DB_RECONCILE_CURSOR = None
 
 
 def _prune_and_snapshot_cooldowns(now_mono: float) -> set[uuid.UUID]:
@@ -422,7 +424,7 @@ def reconcile_pending_reports(
     Never re-executes LLM enrichment; regenerates strictly from authoritative persisted IncidentModel.
     Skips permanent rendering errors (e.g. unsupported Unicode glyphs) at the same content_version.
     """
-    global _MISSING_FILE_SCAN_CURSOR
+    global _MISSING_FILE_SCAN_CURSOR, _DB_RECONCILE_CURSOR
     if max_per_cycle <= 0:
         return []
 
@@ -432,6 +434,11 @@ def reconcile_pending_reports(
     cooled_ids = _prune_and_snapshot_cooldowns(now_mono)
     candidates: list[uuid.UUID] = []
     candidate_set: set[uuid.UUID] = set()
+
+    # Reserve at least 1 slot for filesystem missing-file recovery when max_per_cycle >= 2
+    # so a continuous DB backlog cannot indefinitely starve missing-file detection.
+    fs_reserved = 1 if max_per_cycle >= 2 else 0
+    db_budget = max_per_cycle - fs_reserved
 
     with session_factory() as session:
         perm_codes = tuple(PERMANENT_REPORT_ERROR_CODES)
@@ -454,21 +461,46 @@ def reconcile_pending_reports(
                 )
             )
 
-        # Phase A: DB-authoritative eligibility filter applied BEFORE candidate limit,
-        # ordered oldest-first so older unrecovered incidents are never starved.
-        db_stmt = select(IncidentModel.id).where(
+        base_db_stmt = select(IncidentModel.id, IncidentModel.updated_at).where(
             or_(
                 ~_format_satisfied_exists("json"),
                 ~_format_satisfied_exists("pdf"),
             )
         )
         if cooled_ids:
-            db_stmt = db_stmt.where(IncidentModel.id.not_in(cooled_ids))
-        db_stmt = db_stmt.order_by(IncidentModel.updated_at.asc(), IncidentModel.id.asc()).limit(
-            max_per_cycle
-        )
+            base_db_stmt = base_db_stmt.where(IncidentModel.id.not_in(cooled_ids))
 
-        for inc_uuid in session.execute(db_stmt).scalars().all():
+        # Phase A: DB-authoritative eligibility filter applied BEFORE candidate limit,
+        # using a rotating (updated_at, id) cursor so persistently failing oldest incidents
+        # cannot starve later eligible incidents even if polling intervals exceed cooldown.
+        with _RECONCILE_STATE_LOCK:
+            db_cursor = _DB_RECONCILE_CURSOR
+
+        db_rows: list[Any] = []
+        if db_budget > 0:
+            db_stmt = base_db_stmt
+            if db_cursor is not None:
+                db_stmt = db_stmt.where(
+                    tuple_(IncidentModel.updated_at, IncidentModel.id) > db_cursor
+                )
+            db_stmt = db_stmt.order_by(
+                IncidentModel.updated_at.asc(), IncidentModel.id.asc()
+            ).limit(db_budget)
+            db_rows = list(session.execute(db_stmt).all())
+
+            # Wrap around to the beginning if the cursor passed the tail of eligible rows.
+            if not db_rows and db_cursor is not None:
+                wrap_stmt = base_db_stmt.order_by(
+                    IncidentModel.updated_at.asc(), IncidentModel.id.asc()
+                ).limit(db_budget)
+                db_rows = list(session.execute(wrap_stmt).all())
+
+        next_db_cursor: tuple[datetime, uuid.UUID] | None = None
+        if db_rows:
+            last_id, last_updated = db_rows[-1]
+            next_db_cursor = (last_updated, last_id)
+
+        for inc_uuid, _ in db_rows:
             candidates.append(inc_uuid)
             candidate_set.add(inc_uuid)
 
@@ -519,6 +551,9 @@ def reconcile_pending_reports(
 
             with _RECONCILE_STATE_LOCK:
                 _MISSING_FILE_SCAN_CURSOR = next_cursor
+
+        with _RECONCILE_STATE_LOCK:
+            _DB_RECONCILE_CURSOR = next_db_cursor
 
     outcomes: list[dict[str, Any]] = []
     for inc_uuid in candidates:
