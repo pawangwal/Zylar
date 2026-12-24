@@ -417,11 +417,143 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt
 
 
+def _is_postgresql_session(session: Session) -> bool:
+    bind = None
+    try:
+        bind = session.get_bind()
+    except Exception:
+        return False
+    return (
+        bind is not None
+        and getattr(bind, "dialect", None) is not None
+        and bind.dialect.name == "postgresql"
+    )
+
+
+def _set_local_timeout_ms(session: Session, setting_name: str, timeout_ms: int) -> None:
+    """Sets a validated integer millisecond `SET LOCAL` timeout on PostgreSQL sessions."""
+    if setting_name not in (
+        "lock_timeout",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+    ):
+        raise ValueError(f"Unsupported PostgreSQL timeout setting: {setting_name}")
+    ms = int(timeout_ms)
+    if ms <= 0:
+        raise ValueError(f"{setting_name} must be positive (got {ms} ms).")
+    if _is_postgresql_session(session):
+        from sqlalchemy import text
+
+        # PostgreSQL SET LOCAL accepts integer literal milliseconds; setting_name is allowlisted.
+        session.execute(text(f"SET LOCAL {setting_name} = '{ms}ms'"))
+
+
 class CheckpointRepository:
     """Repository managing persistent ingestion watermarks, lease state, and dead-letter quarantine."""
 
     def __init__(self, session: Session) -> None:
         self._session = session
+
+    def _db_now(self) -> datetime:
+        """Reads post-lock database clock (`clock_timestamp()`) on PostgreSQL, UTC wall clock elsewhere."""
+        if _is_postgresql_session(self._session):
+            from sqlalchemy import text
+
+            val = self._session.execute(text("SELECT clock_timestamp()")).scalar_one()
+            if isinstance(val, datetime):
+                return _ensure_utc(val) or datetime.now(UTC)
+        return datetime.now(UTC)
+
+    def tighten_statement_timeout(self, remaining_budget_seconds: float) -> None:
+        """Shrinks PG per-statement `statement_timeout` to remaining monotonic budget.
+
+        Note: PostgreSQL 16 lacks PG 17's `transaction_timeout`; this bounds each
+        subsequent statement against the remaining commit-headroom budget.
+        """
+        remaining_ms = int(remaining_budget_seconds * 1000)
+        if remaining_ms <= 0:
+            raise FencedLeaseError(
+                "Transaction commit headroom exhausted before SQL statement execution."
+            )
+        _set_local_timeout_ms(self._session, "statement_timeout", max(1, remaining_ms))
+
+    def verify_write_lease(
+        self,
+        stream_id: str,
+        worker_id: str,
+        lease_generation: int,
+        *,
+        min_commit_headroom_seconds: float = 2.0,
+        lock_timeout_ms: int = 5000,
+        statement_timeout_ms: int | None = None,
+        idle_in_transaction_timeout_ms: int = 10000,
+    ) -> tuple[IngestionCheckpointModel, datetime, float]:
+        """Locks checkpoint row `FOR UPDATE` FIRST and verifies ownership, generation, expiry, and headroom.
+
+        Returns `(checkpoint, db_now, remaining_budget_seconds)` so callers can enforce
+        shrinking per-statement timeouts across downstream mutations on PostgreSQL 16.
+        """
+        if not worker_id or lease_generation is None:
+            raise FencedLeaseError(
+                f"Cannot verify lease for stream '{stream_id}': "
+                "both worker_id and lease_generation are required fencing tokens."
+            )
+        if min_commit_headroom_seconds < 0:
+            raise ValueError("min_commit_headroom_seconds must be non-negative.")
+
+        if _is_postgresql_session(self._session):
+            _set_local_timeout_ms(self._session, "lock_timeout", lock_timeout_ms)
+            _set_local_timeout_ms(
+                self._session, "idle_in_transaction_session_timeout", idle_in_transaction_timeout_ms
+            )
+            eff_stmt_ms = (
+                statement_timeout_ms
+                if statement_timeout_ms is not None
+                else max(100, int(min_commit_headroom_seconds * 1000) if min_commit_headroom_seconds > 0 else 5000)
+            )
+            _set_local_timeout_ms(self._session, "statement_timeout", eff_stmt_ms)
+
+        stmt = (
+            select(IngestionCheckpointModel)
+            .where(IngestionCheckpointModel.stream_id == stream_id)
+            .with_for_update()
+        )
+        checkpoint = self._session.execute(stmt).scalar_one_or_none()
+        if checkpoint is None:
+            raise RecordNotFoundError(f"Checkpoint for stream '{stream_id}' does not exist.")
+
+        # Always read database clock strictly AFTER acquiring row lock!
+        db_now = self._db_now()
+
+        if checkpoint.status != "PROCESSING":
+            raise FencedLeaseError(
+                f"Cannot commit for stream '{stream_id}': expected status 'PROCESSING', "
+                f"got '{checkpoint.status}'."
+            )
+
+        if checkpoint.lease_owner != worker_id or checkpoint.lease_generation != lease_generation:
+            raise FencedLeaseError(
+                f"Stale lease for stream '{stream_id}': active owner is '{checkpoint.lease_owner}' "
+                f"(generation {checkpoint.lease_generation}), caller provided '{worker_id}' "
+                f"(generation {lease_generation})."
+            )
+
+        expires_at = _ensure_utc(checkpoint.lease_expires_at)
+        if expires_at is None or expires_at <= db_now:
+            expiry_str = expires_at.isoformat() if expires_at else "None"
+            raise FencedLeaseError(
+                f"Cannot commit for stream '{stream_id}': lease missing or expired "
+                f"(expires_at={expiry_str}, db_now={db_now.isoformat()})."
+            )
+
+        remaining = (expires_at - db_now).total_seconds()
+        if remaining < min_commit_headroom_seconds:
+            raise FencedLeaseError(
+                f"Insufficient lease commit headroom for stream '{stream_id}': "
+                f"remaining={remaining:.3f}s < required={min_commit_headroom_seconds:.3f}s."
+            )
+
+        return checkpoint, db_now, remaining
 
     def get(self, stream_id: str) -> IngestionCheckpointModel | None:
         """Retrieves a checkpoint by stream identifier."""
@@ -454,31 +586,29 @@ class CheckpointRepository:
         worker_id: str,
         lease_seconds: int = 60,
         default_start_time: datetime | None = None,
+        *,
+        lock_timeout_ms: int = 5000,
+        statement_timeout_ms: int = 5000,
     ) -> tuple[bool, int]:
-        """Atomically acquires an ingestion lease for worker_id.
+        """Atomically acquires an ingestion lease using post-lock database clock semantics.
 
-        Returns (acquired, lease_generation).
-        Enforces retry cooldown (next_retry_at), checks lease expiry,
-        increments lease_generation monotonically, and sets status to 'PROCESSING'.
+        Implements `target-state.md` §4.1.2 combined status/ownership/expiry/cooldown predicate:
+        - `FAILED` checkpoints are never automatically re-acquired.
+        - `next_retry_at > db_now` blocks acquisition regardless of ownership.
+        - `IDLE` / `RETRYING`: allowed iff unowned OR (`lease_expires_at IS NOT NULL` AND `<= db_now`).
+        - `PROCESSING`: allowed iff `lease_expires_at IS NOT NULL` AND `<= db_now` (never steals
+          an unowned `PROCESSING` row with active/NULL expiry, nor an owned active lease even for
+          the same `worker_id`).
         """
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive.")
 
-        now = datetime.now(UTC)
-        start_time = default_start_time or now
-
-        bind = None
-        try:
-            bind = self._session.get_bind()
-        except Exception:
-            pass
-        is_pg = (
-            bind is not None
-            and getattr(bind, "dialect", None) is not None
-            and bind.dialect.name == "postgresql"
-        )
+        start_time = default_start_time or datetime.now(UTC)
+        is_pg = _is_postgresql_session(self._session)
 
         if is_pg:
+            _set_local_timeout_ms(self._session, "lock_timeout", lock_timeout_ms)
+            _set_local_timeout_ms(self._session, "statement_timeout", statement_timeout_ms)
             # Conflict-safe initial checkpoint creation so SELECT ... FOR UPDATE always locks
             init_stmt = (
                 pg_insert(IngestionCheckpointModel)
@@ -501,6 +631,8 @@ class CheckpointRepository:
             .with_for_update()
         )
         checkpoint = self._session.execute(stmt).scalar_one_or_none()
+        # Evaluate clock strictly AFTER acquiring row lock!
+        db_now = self._db_now()
 
         if checkpoint is None:
             # Fallback for non-PostgreSQL (e.g. SQLite / mock session)
@@ -509,33 +641,40 @@ class CheckpointRepository:
                 last_processed_timestamp=start_time,
                 lease_owner=worker_id,
                 lease_generation=1,
-                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                lease_expires_at=db_now + timedelta(seconds=lease_seconds),
                 status="PROCESSING",
             )
             self._session.add(checkpoint)
             self._session.flush()
             return True, 1
 
-        # 1. Enforce scheduled retry cooldown deadline
-        retry_at = _ensure_utc(checkpoint.next_retry_at)
-        if retry_at is not None and retry_at > now:
+        # 1. Terminal FAILED rows require explicit operator recovery (never auto-acquired)
+        if checkpoint.status == "FAILED":
             return False, checkpoint.lease_generation
 
-        # 2. Check current lease ownership and active expiry
-        if checkpoint.lease_owner is not None and checkpoint.lease_owner != worker_id:
-            # Another worker has this lease.
-            # Cannot acquire unless lease is explicitly expired.
-            # Invariant 3: A missing lease expiry must not authorize stealing a lease with an owner.
-            expires_at = _ensure_utc(checkpoint.lease_expires_at)
-            if expires_at is None or expires_at > now:
-                return False, checkpoint.lease_generation
+        # 2. Enforce scheduled retry cooldown deadline against post-lock db_now
+        retry_at = _ensure_utc(checkpoint.next_retry_at)
+        if retry_at is not None and retry_at > db_now:
+            return False, checkpoint.lease_generation
 
-        # Eligible to acquire (new stream, owned by this worker, unowned, or previous lease expired)
+        # 3. Combined status, ownership, and expiry eligibility predicate (target-state.md §4.1.2)
+        expires_at = _ensure_utc(checkpoint.lease_expires_at)
+        is_expired = expires_at is not None and expires_at <= db_now
+        if checkpoint.status in ("IDLE", "RETRYING"):
+            eligible = checkpoint.lease_owner is None or is_expired
+        elif checkpoint.status == "PROCESSING":
+            eligible = is_expired
+        else:
+            eligible = False
+
+        if not eligible:
+            return False, checkpoint.lease_generation
+
         checkpoint.lease_generation = (checkpoint.lease_generation or 0) + 1
         checkpoint.lease_owner = worker_id
-        checkpoint.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        checkpoint.lease_expires_at = db_now + timedelta(seconds=lease_seconds)
         checkpoint.status = "PROCESSING"
-        checkpoint.updated_at = now
+        checkpoint.updated_at = db_now
         self._session.flush()
         return True, checkpoint.lease_generation
 
@@ -545,10 +684,15 @@ class CheckpointRepository:
         worker_id: str,
         lease_generation: int,
         lease_seconds: int = 60,
+        *,
+        lock_timeout_ms: int = 5000,
     ) -> bool:
         """Renews an active lease if still held by worker_id and matching lease_generation."""
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive.")
+
+        if _is_postgresql_session(self._session):
+            _set_local_timeout_ms(self._session, "lock_timeout", lock_timeout_ms)
 
         stmt = (
             select(IngestionCheckpointModel)
@@ -556,17 +700,18 @@ class CheckpointRepository:
             .with_for_update()
         )
         checkpoint = self._session.execute(stmt).scalar_one_or_none()
-        now = datetime.now(UTC)
+        db_now = self._db_now()
         expires_at = _ensure_utc(checkpoint.lease_expires_at) if checkpoint else None
         if (
             checkpoint is not None
+            and checkpoint.status == "PROCESSING"
             and checkpoint.lease_owner == worker_id
             and checkpoint.lease_generation == lease_generation
             and expires_at is not None
-            and expires_at > now
+            and expires_at > db_now
         ):
-            checkpoint.lease_expires_at = now + timedelta(seconds=lease_seconds)
-            checkpoint.updated_at = now
+            checkpoint.lease_expires_at = db_now + timedelta(seconds=lease_seconds)
+            checkpoint.updated_at = db_now
             self._session.flush()
             return True
         return False
@@ -587,7 +732,7 @@ class CheckpointRepository:
             .with_for_update()
         )
         checkpoint = self._session.execute(stmt).scalar_one_or_none()
-        now = datetime.now(UTC)
+        db_now = self._db_now()
         if (
             checkpoint is not None
             and checkpoint.lease_owner == worker_id
@@ -596,7 +741,7 @@ class CheckpointRepository:
             checkpoint.lease_owner = None
             checkpoint.lease_expires_at = None
             checkpoint.status = "IDLE"
-            checkpoint.updated_at = now
+            checkpoint.updated_at = db_now
             self._session.flush()
             return True
         return False
@@ -610,13 +755,10 @@ class CheckpointRepository:
         worker_id: str | None = None,
         lease_generation: int | None = None,
         lease_seconds: int = 60,
+        *,
+        min_commit_headroom_seconds: float = 0.0,
     ) -> IngestionCheckpointModel:
-        """Advances the persistent checkpoint watermark and sequence.
-
-        Validates that worker_id and lease_generation match the active lease row.
-        Raises StaleLeaseError if the worker's fencing token is stale, missing, or expired.
-        Resets retry_count and next_retry_at, and clears last_error upon durable progress.
-        """
+        """Advances the persistent checkpoint watermark monotonically under post-lock fencing."""
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive.")
 
@@ -629,13 +771,19 @@ class CheckpointRepository:
         if checkpoint is None:
             raise RecordNotFoundError(f"Checkpoint for stream '{stream_id}' does not exist.")
 
-        now = datetime.now(UTC)
+        db_now = self._db_now()
 
         # Validate fencing tokens
         if worker_id is None or lease_generation is None:
             raise FencedLeaseError(
                 f"Cannot advance checkpoint for stream '{stream_id}': "
                 "both worker_id and lease_generation are required fencing tokens."
+            )
+
+        if checkpoint.status != "PROCESSING":
+            raise FencedLeaseError(
+                f"Cannot advance checkpoint for stream '{stream_id}': expected status 'PROCESSING', "
+                f"got '{checkpoint.status}'."
             )
 
         if checkpoint.lease_owner != worker_id or checkpoint.lease_generation != lease_generation:
@@ -646,14 +794,36 @@ class CheckpointRepository:
             )
 
         expires_at = _ensure_utc(checkpoint.lease_expires_at)
-        if expires_at is None or expires_at <= now:
-            expiry_str = (
-                expires_at.isoformat() if expires_at else "None"
-            )
+        if expires_at is None or expires_at <= db_now:
+            expiry_str = expires_at.isoformat() if expires_at else "None"
             raise FencedLeaseError(
                 f"Cannot advance checkpoint for stream '{stream_id}': "
-                f"lease is missing or expired (expires_at={expiry_str}, current time {now.isoformat()})."
+                f"lease is missing or expired (expires_at={expiry_str}, current time {db_now.isoformat()})."
             )
+
+        if min_commit_headroom_seconds > 0:
+            remaining = (expires_at - db_now).total_seconds()
+            if remaining < min_commit_headroom_seconds:
+                raise FencedLeaseError(
+                    f"Insufficient lease commit headroom for stream '{stream_id}': "
+                    f"remaining={remaining:.3f}s < required={min_commit_headroom_seconds:.3f}s."
+                )
+
+        # Enforce monotonic compound cursor progression (no backward watermark movement)
+        norm_new_ts = _ensure_utc(new_timestamp)
+        cur_ts = _ensure_utc(checkpoint.last_processed_timestamp)
+        if norm_new_ts is not None and cur_ts is not None:
+            if norm_new_ts < cur_ts:
+                raise ValueError(
+                    f"Cannot move checkpoint watermark backward for stream '{stream_id}': "
+                    f"new_ts={norm_new_ts.isoformat()} < current_ts={cur_ts.isoformat()}."
+                )
+            if norm_new_ts == cur_ts and checkpoint.last_processed_id is not None:
+                if last_id is None or last_id < checkpoint.last_processed_id:
+                    raise ValueError(
+                        f"Cannot move checkpoint cursor ID backward at equal timestamp for stream '{stream_id}': "
+                        f"new_id={last_id!r} < current_id={checkpoint.last_processed_id!r}."
+                    )
 
         checkpoint.last_processed_timestamp = new_timestamp
         checkpoint.last_processed_id = last_id
@@ -665,8 +835,8 @@ class CheckpointRepository:
         checkpoint.next_retry_at = None
         checkpoint.last_error = None
         checkpoint.status = "PROCESSING"
-        checkpoint.updated_at = now
-        checkpoint.lease_expires_at = now + timedelta(seconds=lease_seconds)
+        checkpoint.updated_at = db_now
+        checkpoint.lease_expires_at = db_now + timedelta(seconds=lease_seconds)
 
         self._session.flush()
         return checkpoint
@@ -684,14 +854,12 @@ class CheckpointRepository:
         jitter_fn: Callable[[float], float] | None = None,
         now: datetime | None = None,
         backoff_seconds: float | None = None,
+        is_transient: bool = True,
     ) -> IngestionCheckpointModel:
-        """Records a batch ingestion failure, increments retry count, and schedules exponential backoff with jitter.
+        """Records a batch ingestion failure, honoring transient vs permanent classification.
 
         Requires worker_id and lease_generation matching the active row.
-        Raises StaleLeaseError if caller is stale or lease has expired.
-        Clears lease ownership and expiration.
-        If retry_count reaches max_retries, transitions to 'FAILED' with no next_retry_at.
-        Otherwise transitions to 'RETRYING' and sets next_retry_at.
+        Raises StaleLeaseError if caller is stale, lease expired, or row already FAILED.
         """
         stmt = (
             select(IngestionCheckpointModel)
@@ -702,7 +870,7 @@ class CheckpointRepository:
         if checkpoint is None:
             raise RecordNotFoundError(f"Checkpoint for stream '{stream_id}' does not exist.")
 
-        current_now = now or datetime.now(UTC)
+        current_now = now or self._db_now()
 
         # Validate fencing tokens
         if not worker_id or lease_generation is None:
@@ -720,9 +888,7 @@ class CheckpointRepository:
 
         expires_at = _ensure_utc(checkpoint.lease_expires_at)
         if expires_at is None or expires_at <= current_now:
-            expiry_str = (
-                expires_at.isoformat() if expires_at else "None"
-            )
+            expiry_str = expires_at.isoformat() if expires_at else "None"
             raise StaleLeaseError(
                 f"Cannot record failure for stream '{stream_id}': "
                 f"lease is missing or expired (expires_at={expiry_str}, current time {current_now.isoformat()})."
@@ -737,7 +903,7 @@ class CheckpointRepository:
         checkpoint.lease_expires_at = None
         checkpoint.updated_at = current_now
 
-        if checkpoint.retry_count >= max_retries:
+        if not is_transient or checkpoint.retry_count >= max_retries:
             checkpoint.status = "FAILED"
             checkpoint.next_retry_at = None
         else:

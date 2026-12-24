@@ -19,6 +19,12 @@ def mock_uow_ctx():
     """Mocks UnitOfWork context manager and checkpoint repository."""
     with patch("zylar.ingestion.engine.UnitOfWork") as mock_uow_cls:
         mock_uow = MagicMock()
+        mock_uow.checkpoints.verify_write_lease.return_value = (
+            MagicMock(),
+            datetime.now(UTC),
+            30.0,
+        )
+        mock_uow.checkpoints.release_lease.return_value = True
         mock_uow_cls.return_value.__enter__.return_value = mock_uow
         yield mock_uow
 
@@ -409,6 +415,7 @@ def test_worker_transient_es_error_records_failure(mock_uow_ctx):
         backoff_initial_seconds=2.0,
         backoff_factor=2.0,
         backoff_max_seconds=60.0,
+        is_transient=True,
     )
 
 
@@ -434,7 +441,7 @@ def test_worker_stale_lease_failure_handling(mock_uow_ctx):
     )
 
     result = worker.poll_and_process_batch()
-    assert result.status == "PERMANENT_FAILURE"
+    assert result.status == "LEASE_LOST"
     assert "Connection error" in (result.error or "")
 
 

@@ -29,6 +29,7 @@ from orchestrator.workflow_graph import build_workflow
 from sqlalchemy.orm import Session, sessionmaker
 
 from zylar.core.metrics import get_metrics_collector
+from zylar.core.security import _sanitize_string
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.dtos import IncidentCreate
 from zylar.persistence.exceptions import StaleLeaseError
@@ -529,8 +530,18 @@ class CheckpointedIngestionWorker:
             try:
                 with UnitOfWork(self._session_factory) as uow:
                     assert uow.checkpoints is not None
+                    # Canonical lock ordering: lock & verify checkpoint row FIRST before DLQ writes
+                    _, _, remaining_budget = uow.checkpoints.verify_write_lease(
+                        stream_id=self.stream_id,
+                        worker_id=self.worker_id,
+                        lease_generation=lease_generation,
+                        min_commit_headroom_seconds=min(2.0, self.lease_duration_seconds / 4.0),
+                    )
+                    deadline = time.monotonic() + remaining_budget
                     if dead_letters:
+                        uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
                         uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
+                    uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
                     uow.checkpoints.advance_checkpoint(
                         stream_id=self.stream_id,
                         new_timestamp=latest_event_ts,
@@ -540,16 +551,40 @@ class CheckpointedIngestionWorker:
                         lease_generation=lease_generation,
                         lease_seconds=self.lease_duration_seconds,
                     )
-                    uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
+                    released = uow.checkpoints.release_lease(
+                        self.stream_id, self.worker_id, lease_generation
+                    )
+                    if not released:
+                        logger.warning(
+                            "Worker '%s' (gen=%d) could not release lease for stream '%s' after quarantine commit.",
+                            self.worker_id,
+                            lease_generation,
+                            self.stream_id,
+                        )
                     uow.commit()
+            except StaleLeaseError as exc:
+                logger.warning(
+                    "Worker '%s' (gen=%d) lost lease committing quarantined batch for stream '%s': %s",
+                    self.worker_id,
+                    lease_generation,
+                    self.stream_id,
+                    _sanitize_string(str(exc)),
+                )
+                return IngestionBatchResult(
+                    stream_id=self.stream_id,
+                    status="LEASE_LOST",
+                    events_read=len(hits),
+                    events_processed=0,
+                    checkpoint_timestamp=watermark_ts,
+                    checkpoint_id=watermark_id,
+                )
             except Exception as exc:
-                logger.exception(
-                    "Error committing quarantined poison batch for stream '%s'; watermark will NOT advance: %s",
+                logger.error(
+                    "Error committing quarantined poison batch for stream '%s'; watermark will NOT advance (%s): %s",
                     self.stream_id,
                     type(exc).__name__,
+                    _sanitize_string(str(exc)),
                 )
-                # Note: _handle_failure() currently ignores is_transient; record_failure() always
-                # retries with exponential backoff until retry_count >= max_consecutive_failures.
                 return self._handle_failure(
                     exc,
                     lease_generation=lease_generation,
@@ -646,12 +681,21 @@ class CheckpointedIngestionWorker:
             contributing_users = workflow_result.get("contributing_users")
 
             # 8. Single atomic PostgreSQL transaction:
-            # Persists incident lifecycle, dead-letter events, advances checkpoint, and releases lease.
-            # If ANY operation fails, the entire transaction rolls back!
+            # Canonical lock ordering: verify & lock checkpoint row FIRST, then persist incident
+            # lifecycle, dead-letter events, advance checkpoint, and release lease.
+            # If ANY operation fails or StaleLeaseError fires, the entire transaction rolls back.
             with UnitOfWork(self._session_factory) as uow:
                 assert uow.checkpoints is not None
+                _, _, remaining_budget = uow.checkpoints.verify_write_lease(
+                    stream_id=self.stream_id,
+                    worker_id=self.worker_id,
+                    lease_generation=lease_generation,
+                    min_commit_headroom_seconds=min(2.0, self.lease_duration_seconds / 4.0),
+                )
+                deadline = time.monotonic() + remaining_budget
 
                 if incident_dto is not None:
+                    uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
                     uow.persist_incident_lifecycle(
                         incident_dto,
                         source_ips=contributing_ips,
@@ -659,8 +703,10 @@ class CheckpointedIngestionWorker:
                     )
 
                 if dead_letters:
+                    uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
                     uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
 
+                uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
                 uow.checkpoints.advance_checkpoint(
                     stream_id=self.stream_id,
                     new_timestamp=latest_event_ts,
@@ -670,9 +716,18 @@ class CheckpointedIngestionWorker:
                     lease_generation=lease_generation,
                     lease_seconds=self.lease_duration_seconds,
                 )
-                uow.checkpoints.release_lease(self.stream_id, self.worker_id, lease_generation)
+                released = uow.checkpoints.release_lease(
+                    self.stream_id, self.worker_id, lease_generation
+                )
+                if not released:
+                    logger.warning(
+                        "Worker '%s' (gen=%d) could not release lease for stream '%s' after commit staging.",
+                        self.worker_id,
+                        lease_generation,
+                        self.stream_id,
+                    )
 
-                # 8. Register transaction-bound metrics to execute strictly post-commit
+                # Register transaction-bound metrics to execute strictly post-commit
                 processed_len = len(valid_records)
                 uow.add_post_commit_action(
                     lambda: collector.record_events_processed(processed_len)
@@ -703,11 +758,28 @@ class CheckpointedIngestionWorker:
                 checkpoint_id=latest_event_id,
             )
 
-        except Exception as exc:
-            logger.exception(
-                "Error processing batch for stream '%s'; watermark will NOT advance: %s",
+        except StaleLeaseError as exc:
+            logger.warning(
+                "Worker '%s' (gen=%d) lost lease for stream '%s' prior to commit: %s",
+                self.worker_id,
+                lease_generation,
                 self.stream_id,
-                exc,
+                _sanitize_string(str(exc)),
+            )
+            return IngestionBatchResult(
+                stream_id=self.stream_id,
+                status="LEASE_LOST",
+                events_read=len(hits),
+                events_processed=0,
+                checkpoint_timestamp=watermark_ts,
+                checkpoint_id=watermark_id,
+            )
+        except Exception as exc:
+            logger.error(
+                "Error processing batch for stream '%s'; watermark will NOT advance (%s): %s",
+                self.stream_id,
+                type(exc).__name__,
+                _sanitize_string(str(exc)),
             )
             return self._handle_failure(exc, lease_generation=lease_generation, is_transient=True)
 
@@ -717,23 +789,20 @@ class CheckpointedIngestionWorker:
         lease_generation: int,
         is_transient: bool,
     ) -> IngestionBatchResult:
-        # `is_transient` is retained for caller signature compatibility but is not currently
-        # forwarded to CheckpointRepository.record_failure(), which always transitions to
-        # 'RETRYING' (with exponential backoff) until retry_count >= max_consecutive_failures,
-        # then transitions to terminal 'FAILED' (next_retry_at=None).
-        del is_transient
+        safe_error = _sanitize_string(str(exc))
         try:
             with UnitOfWork(self._session_factory) as uow:
                 assert uow.checkpoints is not None
                 cp = uow.checkpoints.record_failure(
                     stream_id=self.stream_id,
-                    error=str(exc),
+                    error=safe_error,
                     worker_id=self.worker_id,
                     lease_generation=lease_generation,
                     max_retries=self.max_consecutive_failures,
                     backoff_initial_seconds=self.backoff_initial_seconds,
                     backoff_factor=self.backoff_factor,
                     backoff_max_seconds=self.backoff_max_seconds,
+                    is_transient=is_transient,
                 )
                 uow.commit()
                 status_code = "TRANSIENT_FAILURE" if cp.status == "RETRYING" else "PERMANENT_FAILURE"
@@ -747,7 +816,7 @@ class CheckpointedIngestionWorker:
                 lease_generation,
                 self.stream_id,
             )
-            status_code = "PERMANENT_FAILURE"
+            status_code = "LEASE_LOST"
             retry_count = 0
             last_ts = None
             last_id = None
@@ -757,7 +826,7 @@ class CheckpointedIngestionWorker:
             status=status_code,
             events_read=0,
             events_processed=0,
-            error=str(exc),
+            error=safe_error,
             retry_count=retry_count,
             checkpoint_timestamp=last_ts,
             checkpoint_id=last_id,

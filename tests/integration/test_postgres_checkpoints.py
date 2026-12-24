@@ -401,3 +401,163 @@ def test_postgres_dead_letter_oversized_payload_rejected(session_factory):
             )
 
     assert "exceeds 64 KiB limit" in str(exc_info.value)
+
+
+def test_postgres_lease_truth_table_rejects_failed_unowned_processing_and_self_steal(session_factory):
+    """Verifies target-state.md §4.1.2 combined status/ownership/expiry/cooldown predicate."""
+    from zylar.persistence.exceptions import FencedLeaseError
+
+    # 1. Terminal FAILED row is never auto-acquired
+    s_fail = f"stream-fail-{uuid.uuid4().hex[:8]}"
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok, gen = uow.checkpoints.acquire_lease(s_fail, "w1", lease_seconds=60)
+        assert ok is True and gen == 1
+        uow.checkpoints.record_failure(
+            s_fail, "permanent error", worker_id="w1", lease_generation=1, is_transient=False
+        )
+        uow.commit()
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok2, gen2 = uow.checkpoints.acquire_lease(s_fail, "w2", lease_seconds=60)
+        assert ok2 is False and gen2 == 1
+        uow.commit()
+
+    # 2. Unowned PROCESSING row with NULL expiry or unexpired expiry is rejected
+    s_proc = f"stream-unowned-proc-{uuid.uuid4().hex[:8]}"
+    with UnitOfWork(session_factory) as uow:
+        uow.session.add(
+            IngestionCheckpointModel(
+                stream_id=s_proc,
+                last_processed_timestamp=datetime.now(UTC),
+                status="PROCESSING",
+                lease_owner=None,
+                lease_expires_at=None,
+                lease_generation=3,
+            )
+        )
+        uow.commit()
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok3, gen3 = uow.checkpoints.acquire_lease(s_proc, "w1", lease_seconds=60)
+        assert ok3 is False and gen3 == 3
+        uow.commit()
+
+    # 3. Same worker_id cannot steal its own active unexpired lease
+    s_self = f"stream-self-{uuid.uuid4().hex[:8]}"
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok4, gen4 = uow.checkpoints.acquire_lease(s_self, "same-worker", lease_seconds=60)
+        assert ok4 is True and gen4 == 1
+        uow.commit()
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok5, gen5 = uow.checkpoints.acquire_lease(s_self, "same-worker", lease_seconds=60)
+        assert ok5 is False and gen5 == 1
+        uow.commit()
+
+    # 4. Monotonic cursor rejects backward movement
+    t0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        uow.checkpoints.advance_checkpoint(
+            s_self, t0, last_id="evt-005", processed_count=1, worker_id="same-worker", lease_generation=1
+        )
+        uow.commit()
+    with pytest.raises(ValueError, match="backward"):
+        with UnitOfWork(session_factory) as uow:
+            assert uow.checkpoints is not None
+            uow.checkpoints.advance_checkpoint(
+                s_self,
+                t0 - timedelta(seconds=1),
+                last_id="evt-006",
+                processed_count=1,
+                worker_id="same-worker",
+                lease_generation=1,
+            )
+
+    # 5. Insufficient min_commit_headroom rejects commit before mutation
+    with pytest.raises(FencedLeaseError, match="headroom"):
+        with UnitOfWork(session_factory) as uow:
+            assert uow.checkpoints is not None
+            uow.checkpoints.verify_write_lease(
+                s_self,
+                "same-worker",
+                1,
+                min_commit_headroom_seconds=120.0,
+            )
+
+
+def test_postgres_lock_wait_past_expiry_uses_post_lock_clock_timestamp(session_factory):
+    """Transaction B blocks waiting on FOR UPDATE past lease expiry and post-lock clock_timestamp() rejects it."""
+    import threading
+    import time
+
+    from zylar.persistence.exceptions import FencedLeaseError
+
+    stream_id = f"stream-lockwait-{uuid.uuid4().hex[:8]}"
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok, gen = uow.checkpoints.acquire_lease(stream_id, "w-wait", lease_seconds=2)
+        assert ok is True and gen == 1
+        uow.commit()
+
+    lock_acquired = threading.Event()
+    result: dict[str, Any] = {}
+
+    def _holder() -> None:
+        with UnitOfWork(session_factory) as uow_h:
+            uow_h.session.execute(
+                select(IngestionCheckpointModel)
+                .where(IngestionCheckpointModel.stream_id == stream_id)
+                .with_for_update()
+            ).scalar_one()
+            lock_acquired.set()
+            time.sleep(2.4)  # Hold row lock strictly past w-wait's 2s lease expiry
+            uow_h.commit()
+
+    def _waiter() -> None:
+        lock_acquired.wait(timeout=5.0)
+        try:
+            with UnitOfWork(session_factory) as uow_w:
+                assert uow_w.checkpoints is not None
+                uow_w.checkpoints.verify_write_lease(
+                    stream_id,
+                    "w-wait",
+                    1,
+                    min_commit_headroom_seconds=0.5,
+                    lock_timeout_ms=5000,
+                )
+                result["outcome"] = "UNEXPECTED_OK"
+        except FencedLeaseError as exc:
+            result["outcome"] = "FENCED"
+            result["error"] = str(exc)
+
+    th = threading.Thread(target=_holder)
+    tw = threading.Thread(target=_waiter)
+    th.start()
+    tw.start()
+    th.join(timeout=10.0)
+    tw.join(timeout=10.0)
+    assert result.get("outcome") == "FENCED", f"Expected post-lock fencing rejection, got {result}"
+
+
+def test_postgres_headroom_exhaustion_across_multiple_statements(session_factory):
+    """Multiple sequential steps consuming commit headroom fail before final statement."""
+    import time
+
+    from zylar.persistence.exceptions import FencedLeaseError
+
+    stream_id = f"stream-headroom-{uuid.uuid4().hex[:8]}"
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        ok, gen = uow.checkpoints.acquire_lease(stream_id, "w-budget", lease_seconds=60)
+        assert ok is True and gen == 1
+        _, _, _ = uow.checkpoints.verify_write_lease(
+            stream_id, "w-budget", 1, min_commit_headroom_seconds=1.0
+        )
+        deadline = time.monotonic() + 0.15
+        time.sleep(0.20)
+        with pytest.raises(FencedLeaseError, match="exhausted"):
+            uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
+        uow.rollback()
