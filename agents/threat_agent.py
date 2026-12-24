@@ -4,10 +4,16 @@ import json
 import logging
 from typing import Annotated, Any
 
+import httpx
 import ollama
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from agents.state import AgentState
+from zylar.core.llm_resilience import (
+    build_ollama_client,
+    get_llm_circuit_breaker,
+    sanitize_untrusted_telemetry_text,
+)
 from zylar.core.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -24,9 +30,7 @@ BoundedUser = Annotated[str, StringConstraints(strip_whitespace=True, min_length
 
 
 def _bound_untrusted_text(value: Any, max_len: int) -> str:
-    text = str(value if value is not None else "")
-    cleaned = "".join(ch if ch >= " " else " " for ch in text)
-    return cleaned.replace("</untrusted_telemetry>", "[/untrusted_telemetry]")[:max_len]
+    return sanitize_untrusted_telemetry_text(value, max_len)
 
 
 class ThreatIntelResult(BaseModel):
@@ -76,6 +80,27 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
         }
     anomalies = raw_anomalies
 
+    if state.get("defer_enrichment"):
+        return {
+            "threat_intel": {
+                "summary": "Deferred post-commit advisory threat intelligence pending.",
+                "attacker_ips": [],
+                "targeted_users": [],
+            }
+        }
+
+    settings = get_settings()
+    breaker = get_llm_circuit_breaker(settings)
+    if not breaker.allow_request():
+        logger.info("LLM circuit breaker open; skipping threat-intel call.")
+        return {
+            "threat_intel": {
+                "summary": "Local LLM circuit breaker open; deterministic enrichment fallback active.",
+                "attacker_ips": [],
+                "targeted_users": [],
+            }
+        }
+
     bounded_samples = [_sanitize_anomaly_sample(a) for a in anomalies[:MAX_ANOMALIES_PROMPT]]
     bounded_telemetry = _bound_untrusted_text(
         json.dumps(bounded_samples, default=str), MAX_TELEMETRY_CHARS
@@ -91,12 +116,9 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
     )
 
     try:
-        client = ollama.Client(
-            host=str(get_settings().ollama_url),
-            timeout=get_settings().request_timeout_seconds,
-        )
+        client = build_ollama_client(settings)
         response = client.chat(
-            model=get_settings().ollama_model,
+            model=settings.ollama_model,
             messages=[
                 {
                     "role": "system",
@@ -110,7 +132,7 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
                 },
                 {"role": "user", "content": prompt},
             ],
-            options={"temperature": 0.1},
+            options={"temperature": 0.1, "num_predict": settings.ollama_max_predict_tokens},
         )
         content = str(response["message"]["content"]).strip()
         if len(content) > MAX_RESPONSE_CHARS:
@@ -124,7 +146,20 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
         if not isinstance(parsed, dict):
             raise ValueError("Threat-intel response must be a JSON object")
         validated = ThreatIntelResult.model_validate(parsed)
+        breaker.record_success()
         intel: dict[str, Any] = validated.model_dump()
+    except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
+        breaker.record_failure()
+        logger.warning(
+            "Local Ollama threat-intel transport failed (%s); using deterministic fallback.",
+            type(exc).__name__,
+        )
+        intel = {
+            "summary": "Error parsing local LLM response or service unavailable.",
+            "error_type": type(exc).__name__,
+            "attacker_ips": [],
+            "targeted_users": [],
+        }
     except Exception as exc:
         logger.warning(
             "Local Ollama threat-intel extraction failed or malformed (%s); using deterministic fallback.",

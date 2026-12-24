@@ -5,10 +5,16 @@ import logging
 from enum import StrEnum
 from typing import Any
 
+import httpx
 import ollama
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agents.state import AgentState
+from zylar.core.llm_resilience import (
+    build_ollama_client,
+    get_llm_circuit_breaker,
+    sanitize_untrusted_telemetry_text,
+)
 from zylar.core.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -26,23 +32,35 @@ class AttackCategory(StrEnum):
     NONE = "None"
 
 
+class LLMAttackCategory(StrEnum):
+    """Subset of attack categories permitted from LLM responses (excludes `None`).
+
+    Excluding `None` guarantees prompt-injection cannot suppress deterministic incident creation.
+    """
+
+    BRUTE_FORCE = "Brute Force"
+    PORT_SCAN = "Port Scan"
+    RANSOMWARE = "Ransomware"
+    SUSPICIOUS_IP_ACTIVITY = "Suspicious IP Activity"
+    DDOS = "DDoS"
+    UNKNOWN = "Unknown"
+
+
 MAX_INTEL_CHARS = 1500
 MAX_DETAIL_CHARS = 200
 MAX_RESPONSE_CHARS = 1024
 
 
 def _bound_untrusted_text(value: Any, max_len: int) -> str:
-    text = str(value if value is not None else "")
-    cleaned = "".join(ch if (ch >= " " or ch == " ") else " " for ch in text)
-    return cleaned.replace("</untrusted_telemetry>", "[/untrusted_telemetry]")[:max_len]
+    return sanitize_untrusted_telemetry_text(value, max_len)
 
 
 class AttackClassificationResult(BaseModel):
-    """Pydantic validation schema for local LLM classification responses."""
+    """Pydantic validation schema for local LLM classification responses (forbids `None`)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    category: AttackCategory = Field(default=AttackCategory.UNKNOWN)
+    category: LLMAttackCategory = Field(default=LLMAttackCategory.UNKNOWN)
 
 
 def deterministic_fallback_classifier(anomalies: list[dict[str, Any]]) -> AttackCategory:
@@ -105,7 +123,15 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
     if det_classification and det_classification not in ("None", "Unknown"):
         return {"attack_classification": det_classification}
 
+    # 2. When enrichment is deferred (post-commit mode), classify deterministically without Ollama
+    if state.get("defer_enrichment"):
+        return {"attack_classification": deterministic_fallback_classifier(anomalies).value}
+
     settings = get_settings()
+    breaker = get_llm_circuit_breaker(settings)
+    if not breaker.allow_request():
+        logger.info("LLM circuit breaker open; using deterministic classifier fallback.")
+        return {"attack_classification": deterministic_fallback_classifier(anomalies).value}
 
     bounded_intel = _bound_untrusted_text(json.dumps(intel, default=str), MAX_INTEL_CHARS)
     bounded_samples = [
@@ -132,10 +158,7 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
     )
 
     try:
-        client = ollama.Client(
-            host=str(settings.ollama_url),
-            timeout=settings.request_timeout_seconds,
-        )
+        client = build_ollama_client(settings)
         response = client.chat(
             model=settings.ollama_model,
             messages=[
@@ -150,7 +173,7 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
                 },
                 {"role": "user", "content": prompt},
             ],
-            options={"temperature": 0.0},
+            options={"temperature": 0.0, "num_predict": settings.ollama_max_predict_tokens},
         )
         content = str(response["message"]["content"]).strip()
         if len(content) > MAX_RESPONSE_CHARS:
@@ -166,16 +189,18 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
         if not isinstance(parsed_json, dict):
             raise ValueError("LLM classification response must be a JSON object")
         validated_result = AttackClassificationResult.model_validate(parsed_json)
+        breaker.record_success()
         classification = validated_result.category.value
 
-    except (
-        ollama.ResponseError,
-        ConnectionError,
-        OSError,
-        json.JSONDecodeError,
-        ValidationError,
-        Exception,
-    ) as exc:
+    except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
+        breaker.record_failure()
+        logger.warning(
+            "Local Ollama classification transport failed (%s); activating deterministic fallback.",
+            type(exc).__name__,
+        )
+        fallback_cat = deterministic_fallback_classifier(anomalies)
+        classification = fallback_cat.value
+    except (json.JSONDecodeError, ValidationError, Exception) as exc:
         logger.warning(
             "Local Ollama classification failed or malformed (%s); activating deterministic fallback.",
             type(exc).__name__,

@@ -167,6 +167,12 @@ class Settings(BaseSettings):
 
     ollama_url: AnyHttpUrl = cast(AnyHttpUrl, "http://127.0.0.1:11434")
     ollama_model: str = Field(default="mistral", min_length=1, max_length=128)
+    ollama_connect_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    ollama_read_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    ollama_total_deadline_seconds: float = Field(default=8.0, gt=0.0, le=120.0)
+    ollama_max_predict_tokens: PositiveInt = 256
+    ollama_circuit_breaker_failures: PositiveInt = 3
+    ollama_circuit_breaker_cooldown_seconds: float = Field(default=30.0, gt=0.0, le=600.0)
     auth_signing_key: SecretStr = SecretStr("replace-with-a-long-random-secret")
     bootstrap_admin_username: str = Field(default="admin", min_length=1, max_length=64)
     bootstrap_admin_password: SecretStr = SecretStr("change-admin-password-in-production")

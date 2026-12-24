@@ -4,10 +4,16 @@ import json
 import logging
 from typing import Annotated, Any
 
+import httpx
 import ollama
 from pydantic import Field, StringConstraints, TypeAdapter
 
 from agents.state import AgentState
+from zylar.core.llm_resilience import (
+    build_ollama_client,
+    get_llm_circuit_breaker,
+    sanitize_untrusted_telemetry_text,
+)
 from zylar.core.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -22,9 +28,7 @@ MitigationPlanAdapter: TypeAdapter[list[MitigationStep]] = TypeAdapter(
 
 
 def _bound_untrusted_text(value: Any, max_len: int) -> str:
-    text = str(value if value is not None else "")
-    cleaned = "".join(ch if ch >= " " else " " for ch in text)
-    return cleaned.replace("</untrusted_telemetry>", "[/untrusted_telemetry]")[:max_len]
+    return sanitize_untrusted_telemetry_text(value, max_len)
 
 
 def _deterministic_mitigation_fallback(classification: str) -> list[str]:
@@ -45,6 +49,15 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
     if classification == "None" or risk_score < 20:
         return {"mitigation_plan": ["Monitor logs for future suspicious activity."]}
 
+    if state.get("defer_enrichment"):
+        return {"mitigation_plan": _deterministic_mitigation_fallback(classification)}
+
+    settings = get_settings()
+    breaker = get_llm_circuit_breaker(settings)
+    if not breaker.allow_request():
+        logger.info("LLM circuit breaker open; using deterministic mitigation fallback.")
+        return {"mitigation_plan": _deterministic_mitigation_fallback(classification)}
+
     bounded_intel = _bound_untrusted_text(json.dumps(intel, default=str), MAX_INTEL_CHARS)
     prompt = (
         "Generate a JSON array of 3 concise, advisory mitigation steps for an analyst to review.\n"
@@ -57,12 +70,9 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
     )
 
     try:
-        client = ollama.Client(
-            host=str(get_settings().ollama_url),
-            timeout=get_settings().request_timeout_seconds,
-        )
+        client = build_ollama_client(settings)
         response = client.chat(
-            model=get_settings().ollama_model,
+            model=settings.ollama_model,
             messages=[
                 {
                     "role": "system",
@@ -75,7 +85,7 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
                 },
                 {"role": "user", "content": prompt},
             ],
-            options={"temperature": 0.1},
+            options={"temperature": 0.1, "num_predict": settings.ollama_max_predict_tokens},
         )
         content = str(response["message"]["content"]).strip()
         if len(content) > MAX_RESPONSE_CHARS:
@@ -89,6 +99,14 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
         if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
             raise ValueError("Mitigation response must be a JSON array of strings")
         plan = MitigationPlanAdapter.validate_python(parsed)
+        breaker.record_success()
+    except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
+        breaker.record_failure()
+        logger.warning(
+            "Local Ollama mitigation transport failed (%s); using deterministic fallback.",
+            type(exc).__name__,
+        )
+        plan = _deterministic_mitigation_fallback(classification)
     except Exception as exc:
         logger.warning(
             "Local Ollama mitigation generation failed or malformed (%s); using deterministic fallback.",

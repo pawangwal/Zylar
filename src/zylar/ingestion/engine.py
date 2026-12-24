@@ -227,6 +227,7 @@ class CheckpointedIngestionWorker:
         payload: dict[str, Any] = {
             "raw_logs": raw_logs,
             "defer_persistence": defer_persistence,
+            "defer_enrichment": True,
         }
         if self._workflow_invoker is not None:
             return self._workflow_invoker(payload)

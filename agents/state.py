@@ -46,4 +46,5 @@ class AgentState(TypedDict, total=False):
     correlation_id: str
     actor: str
     defer_persistence: bool
+    defer_enrichment: bool
     incident_dto: Any

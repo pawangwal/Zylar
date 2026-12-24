@@ -57,6 +57,20 @@ class IncidentModel(Base):
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="NEW", server_default=text("'NEW'")
     )
+    enrichment_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="PENDING", server_default=text("'PENDING'")
+    )
+    enrichment_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    enrichment_next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    enrichment_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    enrichment_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    enrichment_last_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -67,6 +81,8 @@ class IncidentModel(Base):
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("id", uuid.uuid4())
         kwargs.setdefault("status", "NEW")
+        kwargs.setdefault("enrichment_status", "PENDING")
+        kwargs.setdefault("enrichment_attempts", 0)
         kwargs.setdefault("anomalous_events_count", 0)
         kwargs.setdefault("mitigation_plan", [])
         kwargs.setdefault("threat_intel", {})
@@ -93,6 +109,14 @@ class IncidentModel(Base):
             "status IN ('NEW', 'TRIAGED', 'INVESTIGATING', 'RESOLVED', 'CLOSED', 'FALSE_POSITIVE')",
             name="chk_incidents_valid_status",
         ),
+        CheckConstraint(
+            "enrichment_status IN ('PENDING', 'IN_PROGRESS', 'COMPLETE', 'FAILED', 'SKIPPED')",
+            name="chk_incidents_enrichment_status",
+        ),
+        CheckConstraint(
+            "enrichment_attempts >= 0",
+            name="chk_incidents_enrichment_attempts_nonneg",
+        ),
         CheckConstraint("length(trim(incident_id)) > 0", name="chk_incidents_id_not_blank"),
         CheckConstraint(
             "length(trim(attack_classification)) > 0", name="chk_incidents_classification_not_blank"
@@ -100,6 +124,7 @@ class IncidentModel(Base):
         CheckConstraint("length(trim(risk_category)) > 0", name="chk_incidents_category_not_blank"),
         Index("ix_incidents_created_at", "created_at"),
         Index("ix_incidents_status_risk", "status", "risk_score"),
+        Index("ix_incidents_enrichment_pending", "enrichment_status", "enrichment_next_retry_at"),
     )
 
 
