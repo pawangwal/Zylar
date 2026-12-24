@@ -81,6 +81,12 @@ class CircuitBreaker:
                 self._half_open_in_flight = False
                 self._opened_at = time.monotonic()
 
+    def release_half_open_probe(self) -> None:
+        """Releases an unused HALF_OPEN probe slot on non-transport errors without tripping OPEN."""
+        with self._lock:
+            if self._state == "HALF_OPEN":
+                self._half_open_in_flight = False
+
     def reset(self) -> None:
         with self._lock:
             self._state = "CLOSED"

@@ -109,7 +109,7 @@ def test_publish_report_artifact_atomic_cas_semantics(tmp_path: Path) -> None:
         )
         assert r_idem["status"] == "IDEMPOTENT_NOOP"
 
-        # Same version, differing bytes -> CONFLICT and v2 pointer untouched
+        # Same version, differing bytes -> CONFLICT, pointer untouched, and rejected file removed
         r_conf = report_agent.publish_report_artifact_atomic(
             incident_id="INC-CAS",
             fmt="json",
@@ -121,6 +121,8 @@ def test_publish_report_artifact_atomic_cas_semantics(tmp_path: Path) -> None:
         assert r_conf["status"] == "CONFLICT"
         assert r_conf["sha256"] == r1["sha256"]
         assert r_conf["relpath"] == r1["relpath"]
+        rejected_sha = hashlib.sha256(v2_alt).hexdigest()[:12]
+        assert not (v2_path.parent / f"v2.{rejected_sha}.json").exists()
 
         with session_factory() as s:
             row = s.execute(
@@ -239,6 +241,9 @@ def test_api_get_reports_pagination_numeric_version_and_bounds(
     # Corrupt JSON -> must be skipped
     (reports_root / "INC-BAD.json").write_text("{not-json", encoding="utf-8")
 
+    # Valid non-object JSON -> must be skipped without HTTP 500
+    (reports_root / "INC-LIST.json").write_text('["not", "an", "object"]', encoding="utf-8")
+
     monkeypatch.setattr(api_main, "_get_reports_dir", lambda: str(reports_root))
 
     async def _fake_user() -> UserPrincipal:
@@ -251,7 +256,7 @@ def test_api_get_reports_pagination_numeric_version_and_bounds(
         assert resp.status_code == 200
         body = resp.json()
         assert body["total"] == 2
-        assert body["skipped"] == 2
+        assert body["skipped"] == 3
         assert body["limit"] == 1
         assert body["offset"] == 0
         assert len(body["reports"]) == 1

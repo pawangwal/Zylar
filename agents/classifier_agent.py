@@ -157,6 +157,7 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
         "</untrusted_telemetry>"
     )
 
+    breaker_recorded = False
     try:
         client = build_ollama_client(settings)
         response = client.chat(
@@ -190,10 +191,12 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
             raise ValueError("LLM classification response must be a JSON object")
         validated_result = AttackClassificationResult.model_validate(parsed_json)
         breaker.record_success()
+        breaker_recorded = True
         classification = validated_result.category.value
 
     except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
         breaker.record_failure()
+        breaker_recorded = True
         logger.warning(
             "Local Ollama classification transport failed (%s); activating deterministic fallback.",
             type(exc).__name__,
@@ -207,5 +210,8 @@ def classify_attack_node(state: AgentState) -> dict[str, Any]:
         )
         fallback_cat = deterministic_fallback_classifier(anomalies)
         classification = fallback_cat.value
+    finally:
+        if not breaker_recorded:
+            breaker.release_half_open_probe()
 
     return {"attack_classification": classification}

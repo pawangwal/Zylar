@@ -138,8 +138,11 @@ def test_demo_mode_executes_in_isolated_environment(monkeypatch: pytest.MonkeyPa
                 )
             conn.commit()
 
+        from zylar.persistence.database import reset_database_manager
+
         monkeypatch.setenv("ZYLAR_DATABASE_URL", db_url)
         get_settings.cache_clear()
+        reset_database_manager()
         try:
             summary = run_demo_lifecycle(
                 mode="demo",
@@ -153,6 +156,7 @@ def test_demo_mode_executes_in_isolated_environment(monkeypatch: pytest.MonkeyPa
             assert summary["replay_duplicates_created"] == 0
             assert summary["worker_restart_resumed"] is True
         finally:
+            reset_database_manager()
             get_settings.cache_clear()
 
         with psycopg.connect(

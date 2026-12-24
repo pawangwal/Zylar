@@ -69,6 +69,7 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
         "</untrusted_telemetry>"
     )
 
+    breaker_recorded = False
     try:
         client = build_ollama_client(settings)
         response = client.chat(
@@ -100,8 +101,10 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
             raise ValueError("Mitigation response must be a JSON array of strings")
         plan = MitigationPlanAdapter.validate_python(parsed)
         breaker.record_success()
+        breaker_recorded = True
     except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
         breaker.record_failure()
+        breaker_recorded = True
         logger.warning(
             "Local Ollama mitigation transport failed (%s); using deterministic fallback.",
             type(exc).__name__,
@@ -113,5 +116,8 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
             type(exc).__name__,
         )
         plan = _deterministic_mitigation_fallback(classification)
+    finally:
+        if not breaker_recorded:
+            breaker.release_half_open_probe()
 
     return {"mitigation_plan": plan}

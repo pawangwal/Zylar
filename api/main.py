@@ -653,6 +653,7 @@ async def get_recent_logs(
 
 
 MAX_REPORT_FILE_BYTES = 1 * 1024 * 1024  # 1 MiB per JSON report
+MAX_REPORT_SCAN_ENTRIES = 1000
 
 
 @app.get("/api/reports")
@@ -660,7 +661,7 @@ async def get_reports(
     request: Request,
     current_user: Annotated[UserPrincipal, Depends(get_current_user)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=10000)] = 0,
 ) -> dict[str, Any]:
     """Fetches bounded, paginated incident reports for authenticated users."""
 
@@ -683,7 +684,7 @@ async def get_reports(
             return [], 0, 0
 
         candidates: list[Path] = []
-        for entry in sorted(root.iterdir()):
+        for entry in sorted(root.iterdir())[:MAX_REPORT_SCAN_ENTRIES]:
             try:
                 if _is_link_or_reparse(entry):
                     skipped += 1
@@ -695,7 +696,12 @@ async def get_reports(
                 candidates.append(entry)
             elif entry.is_dir():
                 versioned: list[tuple[int, str, Path]] = []
-                for p in entry.iterdir():
+                try:
+                    sub_entries = list(entry.iterdir())
+                except OSError:
+                    skipped += 1
+                    continue
+                for p in sub_entries:
                     try:
                         if _is_link_or_reparse(p) or not p.is_file() or p.name.startswith("."):
                             continue
@@ -717,20 +723,32 @@ async def get_reports(
                 if _stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & reparse):
                     skipped += 1
                     continue
-                if st.st_size > MAX_REPORT_FILE_BYTES:
+                if not _stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPORT_FILE_BYTES:
                     skipped += 1
-                    logger.warning("Skipping oversized report artifact (%d bytes).", st.st_size)
                     continue
-                resolved = candidate.resolve(strict=True)
-                resolved.relative_to(root)
-                fd = os.open(str(resolved), flags)
+                candidate.resolve(strict=True).relative_to(root)
+                fd = os.open(str(candidate), flags)
+                try:
+                    fst = os.fstat(fd)
+                    if not _stat.S_ISREG(fst.st_mode):
+                        os.close(fd)
+                        skipped += 1
+                        continue
+                except Exception:
+                    os.close(fd)
+                    raise
                 with os.fdopen(fd, "rb") as f:
                     raw = f.read(MAX_REPORT_FILE_BYTES + 1)
                 if len(raw) > MAX_REPORT_FILE_BYTES:
                     skipped += 1
                     logger.warning("Skipping report artifact that exceeded size cap during read.")
                     continue
-                loaded.append(json.loads(raw.decode("utf-8")))
+                parsed_doc = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed_doc, dict):
+                    skipped += 1
+                    logger.warning("Skipping non-object JSON report artifact.")
+                    continue
+                loaded.append(parsed_doc)
             except Exception as exc:
                 skipped += 1
                 logger.warning("Skipping unreadable report artifact (%s).", type(exc).__name__)

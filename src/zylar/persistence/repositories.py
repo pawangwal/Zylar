@@ -140,11 +140,17 @@ class IncidentRepository:
                 )
                 self._session.add(risk_rec)
 
+                raw_corr = (data.correlation_id or "").strip() or data.idempotency_key
+                safe_corr_id = (
+                    raw_corr
+                    if len(raw_corr) <= 64
+                    else f"key:{hashlib.sha256(raw_corr.encode('utf-8')).hexdigest()[:56]}"
+                )
                 audit_log = AuditLogModel(
                     actor=data.actor,
                     action="INCIDENT_CREATED",
                     incident_id=incident.id,
-                    correlation_id=data.correlation_id or data.idempotency_key,
+                    correlation_id=safe_corr_id,
                     details={
                         "incident_id": incident.incident_id,
                         "classification": incident.attack_classification,
@@ -219,16 +225,26 @@ class IncidentRepository:
         incident.status = new_status
         incident.updated_at = datetime.now(UTC)
 
+        from zylar.core.security import sanitize_audit_details
+
+        raw_corr = (correlation_id or "").strip() or "unknown"
+        safe_corr_id = (
+            raw_corr
+            if len(raw_corr) <= 64
+            else f"key:{hashlib.sha256(raw_corr.encode('utf-8')).hexdigest()[:56]}"
+        )
         audit_log = AuditLogModel(
             actor=actor,
             action="STATUS_CHANGE",
             incident_id=incident.id,
-            correlation_id=correlation_id,
-            details={
-                "old_status": old_status,
-                "new_status": new_status,
-                "reason": reason or "",
-            },
+            correlation_id=safe_corr_id,
+            details=sanitize_audit_details(
+                {
+                    "old_status": old_status,
+                    "new_status": new_status,
+                    "reason": reason or "",
+                }
+            ),
         )
         self._session.add(audit_log)
         self._session.flush()
@@ -556,7 +572,7 @@ class CheckpointRepository:
             eff_stmt_ms = (
                 statement_timeout_ms
                 if statement_timeout_ms is not None
-                else max(100, int(min_commit_headroom_seconds * 1000) if min_commit_headroom_seconds > 0 else 5000)
+                else max(5000, int(lock_timeout_ms))
             )
             _set_local_timeout_ms(self._session, "statement_timeout", eff_stmt_ms)
 
@@ -1026,15 +1042,25 @@ class CheckpointRepository:
                 )
                 error_details = f"{error_details}; {oversize_note}" if error_details else oversize_note
 
+            _valid_dlq_prefixes = ("es:", "es_hash:", "legacy-pk:", "payload_hash:")
             raw_doc_id = item.get("doc_id")
-            if raw_doc_id is None:
-                raw_doc_id = item.get("source_doc_id")
-            if raw_doc_id is None:
-                raw_doc_id = item.get("event_id")
-            source_doc_id = derive_dlq_source_doc_id(
-                doc_id=str(raw_doc_id) if raw_doc_id is not None else None,
-                raw_hash=str(raw_hash),
-            )
+            precomputed_src_doc_id = item.get("source_doc_id")
+            if (
+                (raw_doc_id is None or not str(raw_doc_id).strip())
+                and isinstance(precomputed_src_doc_id, str)
+                and precomputed_src_doc_id.startswith(_valid_dlq_prefixes)
+                and len(precomputed_src_doc_id) <= 256
+            ):
+                source_doc_id = precomputed_src_doc_id
+            else:
+                if raw_doc_id is None:
+                    raw_doc_id = precomputed_src_doc_id
+                if raw_doc_id is None:
+                    raw_doc_id = item.get("event_id")
+                source_doc_id = derive_dlq_source_doc_id(
+                    doc_id=str(raw_doc_id) if raw_doc_id is not None else None,
+                    raw_hash=str(raw_hash),
+                )
 
             records_to_insert.append(
                 {

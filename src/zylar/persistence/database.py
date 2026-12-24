@@ -16,34 +16,74 @@ from zylar.persistence.exceptions import (
 )
 
 
-def sanitize_db_url(url: str) -> str:
-    """Masks database passwords and sensitive components from URLs."""
+def _redact_url_for_log(raw_url: str, *, fallback: str = "[redacted-url]") -> str:
+    """Masks passwords, IPv6-safely formats hosts, and redacts sensitive query parameters."""
+    _sensitive_q = ("password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "sslpassword", "sslkey", "credential", "sig")
     try:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.password:
+        parsed = urllib.parse.urlsplit(raw_url)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_str = f":{parsed.port}" if parsed.port is not None else ""
+        if parsed.password is not None:
             user = parsed.username or ""
-            host = parsed.hostname or ""
-            port_str = f":{parsed.port}" if parsed.port else ""
             netloc = f"{user}:***@{host}{port_str}"
-            return urllib.parse.urlunsplit(
-                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-            )
-        return url
+        else:
+            netloc = parsed.netloc
+        query = parsed.query
+        if query:
+            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            redacted_pairs = [
+                (k, "***" if any(s in k.lower() for s in _sensitive_q) else v)
+                for k, v in pairs
+            ]
+            query = urllib.parse.urlencode(redacted_pairs)
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
     except Exception:
-        return "[redacted-database-url]"
+        return fallback
+
+
+def sanitize_db_url(url: str) -> str:
+    """Masks database passwords, sensitive query params, and IPv6-safe hosts from URLs."""
+    return _redact_url_for_log(url, fallback="[redacted-database-url]")
 
 
 def sanitize_error_message(exc: Exception, raw_url: str | None = None) -> str:
-    """Strips database credentials and passwords from exception messages."""
+    """Strips database credentials, decoded passwords, and sensitive query params from errors."""
     msg = str(exc)
     if raw_url:
+        secrets_to_scrub: set[str] = set()
         try:
             parsed = urllib.parse.urlsplit(raw_url)
             if parsed.password:
-                msg = msg.replace(parsed.password, "***")
+                secrets_to_scrub.add(parsed.password)
+                secrets_to_scrub.add(urllib.parse.unquote(parsed.password))
         except Exception:
             pass
-    return re.sub(r":([^/@:]+)@", ":***@", msg)
+        try:
+            from sqlalchemy.engine import make_url
+
+            sa_url = make_url(raw_url)
+            if sa_url.password:
+                secrets_to_scrub.add(sa_url.password)
+                secrets_to_scrub.add(urllib.parse.unquote(sa_url.password))
+        except Exception:
+            pass
+        for s in sorted(secrets_to_scrub, key=len, reverse=True):
+            if s:
+                msg = msg.replace(s, "***")
+    msg = re.sub(
+        r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@]+:)([^\s]+)(@)",
+        r"\1***\3",
+        msg,
+    )
+    msg = re.sub(
+        r"((?:password|passwd|pwd|sslpassword|token|secret)\s*=\s*)[^\s&;]+",
+        r"\1***",
+        msg,
+        flags=re.IGNORECASE,
+    )
+    return msg
 
 
 class DatabaseManager:
@@ -115,6 +155,7 @@ class DatabaseManager:
                 pool_timeout=self._settings.db_pool_timeout_seconds,
                 pool_recycle=self._settings.db_pool_recycle_seconds,
                 pool_pre_ping=self._settings.db_pool_pre_ping,
+                connect_args={"connect_timeout": min(10, int(self._settings.db_pool_timeout_seconds))},
             )
         except Exception as exc:
             sanitized = sanitize_error_message(exc, raw_url)

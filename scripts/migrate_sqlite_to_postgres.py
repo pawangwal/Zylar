@@ -72,6 +72,7 @@ def verify_record_level_correspondence(
     db_manager: DatabaseManager,
     allow_orphans: bool = False,
     mode: str = "merge",
+    session: Any | None = None,
 ) -> dict[str, Any]:
     """Verifies complete record-level correspondence from SQLite to PostgreSQL.
 
@@ -171,7 +172,11 @@ def verify_record_level_correspondence(
     matched_risk_pairs: list[dict[str, Any]] = []
     matched_pg_risk_ids: set[int] = set()
 
-    with db_manager.get_session() as session:
+    from contextlib import nullcontext
+
+    external_session = session is not None
+    session_cm = nullcontext(session) if external_session else db_manager.get_session()
+    with session_cm as session:
         # 1. Incident Correspondence
         for row in incidents_raw:
             inc_id = str(row["incident_id"]).strip()
@@ -607,11 +612,17 @@ def verify_record_level_correspondence(
             breakdown["user_history"]["matched"] += 1
 
     # Bidirectional Reconciliation: Target-Only Inventory
-    with db_manager.engine.connect() as pg_conn:
-        all_pg_inc_ids = set(pg_conn.execute(text("SELECT incident_id FROM incidents")).scalars().all())
-        all_pg_ips = set(pg_conn.execute(text("SELECT ip_address FROM ip_history")).scalars().all())
-        all_pg_users = set(pg_conn.execute(text("SELECT username FROM user_history")).scalars().all())
-        total_pg_risk = pg_conn.execute(text("SELECT count(*) FROM risk_history")).scalar() or 0
+    if external_session:
+        all_pg_inc_ids = set(session.execute(text("SELECT incident_id FROM incidents")).scalars().all())
+        all_pg_ips = set(session.execute(text("SELECT ip_address FROM ip_history")).scalars().all())
+        all_pg_users = set(session.execute(text("SELECT username FROM user_history")).scalars().all())
+        total_pg_risk = session.execute(text("SELECT count(*) FROM risk_history")).scalar() or 0
+    else:
+        with db_manager.engine.connect() as pg_conn:
+            all_pg_inc_ids = set(pg_conn.execute(text("SELECT incident_id FROM incidents")).scalars().all())
+            all_pg_ips = set(pg_conn.execute(text("SELECT ip_address FROM ip_history")).scalars().all())
+            all_pg_users = set(pg_conn.execute(text("SELECT username FROM user_history")).scalars().all())
+            total_pg_risk = pg_conn.execute(text("SELECT count(*) FROM risk_history")).scalar() or 0
 
     sqlite_inc_ids = {str(row["incident_id"]).strip() for row in incidents_raw}
     sqlite_ips = {str(row["ip_address"]).strip() for row in ip_raw if str(row["ip_address"]).strip()}
@@ -688,15 +699,17 @@ def migrate_sqlite_to_postgres(
         backup_sqlite_database(sqlite_path)
 
     conn = sqlite3.connect(str(sqlite_path))
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
+    try:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
 
-    # 1. Fetch raw SQLite records
-    incidents_raw = cursor.execute("SELECT * FROM incidents").fetchall()
-    ip_raw = cursor.execute("SELECT * FROM ip_history").fetchall()
-    user_raw = cursor.execute("SELECT * FROM user_history").fetchall()
-    risk_raw = cursor.execute("SELECT * FROM risk_history").fetchall()
-    conn.close()
+        # 1. Fetch raw SQLite records
+        incidents_raw = cursor.execute("SELECT * FROM incidents").fetchall()
+        ip_raw = cursor.execute("SELECT * FROM ip_history").fetchall()
+        user_raw = cursor.execute("SELECT * FROM user_history").fetchall()
+        risk_raw = cursor.execute("SELECT * FROM risk_history").fetchall()
+    finally:
+        conn.close()
 
     logger.info(
         "Extracted from SQLite: %d incidents, %d IP records, %d user records, %d risk records",
@@ -762,6 +775,11 @@ def migrate_sqlite_to_postgres(
             classification = str(row["attack_classification"] or "Unknown").strip() or "Unknown"
             category = str(row["risk_category"] or "Low").strip() or "Low"
 
+            row_keys = row.keys() if hasattr(row, "keys") else []
+            raw_status = (
+                str(row["status"] or "NEW").strip() if "status" in row_keys else "NEW"
+            ) or "NEW"
+
             new_uuid = uuid.uuid4()
             model = IncidentModel(
                 id=new_uuid,
@@ -774,7 +792,7 @@ def migrate_sqlite_to_postgres(
                 mitigation_plan=mitigation,
                 threat_intel=threat,
                 anomalous_events_count=anom_count,
-                status="NEW",
+                status=raw_status,
             )
             session.add(model)
             incident_id_to_uuid[inc_id] = new_uuid
@@ -782,11 +800,16 @@ def migrate_sqlite_to_postgres(
 
         session.flush()
 
-        # Step B: Migrate Risk History
+        # Step B: Migrate Risk History (idempotent; fail closed on orphans unless allow_orphans)
+        claimed_existing_risk_ids: set[int] = set()
         for row in risk_raw:
             rel_inc_id = str(row["incident_id"]).strip()
             parent_uuid = incident_id_to_uuid.get(rel_inc_id)
             if not parent_uuid:
+                if not allow_orphans:
+                    raise MigrationVerificationError(
+                        f"Orphan risk history row {row['id']} references missing incident '{rel_inc_id}'."
+                    )
                 logger.warning(
                     "Skipping orphan risk history row referencing missing incident %s",
                     rel_inc_id,
@@ -795,12 +818,32 @@ def migrate_sqlite_to_postgres(
 
             score = int(row["risk_score"] or 0)
             score = max(0, min(100, score))
+            risk_ts = parse_iso_datetime(
+                row["timestamp"], context=f"risk {row['id']} ({rel_inc_id})"
+            )
+
+            existing_candidates = session.execute(
+                select(RiskHistoryModel).where(
+                    RiskHistoryModel.incident_id == parent_uuid,
+                    RiskHistoryModel.risk_score == score,
+                )
+            ).scalars().all()
+            matched_existing = next(
+                (
+                    cand
+                    for cand in existing_candidates
+                    if cand.id not in claimed_existing_risk_ids
+                    and abs((cand.timestamp - risk_ts).total_seconds()) <= 2.0
+                ),
+                None,
+            )
+            if matched_existing is not None:
+                claimed_existing_risk_ids.add(matched_existing.id)
+                continue
 
             risk_model = RiskHistoryModel(
                 incident_id=parent_uuid,
-                timestamp=parse_iso_datetime(
-                    row["timestamp"], context=f"risk {row['id']} ({rel_inc_id})"
-                ),
+                timestamp=risk_ts,
                 risk_score=score,
             )
             session.add(risk_model)
@@ -870,12 +913,18 @@ def migrate_sqlite_to_postgres(
                 )
                 stats["migrated_user_history"] += 1
 
+        session.flush()
+
+        # Step E: Pre-commit record-level correspondence verification (rolls back on failure)
+        verification_manifest = verify_record_level_correspondence(
+            sqlite_path,
+            db_manager,
+            allow_orphans=allow_orphans,
+            mode=mode,
+            session=session,
+        )
         session.commit()
 
-    # Step E: Post-migration record-level correspondence verification
-    verification_manifest = verify_record_level_correspondence(
-        sqlite_path, db_manager, allow_orphans=allow_orphans, mode=mode
-    )
     stats["verification_manifest"] = verification_manifest
     return stats
 

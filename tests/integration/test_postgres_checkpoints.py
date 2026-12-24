@@ -463,7 +463,7 @@ def test_postgres_lease_truth_table_rejects_failed_unowned_processing_and_self_s
         uow.commit()
 
     # 4. Monotonic cursor rejects backward movement
-    t0 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
     with UnitOfWork(session_factory) as uow:
         assert uow.checkpoints is not None
         uow.checkpoints.advance_checkpoint(

@@ -168,6 +168,7 @@ def test_postgres_incident_crud_and_relationships(session_factory):
         result = uow.incidents.create_incident(create_dto)
         assert result.created is True
         assert result.incident.incident_id == create_dto.incident_id
+        uow.commit()
 
     # Verify persistence in a separate session
     session = session_factory()
@@ -204,6 +205,7 @@ def test_postgres_incident_update_status(session_factory):
 
     with UnitOfWork(session_factory) as uow:
         uow.incidents.create_incident(create_dto)
+        uow.commit()
 
     # Update status to INVESTIGATING
     with UnitOfWork(session_factory) as uow:
@@ -215,6 +217,7 @@ def test_postgres_incident_update_status(session_factory):
             reason="Confirmed malicious activity",
         )
         assert updated.status == "INVESTIGATING"
+        uow.commit()
 
     # Verify updated status and audit trail
     session = session_factory()
@@ -243,12 +246,14 @@ def test_postgres_idempotency_exact_duplicate(session_factory):
     with UnitOfWork(session_factory) as uow:
         res1 = uow.incidents.create_incident(dto1)
         assert res1.created is True
+        uow.commit()
 
     # Replay identical request
     with UnitOfWork(session_factory) as uow:
         res2 = uow.incidents.create_incident(dto2)
         assert res2.created is False
         assert res2.incident.id == res1.incident.id
+        uow.commit()
 
     # Verify row count in incidents is strictly 1
     session = session_factory()
@@ -267,6 +272,7 @@ def test_postgres_idempotency_conflicting_payload_raises(session_factory):
     with UnitOfWork(session_factory) as uow:
         res1 = uow.incidents.create_incident(dto1)
         assert res1.created is True
+        uow.commit()
 
     # Same idempotency key, but mismatched risk_score and classification
     dto_conflicting = make_test_incident(suffix, risk_score=95, classification="Exfiltration")
@@ -277,15 +283,15 @@ def test_postgres_idempotency_conflicting_payload_raises(session_factory):
 
 
 def test_postgres_idempotency_conflicting_mitigation_plan_raises(session_factory):
-    """Confirms that modifying the mitigation plan for the same idempotency key raises IdempotencyConflictError."""
+    """Confirms that modifying the mitigation plan for a strict (non-inc:v1:) key raises IdempotencyConflictError."""
     suffix = uuid.uuid4().hex[:8]
     dto1 = make_test_incident(suffix, mitigation_plan=["Block IP"])
 
     with UnitOfWork(session_factory) as uow:
         res1 = uow.incidents.create_incident(dto1)
         assert res1.created is True
+        uow.commit()
 
-    # Same key, changed mitigation_plan
     dto_conflicting = make_test_incident(
         suffix, mitigation_plan=["Block IP", "Isolate host subnet"]
     )
@@ -296,15 +302,15 @@ def test_postgres_idempotency_conflicting_mitigation_plan_raises(session_factory
 
 
 def test_postgres_idempotency_conflicting_threat_intel_raises(session_factory):
-    """Confirms that modifying threat intelligence for the same idempotency key raises IdempotencyConflictError."""
+    """Confirms that modifying threat intelligence for a strict (non-inc:v1:) key raises IdempotencyConflictError."""
     suffix = uuid.uuid4().hex[:8]
     dto1 = make_test_incident(suffix, threat_intel={"reputation": "malicious"})
 
     with UnitOfWork(session_factory) as uow:
         res1 = uow.incidents.create_incident(dto1)
         assert res1.created is True
+        uow.commit()
 
-    # Same key, changed threat_intel
     dto_conflicting = make_test_incident(
         suffix, threat_intel={"reputation": "malicious", "cve": "CVE-2026-1234"}
     )
@@ -329,6 +335,7 @@ def test_postgres_idempotency_conflicting_event_refs_raises(session_factory):
     with UnitOfWork(session_factory) as uow:
         res1 = uow.incidents.create_incident(dto1)
         assert res1.created is True
+        uow.commit()
 
     # Same key, divergent event references
     ref2 = EventRefData(
@@ -353,6 +360,7 @@ def test_postgres_idempotency_replay_does_not_increment_recurrence(session_facto
     with UnitOfWork(session_factory) as uow:
         res1 = uow.persist_incident_lifecycle(dto)
         assert res1.created is True
+        uow.commit()
 
     # Read baseline counts
     session = session_factory()
@@ -446,6 +454,7 @@ def test_postgres_offender_history_atomic_upsert(session_factory):
     # First offense
     with UnitOfWork(session_factory) as uow:
         uow.offenders.record_offenses([test_ip], [test_user], risk_score=60, timestamp=now)
+        uow.commit()
 
     session = session_factory()
     try:
@@ -468,6 +477,7 @@ def test_postgres_offender_history_atomic_upsert(session_factory):
     # Second offense for the same IP and user
     with UnitOfWork(session_factory) as uow:
         uow.offenders.record_offenses([test_ip], [test_user], risk_score=85, timestamp=now)
+        uow.commit()
 
     session = session_factory()
     try:
@@ -496,6 +506,7 @@ def test_postgres_concurrent_offender_updates(session_factory):
         for _ in range(4):
             with UnitOfWork(session_factory) as uow:
                 uow.offenders.record_offenses([target_ip], [], risk_score=50, timestamp=now)
+                uow.commit()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         futures = [executor.submit(worker_update) for _ in range(5)]
@@ -526,7 +537,9 @@ def test_postgres_concurrent_idempotency_inserts(session_factory):
 
     def worker_insert():
         with UnitOfWork(session_factory) as uow:
-            return uow.incidents.create_incident(dto)
+            res = uow.incidents.create_incident(dto)
+            uow.commit()
+            return res
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         futures = [executor.submit(worker_insert) for _ in range(4)]
@@ -556,6 +569,7 @@ def test_postgres_uow_avoids_incrementing_offender_on_duplicate(session_factory)
     with UnitOfWork(session_factory) as uow:
         res1 = uow.persist_incident_lifecycle(dto)
         assert res1.created is True
+        uow.commit()
 
     session = session_factory()
     try:
@@ -597,6 +611,7 @@ def test_postgres_idempotency_individual_event_ref_fields_and_multiplicity(sessi
     with UnitOfWork(session_factory) as uow:
         res = uow.incidents.create_incident(dto_base)
         assert res.created is True
+        uow.commit()
 
     # 1. Changing event_source individually raises IdempotencyConflictError
     ref_changed_src = EventRefData(
@@ -731,6 +746,7 @@ def test_postgres_idempotency_replay_without_event_id_stable_hash(session_factor
     with UnitOfWork(session_factory) as uow:
         res1 = uow.incidents.create_incident(dto)
         assert res1.created is True
+        uow.commit()
 
     # Replay with identical derived reference
     with UnitOfWork(session_factory) as uow:
@@ -748,6 +764,7 @@ def test_postgres_idempotency_replay_does_not_increment_audit_records(session_fa
     with UnitOfWork(session_factory) as uow:
         res1 = uow.persist_incident_lifecycle(dto)
         assert res1.created is True
+        uow.commit()
 
     session = session_factory()
     try:

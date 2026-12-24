@@ -122,7 +122,8 @@ DECLARE
     'risk_history',
     'ingestion_checkpoints',
     'dead_letter_events',
-    'worker_instances'
+    'worker_instances',
+    'report_artifacts'
   ];
 BEGIN
   FOREACH t IN ARRAY tbls LOOP
@@ -176,7 +177,8 @@ DECLARE
     'audit_logs',
     'ingestion_checkpoints',
     'dead_letter_events',
-    'worker_instances'
+    'worker_instances',
+    'report_artifacts'
   ];
 BEGIN
   FOREACH t IN ARRAY tbls LOOP

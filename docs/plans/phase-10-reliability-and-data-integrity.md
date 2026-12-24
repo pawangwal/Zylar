@@ -1,6 +1,6 @@
 # Phase 10 — Reliability and Data Integrity (Consolidated Implementation Plan)
 
-**Status:** Active local implementation plan (branch `phase-10-reliability-integrity`, isolated worktree `E:\ML Projects\Zylar-Phase-10`)
+**Status:** Locally implemented and verified (`M10.1`–`M10.8`) on branch `phase-10-reliability-integrity` (`E:\ML Projects\Zylar-Phase-10`) — awaiting explicit push/PR approval, hosted CI, and CodeRabbit qualification
 **Baseline:** `main` @ `d8c9c49d3292c1b63f59099f2a6b43fbc57880b5` (Phase 9 conditionally closed — non-production)
 **Target Database:** PostgreSQL `16.8-alpine` (no PG 17 `transaction_timeout`; uses shrinking per-statement `statement_timeout` + `lock_timeout` + `idle_in_transaction_session_timeout` + `min_commit_headroom`)
 **Canonical Programme Docs:** [remediation-roadmap.md](../remediation/remediation-roadmap.md), [findings-register.md](../remediation/findings-register.md), [progress-tracker.md](../remediation/progress-tracker.md), [target-state.md](../architecture/target-state.md), [definition-of-done.md](../engineering/definition-of-done.md)

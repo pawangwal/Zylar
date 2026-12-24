@@ -115,6 +115,7 @@ def test_m10_5_canonical_hash_and_llm_independent_idempotency():
     import unicodedata
 
     from agents.report_agent import extract_or_compute_raw_hash
+
     from zylar.domain.events import (
         compute_incident_idempotency_key,
         compute_raw_event_hash,

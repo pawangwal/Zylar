@@ -226,3 +226,85 @@ def test_post_commit_enrichment_claim_and_complete_and_retry() -> None:
         assert row.risk_score == 60
         assert row.mitigation_plan == ["Step A"]
         assert row.threat_intel["advisory_enrichment"] == {"summary": "advisory ok"}
+
+
+def test_half_open_probe_released_on_non_transport_exception() -> None:
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=0.05)
+    assert breaker.allow_request() is True
+    breaker.record_failure()
+    assert breaker.state == "OPEN"
+    import time
+
+    time.sleep(0.06)
+    # First probe allowed -> HALF_OPEN
+    assert breaker.allow_request() is True
+    assert breaker.state == "HALF_OPEN"
+    # Second concurrent request rejected while probe in flight
+    assert breaker.allow_request() is False
+    # Non-transport failure releases probe slot without wedging permanently
+    breaker.release_half_open_probe()
+    assert breaker.allow_request() is True
+
+
+def test_reap_expired_final_attempt_enrichment_transitions_to_failed() -> None:
+    from sqlalchemy import text
+
+    from zylar.ingestion.enrichment import reap_expired_final_attempt_enrichments
+
+    engine = create_engine("sqlite:///:memory:", future=True)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE incidents (
+                    id TEXT PRIMARY KEY,
+                    incident_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    attack_classification TEXT NOT NULL,
+                    risk_score INTEGER NOT NULL,
+                    risk_category TEXT NOT NULL,
+                    mitigation_plan TEXT NOT NULL DEFAULT '[]',
+                    threat_intel TEXT NOT NULL DEFAULT '{}',
+                    anomalous_events_count INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'NEW',
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    enrichment_status TEXT NOT NULL DEFAULT 'PENDING',
+                    enrichment_attempts INTEGER NOT NULL DEFAULT 0,
+                    enrichment_next_retry_at TEXT,
+                    enrichment_owner TEXT,
+                    enrichment_lease_expires_at TEXT,
+                    enrichment_last_error TEXT
+                )
+                """
+            )
+        )
+    sf = sessionmaker(bind=engine)
+    inc_uuid = uuid.uuid4()
+    with sf() as s:
+        s.add(
+            IncidentModel(
+                id=inc_uuid,
+                incident_id="ZYLAR-INC-STUCK1",
+                idempotency_key="inc:v1:" + "b" * 64,
+                timestamp=datetime.now(UTC),
+                attack_classification="Brute Force",
+                risk_score=50,
+                risk_category="Medium",
+                enrichment_status="IN_PROGRESS",
+                enrichment_attempts=3,
+                enrichment_owner="dead-worker",
+                enrichment_lease_expires_at=datetime.now(UTC) - timedelta(seconds=10),
+            )
+        )
+        s.commit()
+
+    with sf() as s:
+        assert reap_expired_final_attempt_enrichments(s, max_attempts=3) == 1
+        s.commit()
+    with sf() as s:
+        row = s.execute(select(IncidentModel).where(IncidentModel.id == inc_uuid)).scalar_one()
+        assert row.enrichment_status == "FAILED"
+        assert row.enrichment_owner is None
+        assert row.enrichment_lease_expires_at is None

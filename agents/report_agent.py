@@ -283,15 +283,21 @@ def publish_report_artifact_atomic(
         extension=fmt,
         base_dir=base_dir,
     )
+    created_file = False
     if target.exists():
+        if _is_reparse_or_symlink(target):
+            raise ValueError("Refusing to read symlink/reparse artifact target.")
         existing_digest = hashlib.sha256(target.read_bytes()).hexdigest()
         if existing_digest != digest:
             raise ValueError("Immutable artifact prefix collision detected.")
     else:
         _write_bytes_safely(target, data)
+        created_file = True
 
     if session_factory is None:
         return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+
+    from sqlalchemy.exc import IntegrityError
 
     with session_factory() as session:
         row = session.execute(
@@ -303,22 +309,37 @@ def publish_report_artifact_atomic(
             .with_for_update()
         ).scalar_one_or_none()
         if row is None:
-            row = ReportArtifactModel(
-                incident_id=incident_id,
-                format=fmt,
-                status="AVAILABLE",
-                current_version=content_version,
-                artifact_relpath=relpath,
-                content_sha256=digest,
-                artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
-                error_code=None,
-            )
-            session.add(row)
-            session.commit()
-            return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+            # Conflict-safe first insert: savepoint handles concurrent race cleanly across PG & SQLite
+            try:
+                with session.begin_nested():
+                    new_row = ReportArtifactModel(
+                        incident_id=incident_id,
+                        format=fmt,
+                        status="AVAILABLE",
+                        current_version=content_version,
+                        artifact_relpath=relpath,
+                        content_sha256=digest,
+                        artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
+                        error_code=None,
+                    )
+                    session.add(new_row)
+                    session.flush()
+                session.commit()
+                return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+            except IntegrityError:
+                row = session.execute(
+                    select(ReportArtifactModel)
+                    .where(
+                        ReportArtifactModel.incident_id == incident_id,
+                        ReportArtifactModel.format == fmt,
+                    )
+                    .with_for_update()
+                ).scalar_one()
 
         if content_version < int(row.current_version):
             session.rollback()
+            if created_file:
+                target.unlink(missing_ok=True)
             return {"status": "STALE_REJECTED", "relpath": row.artifact_relpath, "version": row.current_version}
 
         if content_version == int(row.current_version):
@@ -326,6 +347,8 @@ def publish_report_artifact_atomic(
                 session.rollback()
                 return {"status": "IDEMPOTENT_NOOP", "relpath": row.artifact_relpath, "sha256": digest, "version": content_version}
             session.rollback()
+            if created_file:
+                target.unlink(missing_ok=True)
             return {"status": "CONFLICT", "relpath": row.artifact_relpath, "sha256": row.content_sha256, "version": row.current_version}
 
         row.status = "AVAILABLE"
@@ -497,6 +520,8 @@ def _record_artifact_failure_if_absent(
     error_code: str,
 ) -> None:
     """Records a FAILED artifact row only if no row exists (never clobbers AVAILABLE)."""
+    from sqlalchemy.exc import IntegrityError
+
     try:
         with session_factory() as session:
             row = session.execute(
@@ -508,16 +533,21 @@ def _record_artifact_failure_if_absent(
                 .with_for_update()
             ).scalar_one_or_none()
             if row is None:
-                session.add(
-                    ReportArtifactModel(
-                        incident_id=incident_id,
-                        format=fmt,
-                        status="FAILED",
-                        current_version=0,
-                        error_code=error_code[:64],
-                    )
-                )
-                session.commit()
+                try:
+                    with session.begin_nested():
+                        session.add(
+                            ReportArtifactModel(
+                                incident_id=incident_id,
+                                format=fmt,
+                                status="FAILED",
+                                current_version=0,
+                                error_code=error_code[:64],
+                            )
+                        )
+                        session.flush()
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
     except Exception as exc:
         logger.warning(
             "Failed to persist artifact failure status for %s/%s (%s).",

@@ -115,6 +115,7 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
         "</untrusted_telemetry>"
     )
 
+    breaker_recorded = False
     try:
         client = build_ollama_client(settings)
         response = client.chat(
@@ -147,9 +148,11 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
             raise ValueError("Threat-intel response must be a JSON object")
         validated = ThreatIntelResult.model_validate(parsed)
         breaker.record_success()
+        breaker_recorded = True
         intel: dict[str, Any] = validated.model_dump()
     except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
         breaker.record_failure()
+        breaker_recorded = True
         logger.warning(
             "Local Ollama threat-intel transport failed (%s); using deterministic fallback.",
             type(exc).__name__,
@@ -171,5 +174,8 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
             "attacker_ips": [],
             "targeted_users": [],
         }
+    finally:
+        if not breaker_recorded:
+            breaker.release_half_open_probe()
 
     return {"threat_intel": intel}

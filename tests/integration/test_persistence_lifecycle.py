@@ -335,7 +335,7 @@ def test_workflow_deterministic_idempotency_without_upstream_key(isolated_report
     inc_id_1 = res1["incident_id"]
     assert inc_id_1.startswith("ZYLAR-INC-")
     derived_key = res1["report_content"]["idempotency_key"]
-    assert derived_key.startswith("batch:Brute Force:")
+    assert derived_key.startswith("inc:v1:")
 
     # Replay with identical anomalies and no explicit idempotency key
     res2 = generate_report_node(base_state)
@@ -379,6 +379,7 @@ def test_idempotency_conflict_on_changed_payload():
     with UnitOfWork() as uow:
         res1 = uow.persist_incident_lifecycle(dto1)
         assert res1.created is True
+        uow.commit()
 
     # Attempt to persist conflicting payload under the same idempotency key
     dto2 = IncidentCreate(

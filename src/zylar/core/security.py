@@ -337,10 +337,11 @@ def require_roles(*allowed_roles: Role | str) -> Callable[..., UserPrincipal]:
     return role_checker
 
 
-_URL_PASSWORD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:]+:)([^@]+)(@)")
-_BEARER_TOKEN_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9_\-\.]+", re.IGNORECASE)
+_URL_PASSWORD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@]+:)([^\s@]+)(@)")
+_BEARER_TOKEN_RE = re.compile(r"((?:Bearer|ApiKey|Basic)\s+)[A-Za-z0-9_\-\.\+/=:\%]+", re.IGNORECASE)
 _KV_SECRET_RE = re.compile(
-    r"((?:password|passwd|secret|token|api_?key)\s*[=:]\s*)[^\s,;&]+", re.IGNORECASE
+    r"""(["']?(?:password|passwd|pwd|secret|token|api_?key|sslpassword|passfile|signing_?key|credential|authorization)["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"']+)""",
+    re.IGNORECASE,
 )
 
 
@@ -412,6 +413,9 @@ def sanitize_audit_details(
             for item in data
         ]
         return items if isinstance(data, list) else type(data)(items)
+
+    if isinstance(data, (bytes, bytearray)):
+        return "[REDACTED_BYTES]"
 
     if isinstance(data, str):
         return _sanitize_string(data, max_str_len=max_str_len)

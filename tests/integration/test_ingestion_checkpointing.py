@@ -767,14 +767,15 @@ def test_pure_poison_commit_failure_rolls_back_retries_and_transitions_to_failed
         uow.checkpoints.get_or_create(stream_id, default_start_time=t0)
         uow.commit()
 
-    # 1. Poison hit with oversized payload (> 64 KiB) triggers ValueError inside quarantine_events()
-    oversized_hit = {
-        "_id": "doc-pure-poison-big",
+    # 1. Quarantine write failure rolls back, schedules backoff, and leaves checkpoint unadvanced
+    # (Note: M10.4 quarantines oversized payloads as bounded stubs instead of raising ValueError.)
+    poison_hit = {
+        "_id": "doc-pure-poison-quarantine-err",
         "_source": {"timestamp": "NOT_A_VALID_TS", "blob": "X" * 70_000},
-        "sort": [int(t_poison.timestamp() * 1000), "doc-pure-poison-big"],
+        "sort": [int(t_poison.timestamp() * 1000), "doc-pure-poison-quarantine-err"],
     }
     mock_es = MagicMock()
-    mock_es.search.return_value = {"hits": {"hits": [oversized_hit]}}
+    mock_es.search.return_value = {"hits": {"hits": [poison_hit]}}
 
     worker = CheckpointedIngestionWorker(
         stream_id=stream_id,
@@ -785,7 +786,11 @@ def test_pure_poison_commit_failure_rolls_back_retries_and_transitions_to_failed
         backoff_initial_seconds=5.0,
     )
 
-    res1 = worker.poll_and_process_batch()
+    with patch(
+        "zylar.persistence.repositories.CheckpointRepository.quarantine_events",
+        side_effect=RuntimeError("Simulated PG quarantine write failure"),
+    ):
+        res1 = worker.poll_and_process_batch()
     assert res1.status == "TRANSIENT_FAILURE"
     assert res1.retry_count == 1
     assert res1.checkpoint_timestamp == t0

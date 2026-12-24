@@ -41,6 +41,38 @@ def _db_now(session: Session) -> datetime:
     return datetime.now(UTC)
 
 
+def reap_expired_final_attempt_enrichments(
+    session: Session,
+    *,
+    max_attempts: int = DEFAULT_MAX_ENRICHMENT_ATTEMPTS,
+) -> int:
+    """Transitions expired IN_PROGRESS rows at attempt budget exhaustion to terminal FAILED."""
+    now = _db_now(session)
+    stmt = (
+        select(IncidentModel)
+        .where(
+            and_(
+                IncidentModel.enrichment_status == "IN_PROGRESS",
+                IncidentModel.enrichment_attempts >= max_attempts,
+                IncidentModel.enrichment_lease_expires_at.is_not(None),
+                IncidentModel.enrichment_lease_expires_at <= now,
+            )
+        )
+        .with_for_update(skip_locked=True)
+    )
+    rows = list(session.execute(stmt).scalars().all())
+    for row in rows:
+        row.enrichment_status = "FAILED"
+        row.enrichment_owner = None
+        row.enrichment_lease_expires_at = None
+        row.enrichment_next_retry_at = None
+        if not row.enrichment_last_error:
+            row.enrichment_last_error = "ENRICHMENT_LEASE_EXPIRED_MAX_ATTEMPTS"
+    if rows:
+        session.flush()
+    return len(rows)
+
+
 def claim_enrichment_incident(
     session: Session,
     owner_id: str,
@@ -50,6 +82,7 @@ def claim_enrichment_incident(
     max_attempts: int = DEFAULT_MAX_ENRICHMENT_ATTEMPTS,
 ) -> IncidentModel | None:
     """Claims one eligible PENDING/retryable/expired-lease incident for advisory enrichment."""
+    reap_expired_final_attempt_enrichments(session, max_attempts=max_attempts)
     now = _db_now(session)
     eligible = and_(
         IncidentModel.enrichment_attempts < max_attempts,
