@@ -105,10 +105,38 @@ def test_derive_event_reference_id_stable_without_event_id_uses_raw_hash():
     assert not ref_id1.startswith("unstable-")
 
 
-def test_derive_event_reference_id_unstable_fallback_when_no_data():
-    """If no source, hash, or content exists, documents unstable fallback."""
-    ref_id = derive_event_reference_id({}, event_src="soc_pipeline", raw_hash="")
-    assert ref_id.startswith("unstable-")
+def test_derive_event_reference_id_refuses_random_uuid_fallback():
+    """If no stable event ID, doc ID, or raw hash exists, fail closed instead of minting a random UUID."""
+    with pytest.raises(ValueError, match="refusing random UUID"):
+        derive_event_reference_id({}, event_src="soc_pipeline", raw_hash="")
+
+
+def test_m10_5_canonical_hash_and_llm_independent_idempotency():
+    import unicodedata
+
+    from agents.report_agent import extract_or_compute_raw_hash
+    from zylar.domain.events import (
+        compute_incident_idempotency_key,
+        compute_raw_event_hash,
+    )
+
+    # Single canonical hash parity across domain & report_agent (incl. Unicode NFC)
+    nfc_ev = {"event_id": "e1", "details": unicodedata.normalize("NFC", "caf\u00e9")}
+    nfd_ev = {"event_id": "e1", "details": unicodedata.normalize("NFD", "caf\u00e9")}
+    assert compute_raw_event_hash(nfc_ev) == compute_raw_event_hash(nfd_ev)
+    assert extract_or_compute_raw_hash(nfc_ev) == compute_raw_event_hash(nfc_ev)
+
+    # Full 64-char SHA-256 idempotency key independent of order & LLM output; rule_id distinguishes overlap
+    ev_a = ("zeek", "e1", "a" * 64, 1_700_000_000_000_000)
+    ev_b = ("zeek", "e2", "b" * 64, 1_700_000_001_000_000)
+    k1 = compute_incident_idempotency_key([ev_a, ev_b])
+    k2 = compute_incident_idempotency_key([ev_b, ev_a])
+    assert k1 == k2 and k1.startswith("inc:v1:") and len(k1) == len("inc:v1:") + 64
+    k_rule_1 = compute_incident_idempotency_key([ev_a, ev_b], deterministic_rule_id="BF-001")
+    k_rule_2 = compute_incident_idempotency_key([ev_a, ev_b], deterministic_rule_id="PS-001")
+    assert k_rule_1 != k_rule_2
+    with pytest.raises(ValueError, match="without constituent events"):
+        compute_incident_idempotency_key([])
 
 
 def test_compute_canonical_event_signature_is_deterministic():

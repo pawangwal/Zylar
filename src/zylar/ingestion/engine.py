@@ -691,6 +691,7 @@ class CheckpointedIngestionWorker:
             # Canonical lock ordering: verify & lock checkpoint row FIRST, then persist incident
             # lifecycle, dead-letter events, advance checkpoint, and release lease.
             # If ANY operation fails or StaleLeaseError fires, the entire transaction rolls back.
+            persisted_incident_result: Any = None
             with UnitOfWork(self._session_factory) as uow:
                 assert uow.checkpoints is not None
                 _, _, remaining_budget = uow.checkpoints.verify_write_lease(
@@ -703,7 +704,7 @@ class CheckpointedIngestionWorker:
 
                 if incident_dto is not None:
                     uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
-                    uow.persist_incident_lifecycle(
+                    persisted_incident_result = uow.persist_incident_lifecycle(
                         incident_dto,
                         source_ips=contributing_ips,
                         user_identifiers=contributing_users,
@@ -750,9 +751,22 @@ class CheckpointedIngestionWorker:
 
                 uow.commit()
 
-            # 9. Save file artifacts outside the transaction (failure does not compromise DB state)
+            # 9. Save file artifacts strictly using the authoritative persisted incident_id
             if incident_dto is not None:
-                report_content = workflow_result.get("report_content", {})
+                report_content = dict(workflow_result.get("report_content", {}) or {})
+                persisted_inc = getattr(persisted_incident_result, "incident", None)
+                if persisted_inc is not None and isinstance(
+                    getattr(persisted_inc, "incident_id", None), str
+                ):
+                    report_content["incident_id"] = persisted_inc.incident_id
+                    if getattr(persisted_inc, "attack_classification", None):
+                        report_content["attack_classification"] = (
+                            persisted_inc.attack_classification
+                        )
+                    if getattr(persisted_inc, "risk_score", None) is not None:
+                        report_content["risk_score"] = persisted_inc.risk_score
+                    if getattr(persisted_inc, "risk_category", None):
+                        report_content["risk_category"] = persisted_inc.risk_category
                 save_report_artifacts(report_content, incident_dto.mitigation_plan)
 
             return IngestionBatchResult(

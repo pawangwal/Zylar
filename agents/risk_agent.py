@@ -48,15 +48,21 @@ def calculate_risk_node(state: AgentState, policy: RiskPolicy | None = None) -> 
             "contributing_users": [],
         }
 
-    # Extract contributing entities canonically
+    # Extract contributing entities canonically (stripped; usernames lowercased)
     ips = sorted(
-        {str(a["source_ip"]) for a in anomalies if isinstance(a, dict) and a.get("source_ip")}
+        {
+            str(a["source_ip"]).strip()
+            for a in anomalies
+            if isinstance(a, dict) and a.get("source_ip") and str(a["source_ip"]).strip()
+        }
     )
     users = sorted(
         {
-            str(a.get("user") or a.get("username"))
+            str(a.get("user") or a.get("username")).strip().lower()
             for a in anomalies
-            if isinstance(a, dict) and (a.get("user") or a.get("username"))
+            if isinstance(a, dict)
+            and (a.get("user") or a.get("username"))
+            and str(a.get("user") or a.get("username")).strip()
         }
     )
 

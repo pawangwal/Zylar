@@ -467,8 +467,14 @@ def test_generate_report_node_canonical_batch_replay_and_conflict(isolated_repor
     out2 = generate_report_node(state1)
     assert out2["incident_id"] == inc_id_1
 
-    # Reusing the derived idempotency key with conflicting mitigation plan raises IdempotencyConflictError
+    # Advisory LLM mitigation wording drift must NOT break idempotent replay
+    state_advisory_drift = dict(state1)
+    state_advisory_drift["mitigation_plan"] = ["Advisory rephrased step"]
+    out_drift = generate_report_node(state_advisory_drift)
+    assert out_drift["incident_id"] == inc_id_1
+
+    # Reusing the derived idempotency key with conflicting deterministic risk score raises IdempotencyConflictError
     state_conflict = dict(state1)
-    state_conflict["mitigation_plan"] = ["Isolate host entire subnet"]
+    state_conflict["risk_score"] = 99
     with pytest.raises(IdempotencyConflictError, match="payload mismatch"):
         generate_report_node(state_conflict)

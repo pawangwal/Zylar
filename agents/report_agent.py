@@ -15,6 +15,7 @@ from fpdf import FPDF, XPos, YPos
 from agents.state import AgentState
 from zylar.analysis.risk_scoring import parse_valid_port
 from zylar.core.settings import get_settings
+from zylar.domain.events import compute_incident_idempotency_key, compute_raw_event_hash
 from zylar.persistence.dtos import EventRefData, IncidentCreate
 from zylar.persistence.unit_of_work import UnitOfWork
 
@@ -116,13 +117,19 @@ def extract_event_source(event_data: dict[str, Any]) -> str:
 
 
 def extract_or_compute_raw_hash(event_data: dict[str, Any]) -> str:
-    """Extracts valid 64-char hex hash or computes deterministic SHA-256 of canonical event fields."""
+    """Extracts valid 64-char hex hash or delegates to canonical `compute_raw_event_hash()`."""
     raw_hash = event_data.get("raw_event_hash")
     if isinstance(raw_hash, str) and len(raw_hash.strip()) == 64:
         return raw_hash.strip().lower()
-    hash_keys = sorted(k for k in event_data if k != "raw_event_hash")
-    canonical_repr = "|".join(f"{k}:{event_data[k]}" for k in hash_keys)
-    return hashlib.sha256(canonical_repr.encode("utf-8")).hexdigest()
+    hash_source = {k: v for k, v in event_data.items() if k != "raw_event_hash"}
+    return compute_raw_event_hash(hash_source)
+
+
+def _datetime_to_utc_micros(dt: datetime.datetime) -> int:
+    aware = dt.replace(tzinfo=datetime.UTC) if dt.tzinfo is None else dt.astimezone(datetime.UTC)
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
+    delta = aware - epoch
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
 def derive_event_reference_id(event_data: dict[str, Any], event_src: str, raw_hash: str) -> str:
@@ -130,7 +137,7 @@ def derive_event_reference_id(event_data: dict[str, Any], event_src: str, raw_ha
     1. Stable upstream event ID (event_id or id)
     2. Documented Elasticsearch/source document ID (_id or doc_id)
     3. Deterministic identity derived from source and raw hash: f'evt-{event_src}-{raw_hash[:16]}'
-    4. Explicit fallback only if no hash exists: f'unstable-{uuid.uuid4().hex[:12]}'
+    4. Raises ValueError if no deterministic identity exists (no random UUID fallback).
     """
     eid = event_data.get("event_id") or event_data.get("id")
     if eid and str(eid).strip():
@@ -143,8 +150,7 @@ def derive_event_reference_id(event_data: dict[str, Any], event_src: str, raw_ha
     if raw_hash and len(raw_hash) >= 16:
         return f"evt-{event_src}-{raw_hash[:16]}"
 
-    logger.warning("Event missing event_id, doc_id, and raw_hash; generating unstable fallback ID.")
-    return f"unstable-{uuid.uuid4().hex[:12]}"
+    raise ValueError("Event missing event_id, doc_id, and raw_hash; refusing random UUID identity.")
 
 
 def compute_canonical_event_signature(
@@ -156,11 +162,20 @@ def compute_canonical_event_signature(
     destination_port: int | None,
     user_identifier: str | None,
 ) -> str:
-    ts_str = event_ts.isoformat()
-    sip = source_ip or ""
-    dport = str(destination_port) if destination_port is not None else ""
-    user = user_identifier or ""
-    return f"{event_src}:{source_event_id}:{raw_hash}:{ts_str}:{sip}:{dport}:{user}"
+    """Encodes canonical event identity tuple as compact JSON array (no delimiter ambiguity)."""
+    return json.dumps(
+        [
+            event_src,
+            source_event_id,
+            raw_hash,
+            _datetime_to_utc_micros(event_ts),
+            source_ip or "",
+            destination_port if destination_port is not None else "",
+            user_identifier or "",
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
 def compute_canonical_batch_fingerprint(anomalies: list[dict[str, Any]] | None) -> str:
@@ -285,13 +300,13 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
     if state.get("attack_classification") == "None":
         return {"incident_id": "None", "report_content": {}}
 
-    candidate_incident_id = f"ZYLAR-INC-{uuid.uuid4().hex[:8].upper()}"
+    candidate_incident_id = f"ZYLAR-INC-{uuid.uuid4().hex[:16].upper()}"
     now_utc = datetime.datetime.now(datetime.UTC)
 
     # 1. Parse and extract constituent events canonically
     anomalies = state.get("anomalies") or []
     event_refs: list[EventRefData] = []
-    canonical_signatures: list[str] = []
+    event_identity_tuples: list[tuple[str, str, str, int]] = []
 
     for a in anomalies:
         raw_hash = extract_or_compute_raw_hash(a)
@@ -306,16 +321,9 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             else None
         )
 
-        sig = compute_canonical_event_signature(
-            event_src=event_src,
-            source_event_id=source_event_id,
-            raw_hash=raw_hash,
-            event_ts=event_ts,
-            source_ip=source_ip,
-            destination_port=dest_port,
-            user_identifier=user_id,
+        event_identity_tuples.append(
+            (event_src, source_event_id, raw_hash, _datetime_to_utc_micros(event_ts))
         )
-        canonical_signatures.append(sig)
 
         event_refs.append(
             EventRefData(
@@ -329,23 +337,19 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             )
         )
 
-    # 2. Establish stable idempotency key with deterministic identity semantics
+    # 2. Establish stable, LLM-independent deterministic idempotency key (no UUID fallback)
     idempotency_key = state.get("idempotency_key")
     if not idempotency_key:
-        if canonical_signatures:
-            canonical_signatures.sort()
-            sig_digest = hashlib.sha256(
-                "||".join(canonical_signatures).encode("utf-8")
-            ).hexdigest()[:24]
-            classification = str(state.get("attack_classification") or "Unknown")
-            idempotency_key = f"batch:{classification}:{sig_digest}"
-        else:
-            idempotency_key = f"unstable:no-events-{uuid.uuid4().hex[:12]}"
-            logger.warning(
-                "No upstream idempotency_key or constituent events found in state; "
-                "replay deduplication is not guaranteed for key %s",
-                idempotency_key,
-            )
+        det_res = state.get("detection_result")
+        det_rule_id = (
+            det_res.get("primary_rule_id")
+            if isinstance(det_res, dict) and det_res.get("primary_rule_id")
+            else None
+        )
+        idempotency_key = compute_incident_idempotency_key(
+            event_identity_tuples,
+            deterministic_rule_id=str(det_rule_id) if det_rule_id else None,
+        )
 
     # 3. Build validated DTO
     raw_threat = state.get("threat_intel")

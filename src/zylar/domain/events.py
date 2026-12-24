@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import unicodedata
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -14,15 +15,77 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 _HEX_64_PATTERN = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
+def _nfc_normalize_value(value: Any) -> Any:
+    """Recursively applies Unicode NFC normalization to strings and dict keys."""
+    if isinstance(value, str):
+        return unicodedata.normalize("NFC", value)
+    if isinstance(value, dict):
+        return {
+            _nfc_normalize_value(str(k)): _nfc_normalize_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_nfc_normalize_value(v) for v in value]
+    return value
+
+
 def compute_raw_event_hash(data: Any) -> str:
-    """Computes a deterministic SHA-256 hash from raw event data."""
-    if isinstance(data, (dict, list)):
-        payload = json.dumps(data, sort_keys=True, default=str, separators=(",", ":"))
+    """Computes the single canonical deterministic SHA-256 hash from raw event data.
+
+    Uses Unicode NFC normalization and sorted compact JSON serialization so identical
+    payloads hash identically across domain, ingestion, and reporting layers.
+    """
+    if isinstance(data, (dict, list, tuple)):
+        normalized = _nfc_normalize_value(data)
+        payload = json.dumps(
+            normalized,
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
     elif isinstance(data, bytes):
-        payload = data.decode("utf-8", errors="replace")
+        payload = unicodedata.normalize("NFC", data.decode("utf-8", errors="replace"))
     else:
-        payload = str(data)
+        payload = unicodedata.normalize("NFC", str(data))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_incident_idempotency_key(
+    event_tuples: Sequence[tuple[str, str, str, int]],
+    *,
+    deterministic_rule_id: str | None = None,
+) -> str:
+    """Derives an LLM-independent, deterministic full SHA-256 incident idempotency key.
+
+    Each element in `event_tuples` is `(event_source, source_event_id, raw_event_hash, event_ts_us_utc)`.
+    Never incorporates LLM output, classification phrasing, rule/policy version, or deploy version.
+    An optional `deterministic_rule_id` distinguishes legitimate overlapping rule-based incidents
+    referencing the same source events.
+    """
+    if not event_tuples:
+        raise ValueError(
+            "Cannot derive deterministic idempotency_key without constituent events."
+        )
+    canonical_events = sorted(
+        {
+            (
+                unicodedata.normalize("NFC", src.strip()),
+                unicodedata.normalize("NFC", eid.strip()),
+                h.strip().lower(),
+                int(ts_us),
+            )
+            for src, eid, h, ts_us in event_tuples
+        }
+    )
+    body: dict[str, Any] = {"events": [list(t) for t in canonical_events]}
+    if deterministic_rule_id and deterministic_rule_id.strip():
+        body["rule_id"] = unicodedata.normalize("NFC", deterministic_rule_id.strip())
+    encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    digest = hashlib.sha256(encoded).hexdigest()
+    return f"inc:v1:{digest}"
 
 
 class NormalizedEvent(BaseModel):

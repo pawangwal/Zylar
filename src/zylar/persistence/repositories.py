@@ -162,10 +162,18 @@ class IncidentRepository:
                 )
 
         except IntegrityError as exc:
+            diag = getattr(getattr(exc, "orig", None), "diag", None)
+            constraint_name = str(getattr(diag, "constraint_name", "") or "").lower()
             err_str = str(exc).lower()
-            # If the conflict is on the idempotency key (or incident_id in concurrent replays)
-            if "idempotency_key" in err_str or "incident_id" in err_str:
-                # Re-query the database for the conflicting record
+            is_ikey_conflict = (
+                constraint_name == "incidents_idempotency_key_key"
+                or (not constraint_name and "incidents_idempotency_key" in err_str)
+            )
+            is_inc_id_conflict = (
+                constraint_name == "incidents_incident_id_key"
+                or (not constraint_name and "incidents_incident_id" in err_str)
+            )
+            if is_ikey_conflict or is_inc_id_conflict:
                 conflicting = self.get_by_idempotency_key(data.idempotency_key)
                 if conflicting is not None:
                     if data.matches_existing(conflicting):
@@ -179,9 +187,8 @@ class IncidentRepository:
                         f"'{conflicting.incident_id}' (payload mismatch)."
                     ) from exc
 
-            # Distinguish check constraints or non-idempotency integrity violations
             raise ConstraintViolationError(
-                f"Integrity constraint violation during incident creation: {exc.orig or exc}"
+                f"Integrity constraint violation during incident creation ({constraint_name or type(exc.orig).__name__ if exc.orig else 'IntegrityError'})."
             ) from exc
         except DBAPIError as exc:
             raise PersistenceError(f"Database error during incident creation: {exc}") from exc
@@ -279,16 +286,17 @@ class OffenderHistoryRepository:
         risk_score: int,
         timestamp: datetime,
     ) -> None:
-        """Atomically increments offense counts and refreshes last seen timestamps.
+        """Atomically increments offense counts and refreshes last_seen monotonically.
 
-        Safe against concurrent worker races.
+        Normalizes, deduplicates, and sorts keys ascending before upsert to eliminate
+        intra-batch double-counting and cross-writer deadlock risk. Older timestamps
+        never regress `last_seen` or `last_risk_score`.
         """
-        clean_ips = [ip.strip() for ip in ips if ip and ip.strip()]
-        clean_users = [u.strip() for u in users if u and u.strip()]
+        clean_ips = sorted({ip.strip() for ip in ips if ip and ip.strip()})
+        clean_users = sorted({u.strip().lower() for u in users if u and u.strip()})
+        norm_ts = _ensure_utc(timestamp) or datetime.now(UTC)
 
-        # Check if running against PostgreSQL
-        bind = self._session.bind
-        is_pg = bind is not None and getattr(bind.dialect, "name", "") == "postgresql"
+        is_pg = _is_postgresql_session(self._session)
 
         for ip in clean_ips:
             if is_pg:
@@ -297,15 +305,21 @@ class OffenderHistoryRepository:
                     .values(
                         ip_address=ip,
                         offense_count=1,
-                        last_seen=timestamp,
+                        last_seen=norm_ts,
                         last_risk_score=risk_score,
                     )
                     .on_conflict_do_update(
                         index_elements=[IPHistoryModel.ip_address],
                         set_={
                             "offense_count": IPHistoryModel.offense_count + 1,
-                            "last_seen": timestamp,
-                            "last_risk_score": risk_score,
+                            "last_seen": case(
+                                (norm_ts >= IPHistoryModel.last_seen, norm_ts),
+                                else_=IPHistoryModel.last_seen,
+                            ),
+                            "last_risk_score": case(
+                                (norm_ts >= IPHistoryModel.last_seen, risk_score),
+                                else_=IPHistoryModel.last_risk_score,
+                            ),
                             "updated_at": func.now(),
                         },
                     )
@@ -315,14 +329,16 @@ class OffenderHistoryRepository:
                 existing_ip = self.get_ip_history(ip)
                 if existing_ip is not None:
                     existing_ip.offense_count += 1
-                    existing_ip.last_seen = timestamp
-                    existing_ip.last_risk_score = risk_score
+                    existing_ts = _ensure_utc(existing_ip.last_seen)
+                    if existing_ts is None or norm_ts >= existing_ts:
+                        existing_ip.last_seen = norm_ts
+                        existing_ip.last_risk_score = risk_score
                 else:
                     self._session.add(
                         IPHistoryModel(
                             ip_address=ip,
                             offense_count=1,
-                            last_seen=timestamp,
+                            last_seen=norm_ts,
                             last_risk_score=risk_score,
                         )
                     )
@@ -334,15 +350,21 @@ class OffenderHistoryRepository:
                     .values(
                         username=user,
                         offense_count=1,
-                        last_seen=timestamp,
+                        last_seen=norm_ts,
                         last_risk_score=risk_score,
                     )
                     .on_conflict_do_update(
                         index_elements=[UserHistoryModel.username],
                         set_={
                             "offense_count": UserHistoryModel.offense_count + 1,
-                            "last_seen": timestamp,
-                            "last_risk_score": risk_score,
+                            "last_seen": case(
+                                (norm_ts >= UserHistoryModel.last_seen, norm_ts),
+                                else_=UserHistoryModel.last_seen,
+                            ),
+                            "last_risk_score": case(
+                                (norm_ts >= UserHistoryModel.last_seen, risk_score),
+                                else_=UserHistoryModel.last_risk_score,
+                            ),
                             "updated_at": func.now(),
                         },
                     )
@@ -352,14 +374,16 @@ class OffenderHistoryRepository:
                 existing_user = self.get_user_history(user)
                 if existing_user is not None:
                     existing_user.offense_count += 1
-                    existing_user.last_seen = timestamp
-                    existing_user.last_risk_score = risk_score
+                    existing_ts = _ensure_utc(existing_user.last_seen)
+                    if existing_ts is None or norm_ts >= existing_ts:
+                        existing_user.last_seen = norm_ts
+                        existing_user.last_risk_score = risk_score
                 else:
                     self._session.add(
                         UserHistoryModel(
                             username=user,
                             offense_count=1,
-                            last_seen=timestamp,
+                            last_seen=norm_ts,
                             last_risk_score=risk_score,
                         )
                     )

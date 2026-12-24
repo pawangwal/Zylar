@@ -43,33 +43,31 @@ class IncidentCreate:
     def matches_existing(self, existing: IncidentModel) -> bool:
         """Determines whether an existing incident matches this creation payload.
 
-        Used to differentiate true idempotent replays from conflicting payload requests.
-        Verifies classification, risk score, category, anomalous events count,
-        mitigation plan, threat intelligence, and constituent event references.
+        Compares deterministic authoritative fields using exact UTC microsecond event
+        timestamps. Advisory LLM-generated fields (`mitigation_plan`, `threat_intel`)
+        are intentionally excluded so harmless enrichment drift never breaks idempotent replay.
         """
         if (
-            existing.attack_classification != self.attack_classification
+            existing.anomalous_events_count != self.anomalous_events_count
             or existing.risk_score != self.risk_score
             or existing.risk_category != self.risk_category
-            or existing.anomalous_events_count != self.anomalous_events_count
-            or (existing.mitigation_plan or []) != (self.mitigation_plan or [])
-            or (existing.threat_intel or {}) != (self.threat_intel or {})
         ):
             return False
 
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+
         def _ref_identity(
             r: Any,
-        ) -> tuple[str, str, str, float, str | None, int | None, str | None]:
+        ) -> tuple[str, str, str, int, str | None, int | None, str | None]:
             ts = r.event_timestamp
-            if ts.tzinfo is None:
-                ts_epoch = ts.replace(tzinfo=UTC).timestamp()
-            else:
-                ts_epoch = ts.astimezone(UTC).timestamp()
+            aware = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+            delta = aware - epoch
+            ts_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
             return (
                 r.event_source,
                 r.source_event_id,
                 r.raw_event_hash,
-                round(ts_epoch, 3),
+                ts_us,
                 r.source_ip,
                 r.destination_port,
                 r.user_identifier,
