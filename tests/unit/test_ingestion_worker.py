@@ -347,6 +347,25 @@ def test_worker_atomic_transaction_persists_incident_and_checkpoint(mock_uow_ctx
         }
     )
 
+    from types import SimpleNamespace
+
+    mock_uow_ctx.persist_incident_lifecycle.return_value = SimpleNamespace(
+        created=True,
+        idempotency_key=sample_dto.idempotency_key,
+        incident=SimpleNamespace(
+            incident_id=sample_dto.incident_id,
+            idempotency_key=sample_dto.idempotency_key,
+            timestamp=sample_dto.timestamp,
+            attack_classification=sample_dto.attack_classification,
+            risk_category=sample_dto.risk_category,
+            risk_score=sample_dto.risk_score,
+            threat_intel=sample_dto.threat_intel,
+            mitigation_plan=sample_dto.mitigation_plan,
+            anomalous_events_count=sample_dto.anomalous_events_count,
+            report_content_version=1,
+        ),
+    )
+
     worker = CheckpointedIngestionWorker(
         stream_id="test-stream",
         worker_id="test-worker",

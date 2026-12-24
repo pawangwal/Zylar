@@ -322,3 +322,39 @@ def test_reap_expired_final_attempt_enrichment_transitions_to_failed() -> None:
         assert row.enrichment_status == "FAILED"
         assert row.enrichment_owner is None
         assert row.enrichment_lease_expires_at is None
+
+
+def test_run_with_deadline_holds_capacity_until_slow_thread_finishes() -> None:
+    """P10-FINAL-06: caller timeout must NOT release in-flight slot before thread terminates."""
+    import threading
+    import time
+
+    from zylar.core.llm_resilience import LLMCapacityExhaustedError, run_with_deadline
+
+    sem = threading.BoundedSemaphore(1)
+    release = threading.Event()
+    started = threading.Event()
+
+    def _slow() -> str:
+        started.set()
+        release.wait(timeout=5.0)
+        return "done"
+
+    with pytest.raises(TimeoutError):
+        run_with_deadline(_slow, time.monotonic() + 0.05, max_in_flight_semaphore=sem)
+
+    assert started.is_set()
+    # While slow thread is still draining, a second call MUST be rejected (bounded capacity)
+    with pytest.raises(LLMCapacityExhaustedError):
+        run_with_deadline(lambda: "fast", time.monotonic() + 1.0, max_in_flight_semaphore=sem)
+
+    # Once underlying thread terminates, capacity is released cleanly
+    release.set()
+    time.sleep(0.05)
+    assert run_with_deadline(lambda: "ok", time.monotonic() + 1.0, max_in_flight_semaphore=sem) == "ok"
+
+
+def test_settings_rejects_enrichment_lease_shorter_than_llm_deadline() -> None:
+    """P10-FINAL-06: validate supported lease and deadline configuration relationship."""
+    with pytest.raises(ValueError, match="enrichment_lease_seconds"):
+        Settings(enrichment_lease_seconds=3, ollama_total_deadline_seconds=8.0)

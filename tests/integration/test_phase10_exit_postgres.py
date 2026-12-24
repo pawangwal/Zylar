@@ -22,20 +22,24 @@ from sqlalchemy.orm import sessionmaker
 
 from zylar.core.llm_resilience import reset_llm_circuit_breaker
 from zylar.domain.events import (
+    compute_legacy_phase9_event_signature,
     compute_legacy_phase9_idempotency_key,
     compute_legacy_phase9_raw_event_hash,
 )
+from zylar.ingestion.engine import CheckpointedIngestionWorker
 from zylar.ingestion.enrichment import (
     _persist_enrichment_failure,
     claim_enrichment_incident,
     enrich_incident_post_commit,
+    reconcile_pending_reports,
 )
-from zylar.persistence.exceptions import FencedLeaseError
+from zylar.persistence.exceptions import FencedLeaseError, IdempotencyConflictError
 from zylar.persistence.models import (
     DeadLetterEventModel,
     IncidentEventRefModel,
     IncidentModel,
     IPHistoryModel,
+    ReportArtifactModel,
 )
 from zylar.persistence.repositories import CheckpointRepository
 from zylar.persistence.unit_of_work import UnitOfWork
@@ -174,7 +178,7 @@ def test_pg16_historical_phase9_replay_and_offender_dedup() -> None:
         "user": f"op_{tag}",
     }
     legacy_hash = compute_legacy_phase9_raw_event_hash(ev)
-    sig = report_agent.compute_canonical_event_signature(
+    sig = compute_legacy_phase9_event_signature(
         event_src="zeek",
         source_event_id=ev["event_id"],
         raw_hash=legacy_hash,
@@ -415,4 +419,381 @@ def test_pg16_populated_0005_and_legacy_0006_upgrade_matrix() -> None:
         with admin_engine.connect() as conn:
             for db in (db_name_0005, db_name_0006):
                 conn.execute(text(f'DROP DATABASE IF EXISTS "{db}" (FORCE)'))
+        admin_engine.dispose()
+
+
+def test_pg16_canonical_replay_risk_drift_and_concurrent_offender_dedup() -> None:
+    """P10-FINAL-01 real PG: recurrence/policy score drift & concurrent replay never duplicate or conflict."""
+    sf, engine = _make_pg_sf()
+    tag = uuid.uuid4().hex[:8]
+    ip = f"198.51.100.{int(tag[:2], 16) % 200 + 20}"
+    ev_ts = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    ev = {
+        "event_id": f"drift-pg-{tag}",
+        "source": "zeek",
+        "timestamp": ev_ts.isoformat().replace("+00:00", "Z"),
+        "source_ip": ip,
+        "destination_port": 22,
+        "user": f"u_{tag}",
+    }
+    try:
+        # 1. Initial persist (score=50)
+        out1 = generate_report_node(
+            {
+                "anomalies": [ev],
+                "attack_classification": "Brute Force",
+                "risk_score": 50,
+                "risk_category": "Medium",
+                "mitigation_plan": ["Initial Step"],
+                "defer_persistence": True,
+            }
+        )
+        with UnitOfWork(sf) as uow:
+            r1 = uow.persist_incident_lifecycle(out1["incident_dto"])
+            uow.commit()
+            assert r1.created is True
+            inc_id = r1.incident.incident_id
+
+        # 2. Replay after offender recurrence / scoring-policy change (score=92, Critical, drifted class)
+        barrier = threading.Barrier(3)
+        replay_results: list[tuple[bool, str, int]] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def _concurrent_replay(score: int, cat: str, cls_name: str) -> None:
+            try:
+                dto_out = generate_report_node(
+                    {
+                        "anomalies": [ev],
+                        "attack_classification": cls_name,
+                        "risk_score": score,
+                        "risk_category": cat,
+                        "mitigation_plan": ["Drifted Step"],
+                        "defer_persistence": True,
+                    }
+                )
+                barrier.wait(timeout=5)
+                with UnitOfWork(sf) as uow:
+                    rr = uow.persist_incident_lifecycle(dto_out["incident_dto"])
+                    uow.commit()
+                    with lock:
+                        replay_results.append(
+                            (rr.created, rr.incident.incident_id, rr.incident.risk_score)
+                        )
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_concurrent_replay, args=(80, "High", "Brute Force")),
+            threading.Thread(target=_concurrent_replay, args=(95, "Critical", "Credential Access")),
+            threading.Thread(target=_concurrent_replay, args=(65, "Medium", "Brute Force")),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+
+        assert not errors
+        assert len(replay_results) == 3
+        assert all(created is False and iid == inc_id and rs == 50 for created, iid, rs in replay_results)
+
+        with sf() as s:
+            ip_row = s.execute(
+                select(IPHistoryModel).where(IPHistoryModel.ip_address == ip)
+            ).scalar_one()
+            assert ip_row.offense_count == 1
+            inc_count = s.execute(
+                text("SELECT count(*) FROM incidents WHERE idempotency_key = :k"),
+                {"k": out1["incident_dto"].idempotency_key},
+            ).scalar_one()
+            assert inc_count == 1
+
+        # 3. Explicit caller-provided key with mismatched payload STILL raises IdempotencyConflictError
+        exp_key = f"explicit-pg-{tag}"
+        out_e1 = generate_report_node(
+            {
+                "idempotency_key": exp_key,
+                "anomalies": [ev],
+                "attack_classification": "Brute Force",
+                "risk_score": 40,
+                "risk_category": "Low",
+                "defer_persistence": True,
+            }
+        )
+        out_e2 = generate_report_node(
+            {
+                "idempotency_key": exp_key,
+                "anomalies": [ev],
+                "attack_classification": "Brute Force",
+                "risk_score": 90,
+                "risk_category": "Critical",
+                "defer_persistence": True,
+            }
+        )
+        with UnitOfWork(sf) as uow:
+            uow.persist_incident_lifecycle(out_e1["incident_dto"])
+            uow.commit()
+        with pytest.raises(IdempotencyConflictError):
+            with UnitOfWork(sf) as uow:
+                uow.persist_incident_lifecycle(out_e2["incident_dto"])
+                uow.commit()
+    finally:
+        engine.dispose()
+
+
+def test_pg16_historical_phase9_over_20_overlap_and_ambiguity() -> None:
+    """P10-FINAL-08 real PG: >20 non-legacy overlapping incidents must not hide a Phase 9 `batch:` match."""
+    sf, engine = _make_pg_sf()
+    tag = uuid.uuid4().hex[:8]
+    ev_ts = datetime(2026, 12, 19, 8, 0, 0, tzinfo=UTC)
+    ev = {
+        "event_id": f"p9-ov-{tag}",
+        "source": "zeek",
+        "timestamp": ev_ts.isoformat().replace("+00:00", "Z"),
+        "source_ip": "198.51.100.77",
+        "destination_port": 443,
+        "user": f"ov_{tag}",
+    }
+    legacy_hash = compute_legacy_phase9_raw_event_hash(ev)
+    sig = compute_legacy_phase9_event_signature(
+        event_src="zeek",
+        source_event_id=ev["event_id"],
+        raw_hash=legacy_hash,
+        event_ts=ev_ts,
+        source_ip=ev["source_ip"],
+        destination_port=443,
+        user_identifier=ev["user"],
+    )
+    legacy_key = compute_legacy_phase9_idempotency_key("Brute Force", [sig])
+    target_inc_id = f"ZYLAR-INC-P9OV-{tag.upper()}"
+    try:
+        with sf() as s:
+            # Insert 25 overlapping non-legacy incidents sharing the same anchor event FIRST
+            for idx in range(25):
+                other = IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id=f"ZYLAR-INC-NL-{tag}-{idx}",
+                    idempotency_key=f"inc:v1:{hashlib.sha256(f'nl-{tag}-{idx}'.encode()).hexdigest()}",
+                    timestamp=ev_ts,
+                    attack_classification="Brute Force",
+                    risk_score=30,
+                    risk_category="Low",
+                    anomalous_events_count=1,
+                )
+                s.add(other)
+                s.flush()
+                s.add(
+                    IncidentEventRefModel(
+                        incident_id=other.id,
+                        event_source="zeek",
+                        source_event_id=ev["event_id"],
+                        raw_event_hash="0" * 64,
+                        source_ip=ev["source_ip"],
+                        destination_port=443,
+                        user_identifier=ev["user"],
+                        event_timestamp=ev_ts,
+                    )
+                )
+            # Now insert the actual Phase 9 `batch:` incident using fallback-only key
+            p9_inc = IncidentModel(
+                id=uuid.uuid4(),
+                incident_id=target_inc_id,
+                idempotency_key=f"batch:Brute Force:alt-{tag}",
+                timestamp=ev_ts,
+                attack_classification="Brute Force",
+                risk_score=55,
+                risk_category="Medium",
+                anomalous_events_count=1,
+            )
+            s.add(p9_inc)
+            s.flush()
+            s.add(
+                IncidentEventRefModel(
+                    incident_id=p9_inc.id,
+                    event_source="zeek",
+                    source_event_id=ev["event_id"],
+                    raw_event_hash=legacy_hash,
+                    source_ip=ev["source_ip"],
+                    destination_port=443,
+                    user_identifier=ev["user"],
+                    event_timestamp=ev_ts,
+                )
+            )
+            s.commit()
+
+        out = generate_report_node(
+            {
+                "anomalies": [ev],
+                "attack_classification": "Brute Force",
+                "risk_score": 88,
+                "risk_category": "Critical",
+                "defer_persistence": True,
+            }
+        )
+        with UnitOfWork(sf) as uow:
+            res = uow.persist_incident_lifecycle(out["incident_dto"])
+            uow.commit()
+            assert res.created is False
+            assert res.incident.incident_id == target_inc_id
+
+        # Add a second matching `batch:` candidate -> MUST raise IdempotencyConflictError (ambiguous)
+        with sf() as s:
+            dup_p9 = IncidentModel(
+                id=uuid.uuid4(),
+                incident_id=f"ZYLAR-INC-P9AMB-{tag.upper()}",
+                idempotency_key=legacy_key,
+                timestamp=ev_ts,
+                attack_classification="Brute Force",
+                risk_score=55,
+                risk_category="Medium",
+                anomalous_events_count=1,
+            )
+            s.add(dup_p9)
+            s.flush()
+            s.add(
+                IncidentEventRefModel(
+                    incident_id=dup_p9.id,
+                    event_source="zeek",
+                    source_event_id=ev["event_id"],
+                    raw_event_hash=legacy_hash,
+                    source_ip=ev["source_ip"],
+                    destination_port=443,
+                    user_identifier=ev["user"],
+                    event_timestamp=ev_ts,
+                )
+            )
+            s.commit()
+
+        # Verify fallback ambiguity (no exact key match, 2 matching batch:% rows) raises conflict
+        out_amb = generate_report_node(
+            {
+                "anomalies": [ev],
+                "attack_classification": "Brute Force",
+                "risk_score": 88,
+                "risk_category": "Critical",
+                "defer_persistence": True,
+            }
+        )
+        out_amb["incident_dto"].legacy_idempotency_keys = []
+        with pytest.raises(IdempotencyConflictError, match="Ambiguous historical"):
+            with UnitOfWork(sf) as uow:
+                uow.persist_incident_lifecycle(out_amb["incident_dto"])
+                uow.commit()
+    finally:
+        engine.dispose()
+
+
+def test_pg16_report_reconciliation_recovers_missing_and_outdated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P10-FINAL-02 real PG: bounded report reconciliation recovers missing and outdated reports without re-enriching."""
+    sf, engine = _make_pg_sf()
+    monkeypatch.setattr(report_agent, "REPORTS_DIR", tmp_path / "reports")
+    inc_id = f"ZYLAR-INC-REC-{uuid.uuid4().hex[:8].upper()}"
+    try:
+        with sf() as s:
+            s.add(
+                IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id=inc_id,
+                    idempotency_key=f"inc:v1:{hashlib.sha256(inc_id.encode()).hexdigest()}",
+                    timestamp=datetime.now(UTC),
+                    attack_classification="Brute Force",
+                    risk_score=65,
+                    risk_category="Medium",
+                    mitigation_plan=["Review auth logs"],
+                    enrichment_status="COMPLETE",
+                    report_content_version=2,
+                )
+            )
+            s.commit()
+
+        outcomes = reconcile_pending_reports(sf, max_per_cycle=5, base_dir=tmp_path / "reports")
+        assert any(o.get("incident_id") == inc_id for o in outcomes)
+        with sf() as s:
+            j_row = s.execute(
+                select(ReportArtifactModel).where(
+                    ReportArtifactModel.incident_id == inc_id,
+                    ReportArtifactModel.format == "json",
+                )
+            ).scalar_one()
+            assert j_row.status == "AVAILABLE"
+            assert j_row.current_version == 2
+    finally:
+        engine.dispose()
+
+
+def test_pg16_uncertain_commit_distinguishes_stream_advanced() -> None:
+    """P10-FINAL-04 real PG: another worker advancing checkpoint returns STREAM_ADVANCED, not CONFIRMED_COMMITTED."""
+    sf, engine = _make_pg_sf()
+    stream_id = f"p10-uc-{uuid.uuid4().hex[:8]}"
+    t1 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 23, 10, 5, 0, tzinfo=UTC)
+    try:
+        with UnitOfWork(sf) as uow:
+            assert uow.checkpoints is not None
+            ok, gen = uow.checkpoints.acquire_lease(
+                stream_id, "other-worker", lease_seconds=30, default_start_time=t1
+            )
+            assert ok is True
+            uow.checkpoints.advance_checkpoint(
+                stream_id=stream_id,
+                new_timestamp=t2,
+                last_id="other-ev-2",
+                processed_count=5,
+                worker_id="other-worker",
+                lease_generation=gen,
+                lease_seconds=30,
+            )
+            uow.checkpoints.release_lease(stream_id, "other-worker", gen)
+            uow.commit()
+
+        w = CheckpointedIngestionWorker(stream_id=stream_id, session_factory=sf)
+        status, inc = w._reconcile_uncertain_commit(
+            expected_batch_sequence=1,
+            expected_watermark_ts=t1,
+            expected_watermark_id="my-ev-1",
+            expected_idempotency_key=f"inc:v1:{'c' * 64}",
+        )
+        assert status == "STREAM_ADVANCED"
+        assert inc is None
+    finally:
+        engine.dispose()
+
+
+def test_pg16_migration_0008_marks_historical_incidents_skipped() -> None:
+    """P10-FINAL-07 real PG: upgrading populated pre-0008 DB marks historical rows SKIPPED."""
+    parsed = urllib.parse.urlsplit(_PG_URL)
+    db_name = f"zylar_p10_m08_{uuid.uuid4().hex[:8]}"
+    admin_engine = create_engine(_PG_URL, isolation_level="AUTOCOMMIT")
+    url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, f"/{db_name}", parsed.query, parsed.fragment)
+    )
+    try:
+        with admin_engine.connect() as conn:
+            conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+        cfg = Config(str(ALEMBIC_INI_PATH))
+        cfg.set_main_option("sqlalchemy.url", url)
+        command.upgrade(cfg, "0007_dlq_namespace_hardening")
+        eng = create_engine(url, future=True)
+        try:
+            with eng.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO incidents (id, incident_id, idempotency_key, timestamp, "
+                        "attack_classification, risk_score, risk_category, status) "
+                        "VALUES (:id, 'ZYLAR-INC-HIST08', 'batch:old:123', NOW(), 'Brute Force', 50, 'Medium', 'NEW')"
+                    ),
+                    {"id": str(uuid.uuid4())},
+                )
+            command.upgrade(cfg, "head")
+            with eng.connect() as conn:
+                st = conn.execute(
+                    text("SELECT enrichment_status FROM incidents WHERE incident_id = 'ZYLAR-INC-HIST08'")
+                ).scalar_one()
+                assert st == "SKIPPED"
+        finally:
+            eng.dispose()
+    finally:
+        with admin_engine.connect() as conn:
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" (FORCE)'))
         admin_engine.dispose()

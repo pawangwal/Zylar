@@ -236,3 +236,44 @@ def test_sanitize_markdown_and_missing_risk_category():
     assert DEFAULT_RISK_POLICY.get_category_for_score(45) == "Medium"
     assert DEFAULT_RISK_POLICY.get_category_for_score(10) == "Low"
 
+
+def test_extract_reports_summary_uses_authoritative_total_and_pagination():
+    from dashboard.app import extract_reports_summary
+
+    res_page1 = {
+        "status": "available",
+        "data": {
+            "reports": [{"incident_id": "INC-1"}, {"incident_id": "INC-2"}],
+            "total": 120,
+            "limit": 50,
+            "offset": 0,
+        },
+    }
+    s1 = extract_reports_summary(res_page1)
+    assert s1["available"] is True
+    assert s1["total"] == 120  # NOT len(reports)==2
+    assert len(s1["reports"]) == 2
+    assert s1["has_prev"] is False
+    assert s1["has_next"] is True
+
+    res_page3 = {
+        "status": "available",
+        "data": {
+            "reports": [{"incident_id": f"INC-{i}"} for i in range(20)],
+            "total": 120,
+            "limit": 50,
+            "offset": 100,
+        },
+    }
+    s3 = extract_reports_summary(res_page3)
+    assert s3["total"] == 120
+    assert s3["has_prev"] is True
+    assert s3["has_next"] is False
+
+    res_unavail = {"status": "unavailable", "error": "timeout"}
+    su = extract_reports_summary(res_unavail)
+    assert su["available"] is False
+    assert su["total"] is None
+    assert su["reports"] is None
+
+

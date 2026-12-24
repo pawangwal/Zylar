@@ -176,12 +176,25 @@ def test_publish_report_artifact_atomic_cas_and_orphan_reconcile(tmp_path: Path)
         orphan_path = v2_path.parent / f"v2.{rejected_sha}.json"
         assert orphan_path.exists()
 
-        # Bounded DB-verified orphan cleanup removes aged unreferenced files, keeps live v2
+        # Bounded DB-verified orphan cleanup setup
         old_ts = time.time() - 7200
         os.utime(orphan_path, (old_ts, old_ts))
         os.utime(v2_path, (old_ts, old_ts))
-        reap_stats = report_agent.reconcile_orphan_report_artifacts(
+        # Default (quiescent_maintenance=False) MUST NOT delete orphan files autonomously
+        dry_stats = report_agent.reconcile_orphan_report_artifacts(
             session_factory, reports_root, min_age_seconds=3600.0, max_entries=20
+        )
+        assert dry_stats["deleted_orphan"] == 0
+        assert dry_stats["would_delete_orphan"] == 1
+        assert orphan_path.exists()
+
+        # Quiescent maintenance mode deletes aged unreferenced files, keeps live v2
+        reap_stats = report_agent.reconcile_orphan_report_artifacts(
+            session_factory,
+            reports_root,
+            min_age_seconds=3600.0,
+            max_entries=20,
+            quiescent_maintenance=True,
         )
         assert reap_stats["deleted_orphan"] == 1
         assert not orphan_path.exists()
@@ -404,6 +417,175 @@ def test_api_get_reports_authoritative_db_pointers_and_legacy_opt_in(
             assert "INC-ORPHAN" not in ids_legacy
             leg_doc = next(r for r in resp_legacy.json()["reports"] if r["incident_id"] == "INC-LEGACY")
             assert leg_doc["source"] == "legacy_filesystem"
+        finally:
+            api_main.app.dependency_overrides.pop(get_current_user, None)
+            api_main.app.state.db_manager = old_db_mgr
+    finally:
+        engine.dispose()
+
+
+def test_orphan_cleanup_interleaved_with_publication_never_deletes_committed_file(
+    tmp_path: Path,
+) -> None:
+    """P10-FINAL-03: interleaved concurrent publication and quiescent cleanup never leave dangling pointers."""
+    import threading
+
+    session_factory, engine = _make_sqlite_session_factory(tmp_path)
+    reports_root = tmp_path / "reports"
+    reports_root.mkdir()
+    errors: list[BaseException] = []
+
+    def _publisher() -> None:
+        try:
+            for ver in range(1, 16):
+                payload = json.dumps({"incident_id": "INC-RACE", "ver": ver}).encode("utf-8")
+                report_agent.publish_report_artifact_atomic(
+                    incident_id="INC-RACE",
+                    fmt="json",
+                    data=payload,
+                    content_version=ver,
+                    session_factory=session_factory,
+                    base_dir=reports_root,
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _cleaner() -> None:
+        try:
+            for _ in range(15):
+                report_agent.reconcile_orphan_report_artifacts(
+                    session_factory,
+                    reports_root,
+                    min_age_seconds=0.0,
+                    max_entries=100,
+                    quiescent_maintenance=True,
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        tp = threading.Thread(target=_publisher)
+        tc = threading.Thread(target=_cleaner)
+        tp.start()
+        tc.start()
+        tp.join(timeout=15)
+        tc.join(timeout=15)
+        assert not errors
+        with session_factory() as s:
+            row = s.execute(
+                select(ReportArtifactModel).where(
+                    ReportArtifactModel.incident_id == "INC-RACE",
+                    ReportArtifactModel.format == "json",
+                )
+            ).scalar_one()
+            assert row.status == "AVAILABLE"
+            assert row.artifact_relpath is not None
+            assert (reports_root / row.artifact_relpath).is_file()
+    finally:
+        engine.dispose()
+
+
+def test_api_reports_pdf_accessible_when_json_failed_and_legacy_dedup_across_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P10-FINAL-05/09: failed JSON must not hide available PDF; legacy dedup checks all DB rows."""
+    session_factory, engine = _make_sqlite_session_factory(tmp_path)
+    reports_root = tmp_path / "reports"
+    reports_root.mkdir()
+    try:
+        pdf_bytes = b"%PDF-1.4\n%test\n"
+        report_agent.publish_report_artifact_atomic(
+            incident_id="INC-PDF-ONLY",
+            fmt="pdf",
+            data=pdf_bytes,
+            content_version=1,
+            session_factory=session_factory,
+            base_dir=reports_root,
+        )
+        json_bytes = b'{"incident_id": "INC-DB-P1", "timestamp": "2026-12-24T05:00:00Z"}'
+        report_agent.publish_report_artifact_atomic(
+            incident_id="INC-DB-P1",
+            fmt="json",
+            data=json_bytes,
+            content_version=1,
+            session_factory=session_factory,
+            base_dir=reports_root,
+        )
+        # Legacy flat file with same incident_id as page-1 DB report must NOT reappear on page 2
+        (reports_root / "INC-DB-P1.json").write_text(
+            json.dumps({"incident_id": "INC-DB-P1", "legacy": True}), encoding="utf-8"
+        )
+        with session_factory() as s:
+            s.add(
+                IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id="INC-PDF-ONLY",
+                    idempotency_key=f"inc:v1:{hashlib.sha256(b'pdf').hexdigest()}",
+                    timestamp=datetime(2026, 12, 24, 4, 0, tzinfo=UTC),
+                    attack_classification="Brute Force",
+                    risk_score=60,
+                    risk_category="Medium",
+                    report_content_version=2,  # newer desired version -> PDF is stale
+                )
+            )
+            s.add(
+                IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id="INC-DB-P1",
+                    idempotency_key=f"inc:v1:{hashlib.sha256(b'p1').hexdigest()}",
+                    timestamp=datetime(2026, 12, 24, 5, 0, tzinfo=UTC),
+                    attack_classification="Brute Force",
+                    risk_score=70,
+                    risk_category="High",
+                    report_content_version=1,
+                )
+            )
+            s.add(
+                ReportArtifactModel(
+                    incident_id="INC-PDF-ONLY",
+                    format="json",
+                    status="FAILED",
+                    current_version=0,
+                    error_code="IO_ERROR",
+                )
+            )
+            s.commit()
+
+        monkeypatch.setattr(api_main, "_get_reports_dir", lambda: str(reports_root))
+
+        class _FakeDBMgr:
+            def __init__(self, sf):
+                self.session_factory = sf
+
+        old_db_mgr = getattr(api_main.app.state, "db_manager", None)
+        api_main.app.state.db_manager = _FakeDBMgr(session_factory)
+
+        async def _fake_user() -> UserPrincipal:
+            return UserPrincipal(subject="analyst-test", role=Role.ANALYST)
+
+        api_main.app.dependency_overrides[get_current_user] = _fake_user
+        try:
+            client = TestClient(api_main.app)
+            resp = client.get("/api/reports?limit=10&offset=0")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["total"] == 2
+            by_id = {r["incident_id"]: r for r in body["reports"]}
+            assert "INC-PDF-ONLY" in by_id
+            pdf_meta = by_id["INC-PDF-ONLY"]["artifacts"]["pdf"]
+            json_meta = by_id["INC-PDF-ONLY"]["artifacts"]["json"]
+            assert pdf_meta["status"] == "AVAILABLE"
+            assert pdf_meta["filesystem_verified"] is True
+            assert pdf_meta["stale"] is True
+            assert pdf_meta["availability"] == "stale"
+            assert json_meta["status"] == "FAILED"
+            assert json_meta["availability"] == "failed"
+
+            # Page 2 with include_legacy=true must NOT duplicate INC-DB-P1
+            resp_p2 = client.get("/api/reports?limit=5&offset=1&include_legacy=true")
+            assert resp_p2.status_code == 200
+            ids_p2 = [r["incident_id"] for r in resp_p2.json()["reports"]]
+            assert "INC-DB-P1" not in ids_p2
         finally:
             api_main.app.dependency_overrides.pop(get_current_user, None)
             api_main.app.state.db_manager = old_db_mgr
