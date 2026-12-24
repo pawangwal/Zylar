@@ -980,6 +980,8 @@ class CheckpointedIngestionWorker:
                 if exact_seq and exact_wm:
                     if expected_idempotency_key is not None and matched_inc is None:
                         return "STREAM_ADVANCED", None
+                    if matched_inc is not None and uow._session is not None:
+                        uow._session.expunge(matched_inc)
                     return "OUTCOME_OBSERVED", matched_inc
 
                 # Stream has progressed past this batch (possibly another worker's commit)
@@ -994,10 +996,14 @@ class CheckpointedIngestionWorker:
                 )
                 if seq_advanced or wm_advanced:
                     if expected_idempotency_key is not None and matched_inc is not None:
+                        if uow._session is not None:
+                            uow._session.expunge(matched_inc)
                         return "OUTCOME_OBSERVED", matched_inc
                     return "STREAM_ADVANCED", None
 
                 if expected_idempotency_key is not None and matched_inc is not None:
+                    if uow._session is not None:
+                        uow._session.expunge(matched_inc)
                     return "UNKNOWN", matched_inc
                 return "NOT_COMMITTED", None
         except Exception as exc:

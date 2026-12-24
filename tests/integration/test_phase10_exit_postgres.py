@@ -690,6 +690,7 @@ def test_pg16_report_reconciliation_recovers_missing_and_outdated(tmp_path: Path
     sf, engine = _make_pg_sf()
     monkeypatch.setattr(report_agent, "REPORTS_DIR", tmp_path / "reports")
     inc_id = f"ZYLAR-INC-REC-{uuid.uuid4().hex[:8].upper()}"
+    reset_report_reconciliation_state()
     try:
         with sf() as s:
             s.add(
@@ -697,7 +698,8 @@ def test_pg16_report_reconciliation_recovers_missing_and_outdated(tmp_path: Path
                     id=uuid.uuid4(),
                     incident_id=inc_id,
                     idempotency_key=f"inc:v1:{hashlib.sha256(inc_id.encode()).hexdigest()}",
-                    timestamp=datetime.now(UTC),
+                    timestamp=datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC),
+                    updated_at=datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC),
                     attack_classification="Brute Force",
                     risk_score=65,
                     risk_category="Medium",
@@ -923,6 +925,7 @@ def test_pg16_report_reconciliation_fairness_beyond_scan_limit(
             return orig_save(content, *args, **kwargs)
 
         monkeypatch.setattr(enrichment_mod, "save_report_artifacts", _flaky_save)
+        reset_report_reconciliation_state()
         r1 = reconcile_pending_reports(
             sf, max_per_cycle=1, base_dir=reports_root, failure_cooldown_seconds=60.0
         )
@@ -1008,7 +1011,7 @@ def test_pg16_uncertain_commit_outcome_observed_other_worker() -> None:
 
 def test_pg16_historical_phase9_candidate_exhaustion_raises_conflict() -> None:
     """P10-PR-03 real PG: >20 overlapping historical `batch:` incidents raises IdempotencyConflictError."""
-    from zylar.persistence.dtos import EventRefCreate, IncidentCreate
+    from zylar.persistence.dtos import EventRefData, IncidentCreate
 
     sf, engine = _make_pg_sf()
     anchor_id = f"ev-exh-{uuid.uuid4().hex[:8]}"
@@ -1037,10 +1040,10 @@ def test_pg16_historical_phase9_candidate_exhaustion_raises_conflict() -> None:
                 )
                 s.add(
                     IncidentEventRefModel(
-                        id=uuid.uuid4(),
                         incident_id=inc_uuid,
                         event_source="elasticsearch",
                         source_event_id=anchor_id,
+                        raw_event_hash=hashlib.sha256(f"{anchor_id}:{idx}".encode()).hexdigest(),
                         event_timestamp=base_time + timedelta(seconds=idx),
                     )
                 )
@@ -1055,7 +1058,7 @@ def test_pg16_historical_phase9_candidate_exhaustion_raises_conflict() -> None:
             risk_category="High",
             mitigation_plan=["Block IP"],
             event_refs=[
-                EventRefCreate(
+                EventRefData(
                     event_source="elasticsearch",
                     source_event_id=anchor_id,
                     event_timestamp=base_time,

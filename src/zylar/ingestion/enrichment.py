@@ -49,15 +49,18 @@ _RECONCILE_STATE_LOCK = threading.Lock()
 _RECONCILE_FAILURE_COOLDOWN: dict[uuid.UUID, float] = {}
 _MISSING_FILE_SCAN_CURSOR: tuple[str, str] | None = None
 _DB_RECONCILE_CURSOR: tuple[datetime, uuid.UUID] | None = None
+_DB_RECONCILE_CYCLE_COUNT = 0
+_DB_RECONCILE_RESET_INTERVAL = 8
 
 
 def reset_report_reconciliation_state() -> None:
     """Clears in-process report reconciliation cursors and failure cooldown state (testing/maintenance)."""
-    global _MISSING_FILE_SCAN_CURSOR, _DB_RECONCILE_CURSOR
+    global _MISSING_FILE_SCAN_CURSOR, _DB_RECONCILE_CURSOR, _DB_RECONCILE_CYCLE_COUNT
     with _RECONCILE_STATE_LOCK:
         _RECONCILE_FAILURE_COOLDOWN.clear()
         _MISSING_FILE_SCAN_CURSOR = None
         _DB_RECONCILE_CURSOR = None
+        _DB_RECONCILE_CYCLE_COUNT = 0
 
 
 def _prune_and_snapshot_cooldowns(now_mono: float) -> set[uuid.UUID]:
@@ -424,7 +427,7 @@ def reconcile_pending_reports(
     Never re-executes LLM enrichment; regenerates strictly from authoritative persisted IncidentModel.
     Skips permanent rendering errors (e.g. unsupported Unicode glyphs) at the same content_version.
     """
-    global _MISSING_FILE_SCAN_CURSOR, _DB_RECONCILE_CURSOR
+    global _MISSING_FILE_SCAN_CURSOR, _DB_RECONCILE_CURSOR, _DB_RECONCILE_CYCLE_COUNT
     if max_per_cycle <= 0:
         return []
 
@@ -473,8 +476,15 @@ def reconcile_pending_reports(
         # Phase A: DB-authoritative eligibility filter applied BEFORE candidate limit,
         # using a rotating (updated_at, id) cursor so persistently failing oldest incidents
         # cannot starve later eligible incidents even if polling intervals exceed cooldown.
+        # Periodically resets to an oldest-first pass so continuous newer arrivals cannot
+        # permanently trap expired-cooldown incidents below the cursor (CR-R3-01).
         with _RECONCILE_STATE_LOCK:
-            db_cursor = _DB_RECONCILE_CURSOR
+            _DB_RECONCILE_CYCLE_COUNT += 1
+            if _DB_RECONCILE_CYCLE_COUNT >= _DB_RECONCILE_RESET_INTERVAL:
+                _DB_RECONCILE_CYCLE_COUNT = 0
+                db_cursor = None
+            else:
+                db_cursor = _DB_RECONCILE_CURSOR
 
         db_rows: list[Any] = []
         if db_budget > 0:
