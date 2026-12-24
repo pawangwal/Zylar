@@ -7,7 +7,7 @@ Executes an isolated, verifiable end-to-end demonstration of the Zylar autonomou
   3. Processes events through CheckpointedIngestionWorker into PostgreSQL.
   4. Demonstrates replay idempotency: re-running identical event stream creates 0 duplicate incidents.
   5. Demonstrates worker restart recovery: fresh worker instance resumes exactly from committed watermark.
-  6. Safely cleans up all test stream artifacts.
+  6. Safely cleans up run-owned test stream artifacts (never deletes existing `ip_history` rows).
 
 Modes:
   --mode dry_run: Validates configuration, schemas, and outputs execution plan with ZERO persistent writes.
@@ -25,7 +25,6 @@ import json
 import logging
 import os
 import sys
-import urllib.parse
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -38,11 +37,17 @@ if str(ROOT_DIR) not in sys.path:
 if str(ROOT_DIR / "src") not in sys.path:
     sys.path.insert(0, str(ROOT_DIR / "src"))
 
+from scripts.drills._safety import (  # noqa: E402
+    parse_and_validate_db_url,
+    redact_db_url,
+    redact_sensitive_text,
+    verify_owned_docker_container,
+)
 from sqlalchemy import text  # noqa: E402
 
 from zylar.core.settings import get_settings  # noqa: E402
 from zylar.ingestion.engine import CheckpointedIngestionWorker  # noqa: E402
-from zylar.persistence.database import DatabaseManager, sanitize_db_url  # noqa: E402
+from zylar.persistence.database import DatabaseManager  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,19 +56,47 @@ logging.basicConfig(
 logger = logging.getLogger("zylar.demo_scenario")
 
 
+def _validate_disposable_demo_target(
+    raw_db_url: str,
+    *,
+    expected_container_id: str | None = None,
+    expected_run_id: str | None = None,
+) -> None:
+    """Validates demo DB URL via SQLAlchemy `make_url()` and enforces positive container ownership on PG."""
+    parsed = parse_and_validate_db_url(
+        raw_db_url,
+        allow_sqlite=True,
+        require_loopback=True,
+    )
+    if parsed.get_backend_name().lower() == "sqlite":
+        return
+
+    verify_owned_docker_container(
+        expected_container_id or "",
+        expected_run_id=expected_run_id or "",
+        expected_host=str(parsed.host),
+        expected_host_port=int(parsed.port or 5432),
+    )
+
+
 def run_demo_lifecycle(
     mode: str = "dry_run",
     test_stream_prefix: str = "test-soc",
     demo_run_id: str | None = None,
+    *,
+    expected_container_id: str | None = None,
+    expected_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Runs the demo scenario in either dry_run or live isolated demo mode."""
     settings = get_settings()
 
     if mode == "dry_run":
         logger.info("[DRY RUN] Validating Zylar environment and architecture configuration...")
-        logger.info("[DRY RUN] Database URL: %s", sanitize_db_url(str(settings.database_url)))
+        logger.info("[DRY RUN] Database URL: %s", redact_db_url(str(settings.database_url)))
         logger.info("[DRY RUN] Elasticsearch URL: %s", settings.redacted_elasticsearch_url)
-        logger.info("[DRY RUN] All configuration and pre-flight checks passed with ZERO persistent writes.")
+        logger.info(
+            "[DRY RUN] All configuration and pre-flight checks passed with ZERO persistent writes."
+        )
         return {
             "status": "DRY_RUN_PASSED",
             "mode": "dry_run",
@@ -76,7 +109,7 @@ def run_demo_lifecycle(
                 "5. Replay identical 5 events to verify deduplication idempotency",
                 "6. Verify 0 duplicate incidents created",
                 "7. Restart worker instance to verify watermark resumption",
-                "8. Clean up isolated test stream and artifacts",
+                "8. Clean up isolated run-owned stream and artifacts",
             ],
         }
 
@@ -98,28 +131,18 @@ def run_demo_lifecycle(
     ev_params = {f"e{i}": eid for i, eid in enumerate(event_ids)}
     ev_placeholders = ", ".join(f":e{i}" for i in range(len(event_ids)))
     raw_db_url = str(settings.database_url)
-    parsed_db = urllib.parse.urlsplit(raw_db_url)
-    query_params = urllib.parse.parse_qs(parsed_db.query, keep_blank_values=True)
-    for override_key in ("dbname", "database"):
-        if override_key in {k.lower() for k in query_params}:
-            raise RuntimeError(
-                f"Live demo refuses database URL containing query parameter override '{override_key}'."
-            )
-    db_name = (parsed_db.path or "").lstrip("/").strip().lower()
-    is_disposable_demo = (
-        raw_db_url.startswith("sqlite")
-        or os.environ.get("ZYLAR_ALLOW_DISPOSABLE_DEMO", "").strip() == "1"
+
+    _validate_disposable_demo_target(
+        raw_db_url,
+        expected_container_id=expected_container_id or os.environ.get("ZYLAR_DEMO_CONTAINER_ID"),
+        expected_run_id=expected_run_id or os.environ.get("ZYLAR_DEMO_RUN_ID"),
     )
-    if db_name in ("zylar_db", "postgres") and not is_disposable_demo:
-        raise RuntimeError(
-            f"Live demo refuses shared database '{db_name}' without explicit disposable "
-            "confirmation (ZYLAR_ALLOW_DISPOSABLE_DEMO=1)."
-        )
 
     db_manager = DatabaseManager(settings)
     session_factory = db_manager.session_factory
 
-    # 1. Clean up any previous artifacts specifically scoped to this exact run's event IDs
+    # 1. Clean up any prior artifacts strictly scoped to this run's unique IDs.
+    #    Never delete `ip_history` by IP address alone so existing offender history cannot be damaged.
     with db_manager.engine.connect() as conn:
         with conn.begin():
             conn.execute(
@@ -134,11 +157,6 @@ def run_demo_lifecycle(
                 text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
                 {"sid": stream_id},
             )
-            if is_disposable_demo:
-                conn.execute(
-                    text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
-                    {"demo_ip": demo_ip},
-                )
             conn.execute(
                 text("DELETE FROM user_history WHERE username = :u"),
                 {"u": demo_user},
@@ -179,7 +197,11 @@ def run_demo_lifecycle(
 
         logger.info("Executing initial batch processing cycle...")
         res1 = worker1.run_poll_cycle()
-        logger.info("Cycle 1 complete: events_read=%d, events_processed=%d", res1.events_read, res1.events_processed)
+        logger.info(
+            "Cycle 1 complete: events_read=%d, events_processed=%d",
+            res1.events_read,
+            res1.events_processed,
+        )
 
         # Authoritatively verify incident created in PostgreSQL via exact event references
         with db_manager.engine.connect() as conn:
@@ -193,14 +215,18 @@ def run_demo_lifecycle(
 
         if incidents_count < 1:
             raise RuntimeError(
-                f"Demo failed: Expected at least 1 incident created in PostgreSQL for demo run {demo_run_id}, got {incidents_count}"
+                f"Demo failed: Expected at least 1 incident created for demo run {demo_run_id}, got {incidents_count}"
             )
 
         # 3. Replay identical batch to verify deduplication idempotency
         logger.info("Replaying identical event batch to verify deduplication idempotency...")
         res2 = worker1.run_poll_cycle()
         dedup_count = res2.events_read - res2.events_processed
-        logger.info("Cycle 2 complete: events_read=%d, deduplicated=%d", res2.events_read, dedup_count)
+        logger.info(
+            "Cycle 2 complete: events_read=%d, deduplicated=%d",
+            res2.events_read,
+            dedup_count,
+        )
         if dedup_count != 5:
             raise RuntimeError(
                 f"Demo failed: Expected exactly 5 deduplicated events on replay, got {dedup_count} "
@@ -215,7 +241,9 @@ def run_demo_lifecycle(
                 ),
                 ev_params,
             ).fetchone()
-            replay_incidents_count = int(row_replay[0]) if row_replay and row_replay[0] is not None else 0
+            replay_incidents_count = (
+                int(row_replay[0]) if row_replay and row_replay[0] is not None else 0
+            )
 
         replay_duplicates_created = replay_incidents_count - incidents_count
         if replay_duplicates_created != 0:
@@ -263,50 +291,74 @@ def run_demo_lifecycle(
             "worker_restart_resumed": worker_restart_resumed,
         }
     finally:
-        # 5. Cleanup test artifacts inside finally block so cleanup runs even on error
+        # 5. Cleanup strictly run-owned artifacts (never deletes `ip_history`)
         logger.info("Cleaning up demo stream artifacts...")
-        with db_manager.engine.connect() as conn:
-            with conn.begin():
-                conn.execute(
-                    text(
-                        "DELETE FROM incidents WHERE id IN ("
-                        f"  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id IN ({ev_placeholders})"
-                        ")"
-                    ),
-                    ev_params,
-                )
-                conn.execute(
-                    text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
-                    {"sid": stream_id},
-                )
-                if is_disposable_demo:
+        try:
+            with db_manager.engine.connect() as conn:
+                with conn.begin():
                     conn.execute(
-                        text("DELETE FROM ip_history WHERE ip_address = :demo_ip"),
-                        {"demo_ip": demo_ip},
+                        text(
+                            "DELETE FROM incidents WHERE id IN ("
+                            f"  SELECT DISTINCT incident_id FROM incident_event_refs WHERE source_event_id IN ({ev_placeholders})"
+                            ")"
+                        ),
+                        ev_params,
                     )
-                conn.execute(
-                    text("DELETE FROM user_history WHERE username = :u"),
-                    {"u": demo_user},
-                )
-        db_manager.dispose()
-        logger.info("Cleaned up demo stream artifacts for run %s. Demo run finished.", demo_run_id)
+                    conn.execute(
+                        text("DELETE FROM ingestion_checkpoints WHERE stream_id = :sid"),
+                        {"sid": stream_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM user_history WHERE username = :u"),
+                        {"u": demo_user},
+                    )
+        finally:
+            db_manager.dispose()
+        logger.info(
+            "Cleaned up demo stream artifacts for run %s. Demo run finished.", demo_run_id
+        )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Zylar Portfolio Demo Scenario Runner")
-    parser.add_argument("--mode", choices=["dry_run", "demo"], default="dry_run", help="Execution mode")
+    parser.add_argument(
+        "--mode", choices=["dry_run", "demo"], default="dry_run", help="Execution mode"
+    )
+    parser.add_argument(
+        "--expected-container-id",
+        default=os.environ.get("ZYLAR_DEMO_CONTAINER_ID"),
+        help="Docker container ID of dedicated ephemeral PostgreSQL instance (required for PG live demo).",
+    )
+    parser.add_argument(
+        "--expected-run-id",
+        default=os.environ.get("ZYLAR_DEMO_RUN_ID"),
+        help="Expected zylar.drill.run_id ownership label value on the ephemeral container.",
+    )
     args = parser.parse_args()
 
     try:
-        result = run_demo_lifecycle(mode=args.mode)
+        result = run_demo_lifecycle(
+            mode=args.mode,
+            expected_container_id=args.expected_container_id,
+            expected_run_id=args.expected_run_id,
+        )
         print(json.dumps(result, indent=2))
         return 0 if "PASSED" in result.get("status", "") or result.get("status") == "SUCCESS" else 1
     except Exception as exc:
-        logger.error("Demo scenario execution failed: %s", exc)
-        print(json.dumps({"status": "FAILED", "error": str(exc)}, indent=2))
+        extra_secrets: tuple[str, ...] = ()
+        try:
+            from sqlalchemy.engine import make_url
+
+            pw = make_url(str(get_settings().database_url)).password
+            if pw:
+                extra_secrets = (pw,)
+        except Exception:
+            pass
+        safe_err = redact_sensitive_text(str(exc), extra_secrets=extra_secrets)
+        logger.error("Demo scenario execution failed: %s: %s", type(exc).__name__, safe_err)
+        print(json.dumps({"status": "FAILED", "error": safe_err}, indent=2))
         return 1
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
