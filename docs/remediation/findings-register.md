@@ -138,3 +138,20 @@ No parent ID is renumbered. A parent closes only when **all** mandatory child re
 ## 5. Reconciliation Policy
 
 When the original 38-finding audit and `Pasted markdown (3/4/5).md` become available: import verbatim with checksums, compare evidence line-by-line, mark exact matches `DUPLICATE` referencing canonical ID, and retain distinct defects as `ZYL-SUP-*`. **Revalidate `[WT]` file hashes before Phase 9 editing** (fingerprints stored in the sanitized Phase 8 evidence bundle).
+
+---
+
+## Phase 10 Final Targeted Corrections (`P10-FINAL-01`–`P10-FINAL-10`)
+
+| ID | Area | Status | Resolution Summary |
+| :--- | :--- | :---: | :--- |
+| `P10-FINAL-01` | Canonical Replay Contract | `RESOLVED` | `IncidentCreate.matches_existing()` validates full identity-bearing `event_refs` and `anomalous_events_count` without failing auto-generated `inc:v1:` replay on derived risk/classification drift. Explicit caller keys remain strict. Real PG concurrent drift & offender dedup verified. |
+| `P10-FINAL-02` | Recoverable Report Publication | `RESOLVED` | Added bounded `reconcile_pending_reports()` integrated into `IngestionRunner.run_poll_cycle()`, independent of enrichment status. Distinguishes permanent rendering errors (`UNICODE_GLYPH_UNSUPPORTED`, `UNICODE_FONT_UNAVAILABLE`) from retryable failures. |
+| `P10-FINAL-03` | Orphan Cleanup Safety | `RESOLVED` | Autonomous destructive orphan unlink disabled by default (`quiescent_maintenance=False`); in-process publication and quiescent cleanup serialize on `_ARTIFACT_PUBLISH_LOCK`; enumeration bounded via `os.scandir()`. Interleaved concurrency test added. |
+| `P10-FINAL-04` | Uncertain Commit Semantics | `RESOLVED` | `_reconcile_uncertain_commit()` distinguishes `CONFIRMED_COMMITTED` from `STREAM_ADVANCED`, `NOT_COMMITTED`, and `UNKNOWN`, applied identically to valid and all-poison paths. Report publication requires an authoritative persisted `IncidentModel`. |
+| `P10-FINAL-05` | Dashboard Compatibility | `RESOLVED` | Dashboard KPI uses authoritative `/api/reports` `total` via `extract_reports_summary()`; Tab 3 adds Previous/Next pagination controls. Legacy flat-file opt-in (`include_legacy=true`) deduplicates against all DB `report_artifacts` rows across pages. |
+| `P10-FINAL-06` | LLM Resource Bounds | `RESOLVED` | Cycle deadline propagated into `enrich_incident_post_commit()`; `run_with_deadline()` holds a bounded in-flight semaphore until the underlying thread terminates; `Settings` validates `enrichment_lease_seconds >= ollama_total_deadline_seconds`. |
+| `P10-FINAL-07` | Enrichment Eligibility | `RESOLVED` | Migration `0008` backfills historical incidents to `'SKIPPED'` while keeping `'PENDING'` default for new deferred ingestion; `generate_report_node` sets `'COMPLETE'` on inline success and `'SKIPPED'` when disabled/low-risk. Dedicated worker (`python -m zylar.ingestion.runner`) is mandatory for recoverable post-commit enrichment and report recovery. |
+| `P10-FINAL-08` | Historical Replay Compatibility | `RESOLVED` | Added exact Phase 9 (`d8c9c49`) `compute_legacy_phase9_event_signature()` helper; `_find_legacy_phase9_replay()` filters `batch:%` before `LIMIT 20`, orders deterministically, and raises `IdempotencyConflictError` on ambiguity. Verified with >20 overlapping non-legacy incidents. |
+| `P10-FINAL-09` | Report Metadata Contract | `RESOLVED` | `/api/reports` queries distinct `report_artifacts.incident_id` across both JSON and PDF so failed JSON does not hide available PDF. Reports `desired_version`, `version`, `status`, `availability`, `stale`, `filesystem_verified`, `sha256`, and `error_code`. |
+| `P10-FINAL-10` | Dependencies and Qualification | `RESOLVED` | Declared `httpx==0.28.1` and `fonttools==4.69.1` under `[project].dependencies`; regenerated `uv.lock`; passed `ruff check`, `mypy src/zylar`, `compose.yaml` validation, and full locally supported pytest suite against real PostgreSQL 16.8 (`791 passed, 12 skipped` before fixing 1 mock stub -> `41/41` worker unit tests re-verified). Hosted CI (ES 8.17.2, image builds, POSIX DR CLI, CodeQL, CodeRabbit) remains mandatory. |

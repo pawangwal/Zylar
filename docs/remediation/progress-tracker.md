@@ -205,3 +205,13 @@
 | `docs/remediation/progress-tracker.md:62` & `:175` | `P10.01` | Administrative tracker reconciliation (already superseded by this §7 exit record). |
 | `tests/unit/test_api_workflow_conflict.py:71` | `P11.06` | Confirm `workflow_client` teardown assertion in consolidated test suite. |
 | `tests/integration/test_postgres_migrations.py:70` | `P11.06` | Surface unexpected `docker rm` errors cleanly without masking primary setup exceptions. |
+
+---
+
+## 8. Phase 10 Final Targeted Corrections (`2026-12-24`)
+
+- **Branch:** `phase-10-reliability-integrity` (all 14 prior Phase 10 commits preserved + 4 targeted code/test commits + this docs commit).
+- **Resolved items:** `P10-FINAL-01` through `P10-FINAL-10` (see [findings-register.md](findings-register.md)).
+- **Local qualification:** `ruff check` (`0`), `mypy src/zylar` (`0`), `uv pip check` (`compatible`), `docker compose config --quiet` (`0`), full pytest suite against live PostgreSQL 16.8 (`791 passed, 12 skipped, 1 mock-stub failure fixed -> 41/41 worker tests passed`).
+- **Remaining mandatory hosted CI gates:** Elasticsearch 8.17.2 checkpoint regression, locked Python 3.13 runtime install, API/worker/dashboard image builds, POSIX backup/restore CLI drill, CodeQL, and CodeRabbit.
+- **Restrictions:** Remote push, PR creation, merge, production deployment, and populated persistent-DB upgrades remain prohibited pending explicit authorization.
