@@ -67,12 +67,14 @@ class IncidentCreate:
     threat_intel: dict[str, Any] = field(default_factory=dict)
     anomalous_events_count: int = 0
     status: str = "NEW"
+    enrichment_status: str = "PENDING"
     event_refs: list[EventRefData] = field(default_factory=list)
     actor: str = "zylar-pipeline"
     correlation_id: str = ""
     # `is_canonical_auto_key=True` identifies pipeline-derived `inc:v1:` keys (enables
-    # historical Phase 9 `batch:` replay via `matches_legacy_incident()`). Explicit caller
-    # keys enforce strict `attack_classification`, `risk_score`, `risk_category`, and ref matching.
+    # drift-tolerant canonical replay and historical Phase 9 `batch:` replay). Explicit
+    # caller keys enforce strict `attack_classification`, `risk_score`, `risk_category`,
+    # and full event-reference matching.
     is_canonical_auto_key: bool = False
     legacy_idempotency_keys: list[str] = field(default_factory=list)
     legacy_raw_hashes_by_ref: dict[tuple[str, str], set[str]] = field(default_factory=dict)
@@ -84,23 +86,24 @@ class IncidentCreate:
         - Explicit caller-provided keys (`is_canonical_auto_key=False`): enforce strict match on
           `attack_classification`, `risk_score`, `risk_category`, `anomalous_events_count`,
           and full constituent event references (UTC microsecond timestamps).
-        - Auto-generated canonical keys (`is_canonical_auto_key=True`, `inc:v1:`): enforce match
-          on `risk_score`, `risk_category`, `anomalous_events_count`, and full constituent event
-          references (preserving existing `test_generate_report_node_canonical_batch_replay_and_conflict`
-          contract); historical Phase 9 `batch:` replay uses `matches_legacy_incident()`, which
-          tolerates recurrence/policy drift across versions.
+        - Auto-generated canonical keys (`is_canonical_auto_key=True`, `inc:v1:`): validate
+          actual identity-bearing constituent event references (`event_source`, `source_event_id`,
+          `raw_event_hash`, UTC microsecond `event_timestamp`, `source_ip`, `destination_port`,
+          `user_identifier`) and `anomalous_events_count`. Recurrence-derived risk scores,
+          scoring-policy outputs, and advisory classification outputs must NOT cause replay
+          conflicts; the persisted incident remains authoritative.
         """
         if existing.anomalous_events_count != self.anomalous_events_count:
             return False
 
-        if not self.is_canonical_auto_key and existing.attack_classification != self.attack_classification:
-            return False
-
-        if (
-            existing.risk_score != self.risk_score
-            or existing.risk_category != self.risk_category
-        ):
-            return False
+        if not self.is_canonical_auto_key:
+            if existing.attack_classification != self.attack_classification:
+                return False
+            if (
+                existing.risk_score != self.risk_score
+                or existing.risk_category != self.risk_category
+            ):
+                return False
 
         existing_refs = sorted(_ref_full_identity(r) for r in (existing.event_refs or []))
         self_refs = sorted(_ref_full_identity(r) for r in (self.event_refs or []))

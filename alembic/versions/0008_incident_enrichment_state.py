@@ -101,6 +101,10 @@ def upgrade() -> None:
         "incidents",
         ["enrichment_status", "enrichment_next_retry_at"],
     )
+    # Historical incidents existing prior to migration 0008 are intentionally marked
+    # 'SKIPPED' so upgrading a populated database does NOT automatically re-enrich
+    # all historical rows. New incidents created after upgrade use default 'PENDING'.
+    op.execute(sa.text("UPDATE incidents SET enrichment_status = 'SKIPPED'"))
 
 
 def downgrade() -> None:

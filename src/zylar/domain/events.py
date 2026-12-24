@@ -45,6 +45,23 @@ def compute_legacy_phase9_raw_event_hash(data: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_repr.encode("utf-8")).hexdigest()
 
 
+def compute_legacy_phase9_event_signature(
+    event_src: str,
+    source_event_id: str,
+    raw_hash: str,
+    event_ts: datetime,
+    source_ip: str | None,
+    destination_port: int | None,
+    user_identifier: str | None,
+) -> str:
+    """Reproduces Phase 9 (`d8c9c49`) colon-delimited event signature strictly for replay lookup."""
+    ts_str = event_ts.isoformat()
+    sip = source_ip or ""
+    dport = str(destination_port) if destination_port is not None else ""
+    user = user_identifier or ""
+    return f"{event_src}:{source_event_id}:{raw_hash}:{ts_str}:{sip}:{dport}:{user}"
+
+
 def compute_legacy_phase9_idempotency_key(
     attack_classification: str,
     canonical_signatures: Sequence[str],

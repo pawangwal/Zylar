@@ -127,6 +127,7 @@ class IncidentRepository:
                     threat_intel=data.threat_intel,
                     anomalous_events_count=data.anomalous_events_count,
                     status=data.status,
+                    enrichment_status=data.enrichment_status,
                 )
                 self._session.add(incident)
                 self._session.flush()
@@ -218,42 +219,63 @@ class IncidentRepository:
             ) from None
 
     def _find_legacy_phase9_replay(self, data: IncidentCreate) -> IncidentModel | None:
-        """Resolves a persisted Phase 9 (`batch:...`) incident matching this canonical replay."""
+        """Resolves a persisted Phase 9 (`batch:...`) incident matching this canonical replay.
+
+        Policy:
+        - Direct lookup against exact Phase 9 (`d8c9c49`) derived `batch:` keys first.
+        - Fallback candidate lookup filters `idempotency_key LIKE 'batch:%'` BEFORE applying
+          the candidate limit and orders deterministically by `(created_at ASC, id ASC)` so
+          overlapping non-legacy incidents never crowd out a legitimate Phase 9 match.
+        - Ambiguity policy: if more than one distinct historical `batch:` candidate matches,
+          raises `IdempotencyConflictError` rather than arbitrarily picking one or creating a duplicate.
+        """
+        matched_by_id: dict[uuid.UUID, IncidentModel] = {}
         for legacy_key in data.legacy_idempotency_keys:
             cand = self.get_by_idempotency_key(legacy_key)
             if cand is not None and data.matches_legacy_incident(cand):
-                return cand
+                matched_by_id[cand.id] = cand
+
+        if len(matched_by_id) > 1:
+            ids = sorted(c.incident_id for c in matched_by_id.values())
+            raise IdempotencyConflictError(
+                f"Ambiguous historical Phase 9 replay candidates for canonical key "
+                f"'{data.idempotency_key}': {ids}."
+            )
+        if len(matched_by_id) == 1:
+            return next(iter(matched_by_id.values()))
 
         if not data.event_refs:
             return None
         anchor = data.event_refs[0]
-        candidate_ids = list(
-            self._session.execute(
-                select(IncidentEventRefModel.incident_id)
-                .where(
-                    IncidentEventRefModel.event_source == anchor.event_source,
-                    IncidentEventRefModel.source_event_id == anchor.source_event_id,
-                )
-                .limit(20)
-            ).scalars().all()
-        )
-        if not candidate_ids:
-            return None
         candidates = (
             self._session.execute(
                 select(IncidentModel)
+                .join(
+                    IncidentEventRefModel,
+                    IncidentEventRefModel.incident_id == IncidentModel.id,
+                )
                 .options(selectinload(IncidentModel.event_refs))
                 .where(
-                    IncidentModel.id.in_(candidate_ids),
+                    IncidentEventRefModel.event_source == anchor.event_source,
+                    IncidentEventRefModel.source_event_id == anchor.source_event_id,
                     IncidentModel.idempotency_key.like("batch:%"),
                 )
+                .order_by(IncidentModel.created_at.asc(), IncidentModel.id.asc())
+                .limit(20)
             )
             .scalars()
+            .unique()
             .all()
         )
-        for cand in candidates:
-            if data.matches_legacy_incident(cand):
-                return cand
+        fallback_matches = [cand for cand in candidates if data.matches_legacy_incident(cand)]
+        if len(fallback_matches) > 1:
+            ids = sorted(c.incident_id for c in fallback_matches)
+            raise IdempotencyConflictError(
+                f"Ambiguous historical Phase 9 replay candidates for canonical key "
+                f"'{data.idempotency_key}': {ids}."
+            )
+        if len(fallback_matches) == 1:
+            return fallback_matches[0]
         return None
 
     def update_status(
