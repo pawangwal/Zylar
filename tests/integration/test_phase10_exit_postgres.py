@@ -32,6 +32,7 @@ from zylar.ingestion.enrichment import (
     claim_enrichment_incident,
     enrich_incident_post_commit,
     reconcile_pending_reports,
+    reset_report_reconciliation_state,
 )
 from zylar.persistence.exceptions import FencedLeaseError, IdempotencyConflictError
 from zylar.persistence.models import (
@@ -723,7 +724,7 @@ def test_pg16_report_reconciliation_recovers_missing_and_outdated(tmp_path: Path
 
 
 def test_pg16_uncertain_commit_distinguishes_stream_advanced() -> None:
-    """P10-FINAL-04 real PG: another worker advancing checkpoint returns STREAM_ADVANCED, not CONFIRMED_COMMITTED."""
+    """P10-FINAL-04 / P10-PR-02 real PG: another worker advancing checkpoint returns STREAM_ADVANCED, not OUTCOME_OBSERVED."""
     sf, engine = _make_pg_sf()
     stream_id = f"p10-uc-{uuid.uuid4().hex[:8]}"
     t1 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=UTC)
@@ -797,3 +798,279 @@ def test_pg16_migration_0008_marks_historical_incidents_skipped() -> None:
         with admin_engine.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}" (FORCE)'))
         admin_engine.dispose()
+
+
+def test_pg16_report_reconciliation_fairness_beyond_scan_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P10-PR-01 real PG: older unrecovered incidents are not starved by >25 newer healthy incidents."""
+    sf, engine = _make_pg_sf()
+    reports_root = tmp_path / "reports"
+    reports_root.mkdir()
+    monkeypatch.setattr(report_agent, "REPORTS_DIR", reports_root)
+    reset_report_reconciliation_state()
+
+    old_inc_id = f"ZYLAR-INC-OLD-{uuid.uuid4().hex[:8].upper()}"
+    healthy_ids: list[str] = []
+    failing_inc_id = f"ZYLAR-INC-FAIL-{uuid.uuid4().hex[:8].upper()}"
+    recover_after_fail_id = f"ZYLAR-INC-NEXT-{uuid.uuid4().hex[:8].upper()}"
+    base_time = datetime(2025, 1, 1, 0, 0, 0, tzinfo=UTC)
+    created_inc_ids: list[str] = [old_inc_id, failing_inc_id, recover_after_fail_id]
+
+    try:
+        with sf() as s:
+            # Oldest incident with NO report artifacts (would be missed if limited to newest 25)
+            s.add(
+                IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id=old_inc_id,
+                    idempotency_key=f"inc:v1:{hashlib.sha256(old_inc_id.encode()).hexdigest()}",
+                    timestamp=base_time,
+                    updated_at=base_time,
+                    attack_classification="Brute Force",
+                    risk_score=70,
+                    risk_category="High",
+                    mitigation_plan=["Isolate host"],
+                    enrichment_status="COMPLETE",
+                    report_content_version=1,
+                )
+            )
+            # 30 newer healthy incidents with AVAILABLE v1 JSON/PDF rows and existing files
+            for idx in range(30):
+                hid = f"ZYLAR-INC-HLTH-{idx:02d}-{uuid.uuid4().hex[:6].upper()}"
+                healthy_ids.append(hid)
+                created_inc_ids.append(hid)
+                ts = base_time + timedelta(minutes=10 + idx)
+                s.add(
+                    IncidentModel(
+                        id=uuid.uuid4(),
+                        incident_id=hid,
+                        idempotency_key=f"inc:v1:{hashlib.sha256(hid.encode()).hexdigest()}",
+                        timestamp=ts,
+                        updated_at=ts,
+                        attack_classification="Port Scan",
+                        risk_score=30,
+                        risk_category="Low",
+                        mitigation_plan=["Monitor"],
+                        enrichment_status="COMPLETE",
+                        report_content_version=1,
+                    )
+                )
+                inc_dir = reports_root / hid
+                inc_dir.mkdir(parents=True, exist_ok=True)
+                for fmt in ("json", "pdf"):
+                    digest = hashlib.sha256(f"{hid}:{fmt}".encode()).hexdigest()
+                    fname = f"v1.{digest}.{fmt}"
+                    (inc_dir / fname).write_bytes(b"{}" if fmt == "json" else b"%PDF-1.4")
+                    s.add(
+                        ReportArtifactModel(
+                            incident_id=hid,
+                            format=fmt,
+                            status="AVAILABLE",
+                            current_version=1,
+                            artifact_relpath=f"{hid}/{fname}",
+                            artifact_sha256=digest,
+                        )
+                    )
+            s.commit()
+
+        # Pass 1: older incident behind 30 newer healthy rows MUST be selected and recovered
+        outcomes = reconcile_pending_reports(sf, max_per_cycle=2, base_dir=reports_root)
+        assert any(o.get("incident_id") == old_inc_id for o in outcomes)
+
+        # Remove a file from one of the healthy incidents to verify rotating bounded scan finds it
+        missing_target = healthy_ids[-1]
+        for f in (reports_root / missing_target).iterdir():
+            f.unlink()
+        seen_recovered: set[str] = set()
+        for _ in range(10):
+            res = reconcile_pending_reports(sf, max_per_cycle=2, base_dir=reports_root)
+            for item in res:
+                if item.get("incident_id"):
+                    seen_recovered.add(str(item["incident_id"]))
+            if missing_target in seen_recovered:
+                break
+        assert missing_target in seen_recovered
+
+        # Persistent failure cooldown: failing_inc_id fails once, next cycle MUST serve recover_after_fail_id
+        with sf() as s:
+            for idx, cid in enumerate((failing_inc_id, recover_after_fail_id)):
+                ts = base_time + timedelta(seconds=1 + idx)
+                s.add(
+                    IncidentModel(
+                        id=uuid.uuid4(),
+                        incident_id=cid,
+                        idempotency_key=f"inc:v1:{hashlib.sha256(cid.encode()).hexdigest()}",
+                        timestamp=ts,
+                        updated_at=ts,
+                        attack_classification="Brute Force",
+                        risk_score=60,
+                        risk_category="Medium",
+                        mitigation_plan=["Check logs"],
+                        enrichment_status="COMPLETE",
+                        report_content_version=1,
+                    )
+                )
+            s.commit()
+
+        import zylar.ingestion.enrichment as enrichment_mod
+
+        orig_save = enrichment_mod.save_report_artifacts
+
+        def _flaky_save(content: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, str]:
+            if content.get("incident_id") == failing_inc_id:
+                raise RuntimeError("simulated persistent storage failure")
+            return orig_save(content, *args, **kwargs)
+
+        monkeypatch.setattr(enrichment_mod, "save_report_artifacts", _flaky_save)
+        r1 = reconcile_pending_reports(
+            sf, max_per_cycle=1, base_dir=reports_root, failure_cooldown_seconds=60.0
+        )
+        assert len(r1) == 1 and r1[0].get("status") == "ERROR"
+        r2 = reconcile_pending_reports(
+            sf, max_per_cycle=1, base_dir=reports_root, failure_cooldown_seconds=60.0
+        )
+        assert len(r2) == 1 and r2[0].get("incident_id") == recover_after_fail_id
+    finally:
+        reset_report_reconciliation_state()
+        with sf() as s:
+            s.execute(
+                text("DELETE FROM report_artifacts WHERE incident_id = ANY(:ids)"),
+                {"ids": created_inc_ids},
+            )
+            s.execute(
+                text("DELETE FROM incidents WHERE incident_id = ANY(:ids)"),
+                {"ids": created_inc_ids},
+            )
+            s.commit()
+        engine.dispose()
+
+
+def test_pg16_uncertain_commit_outcome_observed_other_worker() -> None:
+    """P10-PR-02 real PG: exact durable match committed by another worker returns OUTCOME_OBSERVED."""
+    sf, engine = _make_pg_sf()
+    stream_id = f"p10-uc-obs-{uuid.uuid4().hex[:8]}"
+    inc_id = f"ZYLAR-INC-OBS-{uuid.uuid4().hex[:8].upper()}"
+    ikey = f"inc:v1:{hashlib.sha256(inc_id.encode()).hexdigest()}"
+    t1 = datetime(2026, 12, 23, 11, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 23, 11, 5, 0, tzinfo=UTC)
+    try:
+        with UnitOfWork(sf) as uow:
+            assert uow.checkpoints is not None
+            ok, gen = uow.checkpoints.acquire_lease(
+                stream_id, "other-worker", lease_seconds=30, default_start_time=t1
+            )
+            assert ok is True
+            uow._session.add(
+                IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id=inc_id,
+                    idempotency_key=ikey,
+                    timestamp=t2,
+                    attack_classification="Brute Force",
+                    risk_score=65,
+                    risk_category="Medium",
+                    mitigation_plan=["Review"],
+                    enrichment_status="PENDING",
+                    report_content_version=1,
+                )
+            )
+            cp = uow.checkpoints.advance_checkpoint(
+                stream_id=stream_id,
+                new_timestamp=t2,
+                last_id="shared-ev-2",
+                processed_count=3,
+                worker_id="other-worker",
+                lease_generation=gen,
+                lease_seconds=30,
+            )
+            expected_seq = int(cp.batch_sequence)
+            uow.checkpoints.release_lease(stream_id, "other-worker", gen)
+            uow.commit()
+
+        w = CheckpointedIngestionWorker(stream_id=stream_id, session_factory=sf, worker_id="worker-a")
+        status, inc = w._reconcile_uncertain_commit(
+            expected_batch_sequence=expected_seq,
+            expected_watermark_ts=t2,
+            expected_watermark_id="shared-ev-2",
+            expected_idempotency_key=ikey,
+        )
+        assert status == "OUTCOME_OBSERVED"
+        assert status != "CONFIRMED_COMMITTED"
+        assert inc is not None and inc.incident_id == inc_id
+    finally:
+        with sf() as s:
+            s.execute(text("DELETE FROM incidents WHERE incident_id = :id"), {"id": inc_id})
+            s.execute(text("DELETE FROM ingestion_checkpoints WHERE stream_id = :s"), {"s": stream_id})
+            s.commit()
+        engine.dispose()
+
+
+def test_pg16_historical_phase9_candidate_exhaustion_raises_conflict() -> None:
+    """P10-PR-03 real PG: >20 overlapping historical `batch:` incidents raises IdempotencyConflictError."""
+    from zylar.persistence.dtos import EventRefCreate, IncidentCreate
+
+    sf, engine = _make_pg_sf()
+    anchor_id = f"ev-exh-{uuid.uuid4().hex[:8]}"
+    created_inc_ids: list[str] = []
+    base_time = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
+    try:
+        with sf() as s:
+            for idx in range(22):
+                inc_id = f"ZYLAR-INC-EXH-{idx:02d}-{uuid.uuid4().hex[:6].upper()}"
+                created_inc_ids.append(inc_id)
+                inc_uuid = uuid.uuid4()
+                s.add(
+                    IncidentModel(
+                        id=inc_uuid,
+                        incident_id=inc_id,
+                        idempotency_key=f"batch:exh:{anchor_id}:{idx}",
+                        timestamp=base_time + timedelta(seconds=idx),
+                        created_at=base_time + timedelta(seconds=idx),
+                        attack_classification="Unrelated Rule",
+                        risk_score=40,
+                        risk_category="Medium",
+                        mitigation_plan=[],
+                        enrichment_status="SKIPPED",
+                        report_content_version=1,
+                    )
+                )
+                s.add(
+                    IncidentEventRefModel(
+                        id=uuid.uuid4(),
+                        incident_id=inc_uuid,
+                        event_source="elasticsearch",
+                        source_event_id=anchor_id,
+                        event_timestamp=base_time + timedelta(seconds=idx),
+                    )
+                )
+            s.commit()
+
+        dto = IncidentCreate(
+            incident_id=f"ZYLAR-INC-NEW-{uuid.uuid4().hex[:8].upper()}",
+            idempotency_key=f"inc:v1:{'e' * 64}",
+            timestamp=base_time,
+            attack_classification="Brute Force",
+            risk_score=75,
+            risk_category="High",
+            mitigation_plan=["Block IP"],
+            event_refs=[
+                EventRefCreate(
+                    event_source="elasticsearch",
+                    source_event_id=anchor_id,
+                    event_timestamp=base_time,
+                )
+            ],
+        )
+        with UnitOfWork(sf) as uow:
+            assert uow.incidents is not None
+            with pytest.raises(IdempotencyConflictError, match="Inconclusive historical Phase 9 replay"):
+                uow.incidents._find_legacy_phase9_replay(dto)
+    finally:
+        with sf() as s:
+            s.execute(
+                text("DELETE FROM incidents WHERE incident_id = ANY(:ids)"),
+                {"ids": created_inc_ids},
+            )
+            s.commit()
+        engine.dispose()

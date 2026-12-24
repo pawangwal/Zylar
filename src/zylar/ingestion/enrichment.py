@@ -10,6 +10,7 @@ cleanly without Redis, Celery, Kafka, or any new distributed infrastructure.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -24,8 +25,8 @@ from agents.report_agent import (
 )
 from agents.state import AgentState
 from agents.threat_agent import extract_threat_intel_node
-from sqlalchemy import and_, or_, select, text
-from sqlalchemy.orm import Session, selectinload, sessionmaker
+from sqlalchemy import and_, exists, func, or_, select, text, tuple_
+from sqlalchemy.orm import Session, aliased, selectinload, sessionmaker
 
 from zylar.core.llm_resilience import LLMCapacityExhaustedError, get_llm_circuit_breaker
 from zylar.core.metrics import get_metrics_collector
@@ -41,6 +42,57 @@ DEFAULT_ENRICHMENT_RETRY_BACKOFF_SECONDS = 15.0
 DEFAULT_REAPER_BATCH_SIZE = 50
 DEFAULT_ENRICHMENT_LOCK_TIMEOUT_MS = 3000
 DEFAULT_ENRICHMENT_STMT_TIMEOUT_MS = 5000
+DEFAULT_REPORT_FAILURE_COOLDOWN_SECONDS = 30.0
+_MAX_COOLDOWN_ENTRIES = 512
+
+_RECONCILE_STATE_LOCK = threading.Lock()
+_RECONCILE_FAILURE_COOLDOWN: dict[uuid.UUID, float] = {}
+_MISSING_FILE_SCAN_CURSOR: tuple[str, str] | None = None
+
+
+def reset_report_reconciliation_state() -> None:
+    """Clears in-process report reconciliation cursor and failure cooldown state (testing/maintenance)."""
+    global _MISSING_FILE_SCAN_CURSOR
+    with _RECONCILE_STATE_LOCK:
+        _RECONCILE_FAILURE_COOLDOWN.clear()
+        _MISSING_FILE_SCAN_CURSOR = None
+
+
+def _prune_and_snapshot_cooldowns(now_mono: float) -> set[uuid.UUID]:
+    """Prunes expired failure cooldown entries and returns currently cooled incident UUIDs."""
+    with _RECONCILE_STATE_LOCK:
+        expired = [k for k, deadline in _RECONCILE_FAILURE_COOLDOWN.items() if deadline <= now_mono]
+        for k in expired:
+            _RECONCILE_FAILURE_COOLDOWN.pop(k, None)
+        return set(_RECONCILE_FAILURE_COOLDOWN.keys())
+
+
+def _record_reconcile_outcome_cooldown(
+    inc_uuid: uuid.UUID,
+    *,
+    succeeded: bool,
+    cooldown_seconds: float,
+) -> None:
+    """Applies a bounded cooldown after a failed reconciliation attempt so it cannot starve others."""
+    with _RECONCILE_STATE_LOCK:
+        if succeeded:
+            _RECONCILE_FAILURE_COOLDOWN.pop(inc_uuid, None)
+            return
+        if cooldown_seconds <= 0:
+            return
+        now_mono = time.monotonic()
+        if len(_RECONCILE_FAILURE_COOLDOWN) >= _MAX_COOLDOWN_ENTRIES:
+            expired = [
+                k for k, deadline in _RECONCILE_FAILURE_COOLDOWN.items() if deadline <= now_mono
+            ]
+            for k in expired:
+                _RECONCILE_FAILURE_COOLDOWN.pop(k, None)
+            if len(_RECONCILE_FAILURE_COOLDOWN) >= _MAX_COOLDOWN_ENTRIES:
+                oldest_key = min(
+                    _RECONCILE_FAILURE_COOLDOWN, key=lambda k: _RECONCILE_FAILURE_COOLDOWN[k]
+                )
+                _RECONCILE_FAILURE_COOLDOWN.pop(oldest_key, None)
+        _RECONCILE_FAILURE_COOLDOWN[inc_uuid] = now_mono + cooldown_seconds
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -354,76 +406,119 @@ def reconcile_pending_reports(
     *,
     max_per_cycle: int = 5,
     base_dir: Any = None,
+    failure_cooldown_seconds: float = DEFAULT_REPORT_FAILURE_COOLDOWN_SECONDS,
 ) -> list[dict[str, Any]]:
-    """Bounded report reconciliation running independently of enrichment status (P10-FINAL-02).
+    """Bounded, fair report reconciliation running independently of enrichment status (P10-PR-01).
 
     Recovers:
     - Initial incident committed without report publication.
     - Enrichment committed without report regeneration (current_version < report_content_version).
-    - Missing files or retryable FAILED/PENDING JSON/PDF publications.
+    - Missing files (via fair rotating bounded cursor across AVAILABLE rows) or retryable
+      FAILED/PENDING JSON/PDF publications.
+    Filters DB-authoritative eligibility in SQL BEFORE applying `max_per_cycle` so older
+    incidents needing recovery are never permanently starved by newer healthy incidents.
+    Applies a bounded process-local cooldown on failed candidates so persistent failures
+    cannot starve other eligible candidates.
     Never re-executes LLM enrichment; regenerates strictly from authoritative persisted IncidentModel.
     Skips permanent rendering errors (e.g. unsupported Unicode glyphs) at the same content_version.
     """
+    global _MISSING_FILE_SCAN_CURSOR
     if max_per_cycle <= 0:
         return []
 
     collector = get_metrics_collector()
-    scan_limit = max(max_per_cycle * 5, 25)
+    fs_scan_limit = max(max_per_cycle * 5, 25)
+    now_mono = time.monotonic()
+    cooled_ids = _prune_and_snapshot_cooldowns(now_mono)
     candidates: list[uuid.UUID] = []
+    candidate_set: set[uuid.UUID] = set()
 
     with session_factory() as session:
-        incidents = list(
-            session.execute(
-                select(IncidentModel)
-                .order_by(IncidentModel.updated_at.desc(), IncidentModel.id.desc())
-                .limit(scan_limit)
-            )
-            .scalars()
-            .all()
-        )
-        if not incidents:
-            return []
+        perm_codes = tuple(PERMANENT_REPORT_ERROR_CODES)
+        desired_ver_expr = func.coalesce(IncidentModel.report_content_version, 1)
 
-        inc_ids = [str(i.incident_id) for i in incidents]
-        art_rows = list(
-            session.execute(
-                select(ReportArtifactModel).where(ReportArtifactModel.incident_id.in_(inc_ids))
+        def _format_satisfied_exists(fmt: str) -> Any:
+            art_alias = aliased(ReportArtifactModel)
+            return exists(
+                select(1).where(
+                    art_alias.incident_id == IncidentModel.incident_id,
+                    art_alias.format == fmt,
+                    art_alias.current_version >= desired_ver_expr,
+                    or_(
+                        art_alias.status == "AVAILABLE",
+                        and_(
+                            art_alias.status == "FAILED",
+                            art_alias.error_code.in_(perm_codes),
+                        ),
+                    ),
+                )
             )
-            .scalars()
-            .all()
-        )
-        arts_by_key: dict[tuple[str, str], ReportArtifactModel] = {
-            (str(r.incident_id), str(r.format)): r for r in art_rows
-        }
 
-        for inc in incidents:
-            if len(candidates) >= max_per_cycle:
-                break
-            desired_ver = int(inc.report_content_version or 1)
-            needs_regen = False
-            for fmt in ("json", "pdf"):
-                row = arts_by_key.get((str(inc.incident_id), fmt))
-                if row is None:
-                    needs_regen = True
-                    break
-                cur_ver = int(row.current_version or 0)
-                if cur_ver < desired_ver:
-                    needs_regen = True
-                    break
-                if row.status == "PENDING":
-                    needs_regen = True
-                    break
-                if row.status == "FAILED":
-                    err = str(row.error_code or "")
-                    if err in PERMANENT_REPORT_ERROR_CODES and cur_ver >= desired_ver:
-                        continue
-                    needs_regen = True
-                    break
-                if row.status == "AVAILABLE" and not _artifact_file_exists_for_row(row, base_dir=base_dir):
-                    needs_regen = True
-                    break
-            if needs_regen:
-                candidates.append(inc.id)
+        # Phase A: DB-authoritative eligibility filter applied BEFORE candidate limit,
+        # ordered oldest-first so older unrecovered incidents are never starved.
+        db_stmt = select(IncidentModel.id).where(
+            or_(
+                ~_format_satisfied_exists("json"),
+                ~_format_satisfied_exists("pdf"),
+            )
+        )
+        if cooled_ids:
+            db_stmt = db_stmt.where(IncidentModel.id.not_in(cooled_ids))
+        db_stmt = db_stmt.order_by(IncidentModel.updated_at.asc(), IncidentModel.id.asc()).limit(
+            max_per_cycle
+        )
+
+        for inc_uuid in session.execute(db_stmt).scalars().all():
+            candidates.append(inc_uuid)
+            candidate_set.add(inc_uuid)
+
+        # Phase B: Fair rotating bounded scan of AVAILABLE artifacts to detect missing files.
+        remaining_slots = max_per_cycle - len(candidates)
+        if remaining_slots > 0:
+            with _RECONCILE_STATE_LOCK:
+                cursor = _MISSING_FILE_SCAN_CURSOR
+
+            fs_stmt = select(ReportArtifactModel).where(ReportArtifactModel.status == "AVAILABLE")
+            if cursor is not None:
+                fs_stmt = fs_stmt.where(
+                    tuple_(ReportArtifactModel.incident_id, ReportArtifactModel.format) > cursor
+                )
+            fs_stmt = fs_stmt.order_by(
+                ReportArtifactModel.incident_id.asc(),
+                ReportArtifactModel.format.asc(),
+            ).limit(fs_scan_limit)
+            available_rows = list(session.execute(fs_stmt).scalars().all())
+
+            # Wrap around to the start if we reached the end of the table while under budget.
+            if len(available_rows) < fs_scan_limit:
+                next_cursor: tuple[str, str] | None = None
+            else:
+                last_row = available_rows[-1]
+                next_cursor = (str(last_row.incident_id), str(last_row.format))
+
+            missing_inc_ids: list[str] = []
+            for row in available_rows:
+                if not _artifact_file_exists_for_row(row, base_dir=base_dir):
+                    missing_inc_ids.append(str(row.incident_id))
+
+            if missing_inc_ids:
+                inc_lookup_stmt = select(IncidentModel.id).where(
+                    IncidentModel.incident_id.in_(missing_inc_ids)
+                )
+                if cooled_ids:
+                    inc_lookup_stmt = inc_lookup_stmt.where(IncidentModel.id.not_in(cooled_ids))
+                inc_lookup_stmt = inc_lookup_stmt.order_by(
+                    IncidentModel.updated_at.asc(), IncidentModel.id.asc()
+                )
+                for inc_uuid in session.execute(inc_lookup_stmt).scalars().all():
+                    if len(candidates) >= max_per_cycle:
+                        break
+                    if inc_uuid not in candidate_set:
+                        candidates.append(inc_uuid)
+                        candidate_set.add(inc_uuid)
+
+            with _RECONCILE_STATE_LOCK:
+                _MISSING_FILE_SCAN_CURSOR = next_cursor
 
     outcomes: list[dict[str, Any]] = []
     for inc_uuid in candidates:
@@ -445,6 +540,14 @@ def reconcile_pending_reports(
                 content_version=content_version,
                 session_factory=session_factory,
             )
+            has_retryable_failure = any(
+                str(st).upper() in ("FAILED", "ERROR", "PENDING") for st in statuses.values()
+            )
+            _record_reconcile_outcome_cooldown(
+                inc_uuid,
+                succeeded=not has_retryable_failure,
+                cooldown_seconds=failure_cooldown_seconds,
+            )
             outcomes.append(
                 {
                     "incident_id": inc_id,
@@ -453,6 +556,11 @@ def reconcile_pending_reports(
                 }
             )
         except Exception as exc:
+            _record_reconcile_outcome_cooldown(
+                inc_uuid,
+                succeeded=False,
+                cooldown_seconds=failure_cooldown_seconds,
+            )
             safe_err = sanitize_exception_message(exc, max_len=256)
             logger.warning(
                 "Report reconciliation failed for incident_uuid=%s (%s): %s",

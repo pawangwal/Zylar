@@ -562,20 +562,25 @@ def reconcile_orphan_report_artifacts(
     *,
     min_age_seconds: float = 3600.0,
     max_entries: int = 100,
+    max_root_entries: int | None = None,
     quiescent_maintenance: bool = False,
 ) -> dict[str, int]:
     """Bounded, DB-verified cleanup of stale `.tmp` and unreferenced immutable artifact files.
 
-    Safety contract (P10-FINAL-03):
+    Safety contract (P10-PR-04 / P10-FINAL-03):
     - Autonomous destructive orphan deletion is **disabled by default**. Callers MUST pass
-      `quiescent_maintenance=True` (indicating no competing publisher processes are active)
-      to perform unlinks. Without it, candidate files are only counted in `would_delete_*`.
-    - In-process publication and cleanup serialize on `_ARTIFACT_PUBLISH_LOCK` so an
-      interleaved publisher cannot commit a pointer referencing a file removed by cleanup.
-    - Directory enumeration is strictly bounded via `os.scandir()` (never sorts full trees).
+      `quiescent_maintenance=True` (indicating verified quiescent maintenance with no competing
+      publisher processes active) to perform unlinks. Without it, candidate files are only
+      counted in `would_delete_*`.
+    - `_ARTIFACT_PUBLISH_LOCK` is strictly **process-local** and does NOT provide cross-process
+      coordination. Multi-process destructive cleanup MUST run strictly while quiescent.
+    - Both root-level directory enumeration (`max_root_entries`, defaulting to `max_entries`)
+      and nested file enumeration (`max_entries`) are strictly bounded via `os.scandir()`
+      (never sorts full trees).
     - Never follows symlinks/reparse points.
     """
     stats = {
+        "root_scanned": 0,
         "scanned": 0,
         "deleted_tmp": 0,
         "deleted_orphan": 0,
@@ -583,7 +588,8 @@ def reconcile_orphan_report_artifacts(
         "would_delete_orphan": 0,
         "skipped": 0,
     }
-    if max_entries <= 0 or min_age_seconds < 0:
+    effective_max_root = max_entries if max_root_entries is None else max_root_entries
+    if max_entries <= 0 or effective_max_root <= 0 or min_age_seconds < 0:
         return stats
     root_raw = base_dir if base_dir is not None else get_reports_dir()
     if _is_reparse_or_symlink(root_raw) or not root_raw.exists():
@@ -594,8 +600,9 @@ def reconcile_orphan_report_artifacts(
 
     with os.scandir(root) as root_it:
         for dir_entry in root_it:
-            if stats["scanned"] >= max_entries:
+            if stats["root_scanned"] >= effective_max_root or stats["scanned"] >= max_entries:
                 break
+            stats["root_scanned"] += 1
             inc_dir = Path(dir_entry.path)
             try:
                 if _is_reparse_or_symlink(inc_dir) or not dir_entry.is_dir(follow_symlinks=False):

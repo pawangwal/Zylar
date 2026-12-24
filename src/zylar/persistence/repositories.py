@@ -224,11 +224,22 @@ class IncidentRepository:
         Policy:
         - Direct lookup against exact Phase 9 (`d8c9c49`) derived `batch:` keys first.
         - Fallback candidate lookup filters `idempotency_key LIKE 'batch:%'` BEFORE applying
-          the candidate limit and orders deterministically by `(created_at ASC, id ASC)` so
-          overlapping non-legacy incidents never crowd out a legitimate Phase 9 match.
-        - Ambiguity policy: if more than one distinct historical `batch:` candidate matches,
-          raises `IdempotencyConflictError` rather than arbitrarily picking one or creating a duplicate.
+          the candidate limit (`LEGACY_REPLAY_CANDIDATE_LIMIT + 1`) and orders deterministically
+          by `(created_at ASC, id ASC)` so overlapping non-legacy incidents never crowd out a
+          legitimate Phase 9 match.
+        - Ambiguity & exhaustion policy:
+          * If more than one distinct historical `batch:` candidate matches, raises
+            `IdempotencyConflictError` rather than arbitrarily picking one or creating a duplicate.
+          * If the bounded candidate query is exhausted (`> LEGACY_REPLAY_CANDIDATE_LIMIT`
+            overlapping historical `batch:` rows share the anchor event reference), raises
+            `IdempotencyConflictError` rather than treating an inconclusive search as definitive
+            absence or definitive uniqueness (P10-PR-03).
+        - Classification-drift limitation:
+          Matching requires compatible persisted classification/event evidence; if a historical
+          incident's classification drifted under earlier detection rules, it will not match
+          and historical identity provenance is never fabricated.
         """
+        legacy_candidate_limit = 20
         matched_by_id: dict[uuid.UUID, IncidentModel] = {}
         for legacy_key in data.legacy_idempotency_keys:
             cand = self.get_by_idempotency_key(legacy_key)
@@ -261,7 +272,7 @@ class IncidentRepository:
                     IncidentModel.idempotency_key.like("batch:%"),
                 )
                 .order_by(IncidentModel.created_at.asc(), IncidentModel.id.asc())
-                .limit(20)
+                .limit(legacy_candidate_limit + 1)
             )
             .scalars()
             .unique()
@@ -273,6 +284,13 @@ class IncidentRepository:
             raise IdempotencyConflictError(
                 f"Ambiguous historical Phase 9 replay candidates for canonical key "
                 f"'{data.idempotency_key}': {ids}."
+            )
+        if len(candidates) > legacy_candidate_limit:
+            raise IdempotencyConflictError(
+                f"Inconclusive historical Phase 9 replay search for canonical key "
+                f"'{data.idempotency_key}': more than {legacy_candidate_limit} overlapping "
+                f"historical `batch:` candidates share anchor event "
+                f"({anchor.event_source}:{anchor.source_event_id})."
             )
         if len(fallback_matches) == 1:
             return fallback_matches[0]

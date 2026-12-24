@@ -615,10 +615,12 @@ class CheckpointedIngestionWorker:
                         expected_watermark_id=latest_event_id,
                         expected_idempotency_key=None,
                     )
-                    if reconcile_status == "CONFIRMED_COMMITTED":
+                    if reconcile_status == "OUTCOME_OBSERVED":
                         poison_commit_succeeded = True
                         logger.warning(
-                            "Uncertain quarantine commit acknowledgment for stream '%s' reconciled as CONFIRMED_COMMITTED.",
+                            "Uncertain quarantine commit acknowledgment for stream '%s' reconciled as "
+                            "OUTCOME_OBSERVED (durable outcome verified in authoritative DB state; "
+                            "original worker transaction authorship is not claimed).",
                             self.stream_id,
                         )
                     elif reconcile_status in ("STREAM_ADVANCED", "UNKNOWN"):
@@ -841,11 +843,13 @@ class CheckpointedIngestionWorker:
                         incident_dto.idempotency_key if incident_dto is not None else None
                     ),
                 )
-                if reconcile_status == "CONFIRMED_COMMITTED":
+                if reconcile_status == "OUTCOME_OBSERVED":
                     commit_succeeded = True
                     confirmed_incident_obj = reconciled_inc
                     logger.warning(
-                        "Uncertain commit acknowledgment for stream '%s' reconciled as CONFIRMED_COMMITTED.",
+                        "Uncertain commit acknowledgment for stream '%s' reconciled as "
+                        "OUTCOME_OBSERVED (durable outcome verified in authoritative DB state; "
+                        "original worker transaction authorship is not claimed).",
                         self.stream_id,
                     )
                 elif reconcile_status in ("STREAM_ADVANCED", "UNKNOWN"):
@@ -940,10 +944,13 @@ class CheckpointedIngestionWorker:
         """Queries authoritative DB state after an uncertain commit acknowledgment.
 
         Returns `(status, persisted_incident_or_none)` where `status` is one of:
-        - `"CONFIRMED_COMMITTED"`: exact checkpoint match (and incident row present if expected).
+        - `"OUTCOME_OBSERVED"`: authoritative DB state reflects the expected durable checkpoint
+          outcome (and matching incident row when expected). This confirms the durable outcome
+          for safe replay handling, but does **not** prove that this worker's specific uncertain
+          transaction committed (another worker may have committed the same batch).
         - `"STREAM_ADVANCED"`: checkpoint moved strictly beyond this batch's expected sequence
-          or watermark, proving stream progress by another commit but NOT necessarily confirming
-          that this worker's specific transaction committed.
+          or watermark, proving stream progress by another commit but NOT confirming this batch's
+          expected outcome or this worker's transaction authorship.
         - `"NOT_COMMITTED"`: checkpoint remains strictly behind the expected batch sequence/watermark
           and no matching incident was persisted.
         - `"UNKNOWN"`: reconciliation query itself failed or returned ambiguous state.
@@ -968,11 +975,12 @@ class CheckpointedIngestionWorker:
                 )
                 exact_wm = cp_ts == exp_ts and cp.last_processed_id == expected_watermark_id
 
-                # Exact transaction-specific match on checkpoint (and incident if one was expected)
+                # Exact durable outcome match on checkpoint (and incident if one was expected).
+                # Does NOT prove authorship by this specific worker's uncertain transaction.
                 if exact_seq and exact_wm:
                     if expected_idempotency_key is not None and matched_inc is None:
                         return "STREAM_ADVANCED", None
-                    return "CONFIRMED_COMMITTED", matched_inc
+                    return "OUTCOME_OBSERVED", matched_inc
 
                 # Stream has progressed past this batch (possibly another worker's commit)
                 seq_advanced = (
@@ -986,7 +994,7 @@ class CheckpointedIngestionWorker:
                 )
                 if seq_advanced or wm_advanced:
                     if expected_idempotency_key is not None and matched_inc is not None:
-                        return "CONFIRMED_COMMITTED", matched_inc
+                        return "OUTCOME_OBSERVED", matched_inc
                     return "STREAM_ADVANCED", None
 
                 if expected_idempotency_key is not None and matched_inc is not None:

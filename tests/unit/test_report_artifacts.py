@@ -591,3 +591,31 @@ def test_api_reports_pdf_accessible_when_json_failed_and_legacy_dedup_across_pag
             api_main.app.state.db_manager = old_db_mgr
     finally:
         engine.dispose()
+
+
+def test_orphan_cleanup_bounds_root_entries_and_defaults_non_destructive(
+    tmp_path: Path,
+) -> None:
+    """P10-PR-04: root-level directory enumeration is bounded and autonomous deletion is disabled."""
+    session_factory, engine = _make_sqlite_session_factory(tmp_path)
+    reports_root = tmp_path / "reports"
+    reports_root.mkdir()
+    for idx in range(10):
+        d = reports_root / f"INC-BOUND-{idx:02d}"
+        d.mkdir()
+        (d / f"v1.{'a' * 64}.json").write_bytes(b"{}")
+
+    try:
+        stats = report_agent.reconcile_orphan_report_artifacts(
+            session_factory,
+            reports_root,
+            min_age_seconds=0.0,
+            max_entries=100,
+            max_root_entries=3,
+        )
+        assert stats["root_scanned"] == 3
+        assert stats["scanned"] == 3
+        assert stats["deleted_orphan"] == 0
+        assert stats["would_delete_orphan"] == 3
+    finally:
+        engine.dispose()
