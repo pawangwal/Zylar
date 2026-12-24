@@ -406,6 +406,29 @@ class OffenderHistoryRepository:
 
 
 MAX_DEAD_LETTER_PAYLOAD_BYTES = 64 * 1024  # 64 KiB (65,536 bytes)
+MAX_DEAD_LETTER_PREVIEW_BYTES = 1024
+
+
+def derive_dlq_source_doc_id(
+    *,
+    doc_id: str | None = None,
+    raw_hash: str,
+) -> str:
+    """Derives a disjoint, collision-proof `dead_letter_events.source_doc_id` key.
+
+    Namespaces strictly separate external/ES document IDs from legacy/fallback rows so
+    an attacker cannot spoof `legacy-pk:<id>` or `payload_hash:<sha>` via ES `_id`:
+      - Non-empty ES doc ID: `es:<doc_id>` (or `es_hash:<sha256(doc_id)>` if len > 256)
+      - Missing/blank doc ID: `payload_hash:<raw_hash>`
+    """
+    clean_doc = (doc_id or "").strip()
+    if clean_doc:
+        candidate = f"es:{clean_doc}"
+        if len(candidate) <= 256:
+            return candidate
+        digest = hashlib.sha256(clean_doc.encode("utf-8")).hexdigest()
+        return f"es_hash:{digest}"
+    return f"payload_hash:{raw_hash}"
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -953,27 +976,41 @@ class CheckpointRepository:
                 payload_bytes = json.dumps(raw_payload, default=str).encode("utf-8")
                 payload_dict = raw_payload
 
-            if len(payload_bytes) > MAX_DEAD_LETTER_PAYLOAD_BYTES:
-                event_id = item.get("event_id", "<unspecified>")
-                raise ValueError(
-                    f"Dead-letter payload for event '{event_id}' exceeds 64 KiB limit "
-                    f"({len(payload_bytes)} bytes > {MAX_DEAD_LETTER_PAYLOAD_BYTES} bytes)."
-                )
-
             raw_hash = item.get("raw_event_hash")
             if not raw_hash:
                 raw_hash = hashlib.sha256(
                     json.dumps(payload_dict, sort_keys=True, default=str).encode("utf-8")
                 ).hexdigest()
 
-            raw_source_doc_id = item.get("source_doc_id") or item.get("doc_id") or item.get("event_id")
-            source_doc_id = (
-                str(raw_source_doc_id).strip()
-                if raw_source_doc_id is not None and str(raw_source_doc_id).strip()
-                else f"hash:{raw_hash}"
+            error_reason = item.get("error_reason", "UNKNOWN_ERROR")
+            error_details = item.get("error_details")
+
+            if len(payload_bytes) > MAX_DEAD_LETTER_PAYLOAD_BYTES:
+                # Quarantine a bounded truncated stub with full SHA-256 instead of aborting the batch
+                payload_dict = {
+                    "_truncated": True,
+                    "original_bytes": len(payload_bytes),
+                    "sha256": raw_hash,
+                    "preview": payload_bytes[:MAX_DEAD_LETTER_PREVIEW_BYTES].decode(
+                        "utf-8", errors="replace"
+                    ),
+                }
+                error_reason = "PAYLOAD_TOO_LARGE"
+                oversize_note = (
+                    f"Original payload {len(payload_bytes)} bytes exceeded "
+                    f"{MAX_DEAD_LETTER_PAYLOAD_BYTES} bytes; stored bounded stub."
+                )
+                error_details = f"{error_details}; {oversize_note}" if error_details else oversize_note
+
+            raw_doc_id = item.get("doc_id")
+            if raw_doc_id is None:
+                raw_doc_id = item.get("source_doc_id")
+            if raw_doc_id is None:
+                raw_doc_id = item.get("event_id")
+            source_doc_id = derive_dlq_source_doc_id(
+                doc_id=str(raw_doc_id) if raw_doc_id is not None else None,
+                raw_hash=str(raw_hash),
             )
-            if len(source_doc_id) > 256:
-                source_doc_id = f"hash:{raw_hash}"
 
             records_to_insert.append(
                 {
@@ -982,8 +1019,8 @@ class CheckpointRepository:
                     "event_id": item.get("event_id"),
                     "raw_event_hash": raw_hash,
                     "raw_payload": payload_dict,
-                    "error_reason": item.get("error_reason", "UNKNOWN_ERROR"),
-                    "error_details": item.get("error_details"),
+                    "error_reason": error_reason,
+                    "error_details": error_details,
                     "status": item.get("status", "QUARANTINED"),
                 }
             )

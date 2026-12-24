@@ -1,19 +1,22 @@
 """Alembic forward migration scoping dead_letter_events uniqueness by document ID.
 
-Addresses CodeRabbit Finding #19 (Phase 9 ingestion robustness):
-  - Preserves original telemetry `event_id` (nullable, indexed) independently of
-    Elasticsearch document identity.
-  - Adds `source_doc_id` (String(256), NOT NULL) representing the authoritative
-    document identity within a stream (ES `_id`, or deterministic `hash:<sha256>`
-    fallback when `_id` is absent).
-  - Replaces `uq_dead_letter_stream_event (stream_id, event_id)` with
-    `uq_dead_letter_stream_doc (stream_id, source_doc_id)` so distinct malformed
-    documents sharing raw `_source.event_id` no longer stall the ingestion batch.
+M10.4 CONTROLLED AMENDMENT GOVERNANCE NOTE:
+  Original Phase 9 `0006_dead_letter_doc_key` (baseline `80853d6`) backfilled
+  `COALESCE(NULLIF(trim(event_id), ''), 'hash:' || raw_event_hash)`, which:
+    1. Collided with future live Elasticsearch documents whose `_id` equaled a legacy `event_id`.
+    2. Raised `RuntimeError` on populated `0005` DBs containing duplicate NULL/whitespace/trimmed
+       `event_id` rows sharing a `raw_event_hash` — rolling back inside Alembic's single DDL
+       transaction (`alembic/env.py`) and trapping any forward-only `0007` migration.
+
+  This controlled amendment preserves every legacy row and leaves original `event_id` values
+  (including NULL, empty, and whitespace variants) completely untouched, backfilling every
+  historical row into the guaranteed-unique, disjoint `'legacy-pk:' || id` namespace.
+  Companion migration `0007_dlq_namespace_hardening` reconciles any database already stamped
+  at the original unamended `0006`.
 
 Rollback policy:
-  - This migration is **conditionally reversible**, not universally reversible.
-  - `downgrade()` fails closed with `RuntimeError` if any `(stream_id, event_id)`
-    duplicates exist, preventing silent data loss when restoring the legacy constraint.
+  - Conditionally reversible: `downgrade()` fails closed with `RuntimeError` if any
+    `(stream_id, event_id)` duplicates exist, preventing silent data loss.
 
 Revision ID: 0006_dead_letter_doc_key
 Revises: 0005_user_lc_and_source_len
@@ -47,14 +50,24 @@ def upgrade() -> None:
             sa.Column("source_doc_id", sa.String(length=256), nullable=True),
         )
 
-    # 2. Deterministic backfill for existing rows preserving original event_id
-    bind.execute(
-        sa.text(
-            "UPDATE dead_letter_events "
-            "SET source_doc_id = COALESCE(NULLIF(trim(event_id), ''), 'hash:' || raw_event_hash) "
-            "WHERE source_doc_id IS NULL OR length(trim(source_doc_id)) = 0"
+    # 2. Collision-proof backfill into disjoint `legacy-pk:<id>` namespace.
+    #    Preserves original `event_id` (NULL/whitespace/trimmed) completely verbatim.
+    if bind.dialect.name == "postgresql":
+        bind.execute(
+            sa.text(
+                "UPDATE dead_letter_events "
+                "SET source_doc_id = 'legacy-pk:' || id::text "
+                "WHERE source_doc_id IS NULL OR length(trim(source_doc_id)) = 0"
+            )
         )
-    )
+    else:
+        bind.execute(
+            sa.text(
+                "UPDATE dead_letter_events "
+                "SET source_doc_id = 'legacy-pk:' || CAST(id AS TEXT) "
+                "WHERE source_doc_id IS NULL OR length(trim(source_doc_id)) = 0"
+            )
+        )
 
     # 3. Verify no blank identifiers remain
     blank_count = bind.execute(
@@ -68,7 +81,7 @@ def upgrade() -> None:
             f"Cannot enforce source_doc_id NOT NULL: {blank_count} blank row(s) remain in dead_letter_events."
         )
 
-    # 4. Disambiguate any pre-existing (stream_id, source_doc_id) collisions deterministically
+    # 4. Enforce no duplicate (stream_id, source_doc_id) groups before uniqueness constraint
     dupes = bind.execute(
         sa.text(
             "SELECT stream_id, source_doc_id, count(*) AS cnt "

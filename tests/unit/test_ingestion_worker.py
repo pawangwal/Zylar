@@ -1286,7 +1286,7 @@ def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mo
     assert res_hash.status == "QUARANTINED"
     assert res_hash.dead_letters_count == 1
     q_entries = mock_uow_ctx.checkpoints.quarantine_events.call_args.args[1]
-    assert q_entries[0]["source_doc_id"].startswith("hash:")
+    assert q_entries[0]["source_doc_id"].startswith("payload_hash:")
 
 
 def test_authentic_sort_cursor_and_fallback_contract_matrix():

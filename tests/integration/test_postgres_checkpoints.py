@@ -386,21 +386,27 @@ def test_postgres_dead_letter_deduplication_and_null_event_id(session_factory):
         session.close()
 
 
-def test_postgres_dead_letter_oversized_payload_rejected(session_factory):
-    """Verifies that payloads exceeding 64 KiB are rejected before database insertion."""
+def test_postgres_dead_letter_oversized_payload_quarantined_as_stub(session_factory):
+    """Verifies that payloads exceeding 64 KiB are quarantined as bounded truncated stubs (no batch stall)."""
     stream_id = f"stream-dlq-large-{uuid.uuid4().hex[:8]}"
     large_payload = {"blob": "Z" * 70000}
     large_items: list[dict[str, Any]] = [{"event_id": "large-evt", "raw_payload": large_payload}]
 
-    with pytest.raises(ValueError) as exc_info:
-        with UnitOfWork(session_factory) as uow:
-            assert uow.checkpoints is not None
-            uow.checkpoints.quarantine_events(
-                stream_id,
-                large_items,
-            )
+    with UnitOfWork(session_factory) as uow:
+        assert uow.checkpoints is not None
+        inserted = uow.checkpoints.quarantine_events(stream_id, large_items)
+        assert inserted == 1
+        uow.commit()
 
-    assert "exceeds 64 KiB limit" in str(exc_info.value)
+    with UnitOfWork(session_factory) as uow:
+        row = uow.session.execute(
+            select(DeadLetterEventModel).where(DeadLetterEventModel.stream_id == stream_id)
+        ).scalar_one()
+        assert row.error_reason == "PAYLOAD_TOO_LARGE"
+        assert row.source_doc_id == "es:large-evt"
+        assert row.raw_payload.get("_truncated") is True
+        assert int(row.raw_payload.get("original_bytes", 0)) > 65536
+        assert len(str(row.raw_payload.get("sha256", ""))) == 64
 
 
 def test_postgres_lease_truth_table_rejects_failed_unowned_processing_and_self_steal(session_factory):

@@ -33,6 +33,7 @@ from zylar.core.security import _sanitize_string
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.dtos import IncidentCreate
 from zylar.persistence.exceptions import StaleLeaseError
+from zylar.persistence.repositories import derive_dlq_source_doc_id
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-IngestionEngine")
@@ -398,7 +399,10 @@ class CheckpointedIngestionWorker:
                     json.dumps(poison_payload, sort_keys=True, default=str).encode("utf-8")
                 ).hexdigest()
                 poison_entry = {
-                    "source_doc_id": doc_id.strip() or f"hash:{poison_hash}",
+                    "doc_id": doc_id.strip() or None,
+                    "source_doc_id": derive_dlq_source_doc_id(
+                        doc_id=doc_id, raw_hash=poison_hash
+                    ),
                     "event_id": doc_id or None,
                     "raw_event_hash": poison_hash,
                     "raw_payload": poison_payload,
@@ -413,12 +417,15 @@ class CheckpointedIngestionWorker:
                         json.dumps(src, sort_keys=True, default=str).encode("utf-8")
                     ).hexdigest()
                     poison_entry = {
-                        "source_doc_id": doc_id.strip() or f"hash:{poison_hash}",
+                        "doc_id": doc_id.strip() or None,
+                        "source_doc_id": derive_dlq_source_doc_id(
+                            doc_id=doc_id, raw_hash=poison_hash
+                        ),
                         "event_id": event_id or None,
                         "raw_event_hash": poison_hash,
                         "raw_payload": src,
                         "error_reason": "MALFORMED_TIMESTAMP",
-                        "error_details": str(exc),
+                        "error_details": _sanitize_string(str(exc)),
                     }
 
             if poison_entry is not None:

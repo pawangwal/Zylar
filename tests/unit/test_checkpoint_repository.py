@@ -687,11 +687,12 @@ def test_checkpoint_quarantine_events_success_and_deduplication():
     mock_session.flush.assert_called_once()
 
 
-def test_checkpoint_quarantine_oversized_payload_rejected():
+def test_checkpoint_quarantine_oversized_payload_stored_as_truncated_stub():
     mock_session = MagicMock(spec=Session)
+    mock_session.execute.return_value.scalar_one_or_none.return_value = None
     repo = CheckpointRepository(mock_session)
 
-    # 65 KiB payload (> 64 KiB limit)
+    # 65 KiB payload (> 64 KiB limit) is quarantined as a bounded stub instead of stalling the batch
     oversized_data = {"data": "X" * 66000}
     items = [
         {
@@ -701,10 +702,14 @@ def test_checkpoint_quarantine_oversized_payload_rejected():
         }
     ]
 
-    with pytest.raises(ValueError) as exc_info:
-        repo.quarantine_events("stream-oversized", items)
-    assert "exceeds 64 KiB limit" in str(exc_info.value)
-    mock_session.add.assert_not_called()
+    inserted = repo.quarantine_events("stream-oversized", items)
+    assert inserted == 1
+    added = mock_session.add.call_args.args[0]
+    assert added.source_doc_id == "es:oversized-event"
+    assert added.error_reason == "PAYLOAD_TOO_LARGE"
+    assert added.raw_payload["_truncated"] is True
+    assert added.raw_payload["original_bytes"] > 65536
+    assert len(added.raw_payload["sha256"]) == 64
 
 
 def test_checkpoint_lag_seconds():
