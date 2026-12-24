@@ -316,6 +316,42 @@ def fetch_threat_graph(
         }
 
 
+def extract_reports_summary(reports_res: dict[str, Any]) -> dict[str, Any]:
+    """Extracts authoritative total count and current page metadata from /api/reports response.
+
+    Uses the backend's authoritative `total` field for KPI display (never `len(reports)`).
+    """
+    if reports_res.get("status") != "available" or not isinstance(reports_res.get("data"), dict):
+        return {
+            "available": False,
+            "reports": None,
+            "total": None,
+            "limit": 50,
+            "offset": 0,
+            "has_prev": False,
+            "has_next": False,
+        }
+    data = reports_res["data"]
+    reports = data.get("reports", [])
+    if not isinstance(reports, list):
+        reports = []
+    raw_total = data.get("total")
+    total = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0 else None
+    limit = int(data.get("limit", 50) or 50)
+    offset = int(data.get("offset", 0) or 0)
+    has_prev = offset > 0
+    has_next = total is not None and (offset + limit) < total
+    return {
+        "available": True,
+        "reports": reports,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_prev": has_prev,
+        "has_next": has_next,
+    }
+
+
 def fetch_json_resource(
     url: str, auth_headers: dict[str, str], timeout: float = 3.0
 ) -> dict[str, Any]:
@@ -480,11 +516,17 @@ def main() -> None:
         ]
     )
 
+    page_size = 50
+    current_page = max(0, int(st.session_state.get("reports_page", 0) or 0))
+    reports_offset = current_page * page_size
+
     logs_res = fetch_json_resource(
         f"{api_url}/api/logs/recent?minutes=10", auth_headers, timeout=settings.request_timeout_seconds
     )
     reports_res = fetch_json_resource(
-        f"{api_url}/api/reports", auth_headers, timeout=settings.request_timeout_seconds
+        f"{api_url}/api/reports?limit={page_size}&offset={reports_offset}",
+        auth_headers,
+        timeout=settings.request_timeout_seconds,
     )
     offenders_res = fetch_json_resource(
         f"{api_url}/api/offenders", auth_headers, timeout=settings.request_timeout_seconds
@@ -495,9 +537,9 @@ def main() -> None:
         st.error("Session expired or unauthorized (HTTP 401). Please sign in again.")
         st.stop()
 
-    reports_list: list[dict[str, Any]] | None = (
-        reports_res["data"].get("reports", []) if reports_res["status"] == "available" else None
-    )
+    reports_summary = extract_reports_summary(reports_res)
+    reports_list: list[dict[str, Any]] | None = reports_summary["reports"]
+    reports_total: int | None = reports_summary["total"]
     recent_logs: list[dict[str, Any]] | None = (
         logs_res["data"].get("logs", []) if logs_res["status"] == "available" else None
     )
@@ -510,7 +552,7 @@ def main() -> None:
     with tab1:
         col_kpi1, col_kpi2, col_kpi3 = st.columns(3)
         col_kpi1.metric("Recent Logs (10m)", len(recent_logs) if recent_logs is not None else "Unavailable")
-        col_kpi2.metric("Detected Incidents", len(reports_list) if reports_list is not None else "Unavailable")
+        col_kpi2.metric("Detected Incidents", reports_total if reports_total is not None else "Unavailable")
         col_kpi3.metric("Known Malicious IPs", len(top_ips) if top_ips is not None else "Unavailable")
 
         if any(r["status"] != "available" for r in (logs_res, reports_res, offenders_res)):
@@ -589,6 +631,18 @@ def main() -> None:
         if reports_list is None:
             st.warning("Incident reports unavailable.")
         elif reports_list:
+            pg_c1, pg_c2, pg_c3 = st.columns([1, 2, 1])
+            with pg_c1:
+                if st.button("Previous Page", disabled=not reports_summary["has_prev"], key="rep_prev"):
+                    st.session_state["reports_page"] = max(0, current_page - 1)
+                    st.rerun()
+            with pg_c2:
+                total_label = reports_total if reports_total is not None else "?"
+                st.caption(f"Page {current_page + 1} (showing offset {reports_offset}, total {total_label})")
+            with pg_c3:
+                if st.button("Next Page", disabled=not reports_summary["has_next"], key="rep_next"):
+                    st.session_state["reports_page"] = current_page + 1
+                    st.rerun()
             for rep in reports_list:
                 risk = rep.get("risk_score", 0)
                 category = rep.get("risk_category") or DEFAULT_RISK_POLICY.get_category_for_score(risk)

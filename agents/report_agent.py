@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import stat
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +25,7 @@ from zylar.core.redaction import sanitize_exception_message
 from zylar.core.settings import get_settings
 from zylar.domain.events import (
     compute_incident_idempotency_key,
+    compute_legacy_phase9_event_signature,
     compute_legacy_phase9_idempotency_key,
     compute_legacy_phase9_raw_event_hash,
     compute_raw_event_hash,
@@ -53,6 +55,13 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 )
 ARTIFACT_SCHEMA_VERSION = 1
 MAX_PDF_TEXT_CHARS = 4000
+PERMANENT_REPORT_ERROR_CODES = frozenset(
+    {"UNICODE_GLYPH_UNSUPPORTED", "UNICODE_FONT_UNAVAILABLE"}
+)
+# Process-local synchronization lock shared between artifact publishers and quiescent
+# orphan cleanup. Cross-process cleanup MUST still run strictly in quiescent maintenance
+# mode (`quiescent_maintenance=True`) with no active publisher processes.
+_ARTIFACT_PUBLISH_LOCK = threading.RLock()
 _VENDORED_FONT_PATH = (
     Path(__file__).resolve().parents[1] / "src" / "zylar" / "assets" / "fonts" / "DejaVuSans.ttf"
 )
@@ -423,125 +432,128 @@ def publish_report_artifact_atomic(
         extension=fmt,
         base_dir=base_dir,
     )
-    _write_bytes_safely(target, data, no_clobber=True)
+    with _ARTIFACT_PUBLISH_LOCK:
+        _write_bytes_safely(target, data, no_clobber=True)
 
-    if session_factory is None:
-        return {
-            "status": "AVAILABLE",
-            "relpath": relpath,
-            "sha256": digest,
-            "version": content_version,
-        }
-
-    with session_factory() as session:
-        row = session.execute(
-            select(ReportArtifactModel)
-            .where(
-                ReportArtifactModel.incident_id == incident_id,
-                ReportArtifactModel.format == fmt,
-            )
-            .with_for_update()
-        ).scalar_one_or_none()
-        if row is None:
-            try:
-                with session.begin_nested():
-                    new_row = ReportArtifactModel(
-                        incident_id=incident_id,
-                        format=fmt,
-                        status="AVAILABLE",
-                        current_version=content_version,
-                        artifact_relpath=relpath,
-                        content_sha256=digest,
-                        artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
-                        error_code=None,
-                    )
-                    session.add(new_row)
-                    session.flush()
-                try:
-                    session.commit()
-                except (OperationalError, InterfaceError, TimeoutError, OSError):
-                    status_reconciled = _reconcile_artifact_pointer(
-                        session_factory,
-                        incident_id=incident_id,
-                        fmt=fmt,
-                        expected_version=content_version,
-                        expected_sha256=digest,
-                    )
-                    return {
-                        "status": status_reconciled,
-                        "relpath": relpath,
-                        "sha256": digest,
-                        "version": content_version,
-                    }
-                return {
-                    "status": "AVAILABLE",
-                    "relpath": relpath,
-                    "sha256": digest,
-                    "version": content_version,
-                }
-            except IntegrityError:
-                row = session.execute(
-                    select(ReportArtifactModel)
-                    .where(
-                        ReportArtifactModel.incident_id == incident_id,
-                        ReportArtifactModel.format == fmt,
-                    )
-                    .with_for_update()
-                ).scalar_one()
-
-        if content_version < int(row.current_version):
-            session.rollback()
+        if session_factory is None:
             return {
-                "status": "STALE_REJECTED",
-                "relpath": row.artifact_relpath,
-                "version": row.current_version,
-            }
-
-        if content_version == int(row.current_version):
-            if row.content_sha256 == digest:
-                session.rollback()
-                return {
-                    "status": "IDEMPOTENT_NOOP",
-                    "relpath": row.artifact_relpath,
-                    "sha256": digest,
-                    "version": content_version,
-                }
-            session.rollback()
-            return {
-                "status": "CONFLICT",
-                "relpath": row.artifact_relpath,
-                "sha256": row.content_sha256,
-                "version": row.current_version,
-            }
-
-        row.status = "AVAILABLE"
-        row.current_version = content_version
-        row.artifact_relpath = relpath
-        row.content_sha256 = digest
-        row.artifact_schema_version = ARTIFACT_SCHEMA_VERSION
-        row.error_code = None
-        try:
-            session.commit()
-        except (OperationalError, InterfaceError, TimeoutError, OSError):
-            status_reconciled = _reconcile_artifact_pointer(
-                session_factory,
-                incident_id=incident_id,
-                fmt=fmt,
-                expected_version=content_version,
-                expected_sha256=digest,
-            )
-            return {
-                "status": status_reconciled,
+                "status": "AVAILABLE",
                 "relpath": relpath,
                 "sha256": digest,
                 "version": content_version,
             }
-        return {
-            "status": "AVAILABLE",
-            "relpath": relpath,
-            "sha256": digest,
-            "version": content_version,
-        }
+
+        with session_factory() as session:
+            row = session.execute(
+                select(ReportArtifactModel)
+                .where(
+                    ReportArtifactModel.incident_id == incident_id,
+                    ReportArtifactModel.format == fmt,
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if row is None:
+                try:
+                    with session.begin_nested():
+                        new_row = ReportArtifactModel(
+                            incident_id=incident_id,
+                            format=fmt,
+                            status="AVAILABLE",
+                            current_version=content_version,
+                            artifact_relpath=relpath,
+                            content_sha256=digest,
+                            artifact_schema_version=ARTIFACT_SCHEMA_VERSION,
+                            error_code=None,
+                        )
+                        session.add(new_row)
+                        session.flush()
+                    try:
+                        session.commit()
+                    except (OperationalError, InterfaceError, TimeoutError, OSError):
+                        status_reconciled = _reconcile_artifact_pointer(
+                            session_factory,
+                            incident_id=incident_id,
+                            fmt=fmt,
+                            expected_version=content_version,
+                            expected_sha256=digest,
+                        )
+                        return {
+                            "status": status_reconciled,
+                            "relpath": relpath,
+                            "sha256": digest,
+                            "version": content_version,
+                        }
+                    return {
+                        "status": "AVAILABLE",
+                        "relpath": relpath,
+                        "sha256": digest,
+                        "version": content_version,
+                    }
+                except IntegrityError:
+                    row = session.execute(
+                        select(ReportArtifactModel)
+                        .where(
+                            ReportArtifactModel.incident_id == incident_id,
+                            ReportArtifactModel.format == fmt,
+                        )
+                        .with_for_update()
+                    ).scalar_one()
+
+            if content_version < int(row.current_version):
+                session.rollback()
+                return {
+                    "status": "STALE_REJECTED",
+                    "relpath": row.artifact_relpath,
+                    "version": row.current_version,
+                }
+
+            if content_version == int(row.current_version):
+                if row.status == "AVAILABLE" and row.content_sha256 == digest:
+                    session.rollback()
+                    return {
+                        "status": "IDEMPOTENT_NOOP",
+                        "relpath": row.artifact_relpath,
+                        "sha256": digest,
+                        "version": content_version,
+                    }
+                if row.status == "AVAILABLE":
+                    session.rollback()
+                    return {
+                        "status": "CONFLICT",
+                        "relpath": row.artifact_relpath,
+                        "sha256": row.content_sha256,
+                        "version": row.current_version,
+                    }
+                # Previously FAILED/PENDING at this same version -> allow recovery update
+
+            row.status = "AVAILABLE"
+            row.current_version = content_version
+            row.artifact_relpath = relpath
+            row.content_sha256 = digest
+            row.artifact_schema_version = ARTIFACT_SCHEMA_VERSION
+            row.error_code = None
+            try:
+                session.commit()
+            except (OperationalError, InterfaceError, TimeoutError, OSError):
+                status_reconciled = _reconcile_artifact_pointer(
+                    session_factory,
+                    incident_id=incident_id,
+                    fmt=fmt,
+                    expected_version=content_version,
+                    expected_sha256=digest,
+                )
+                return {
+                    "status": status_reconciled,
+                    "relpath": relpath,
+                    "sha256": digest,
+                    "version": content_version,
+                }
+            return {
+                "status": "AVAILABLE",
+                "relpath": relpath,
+                "sha256": digest,
+                "version": content_version,
+            }
 
 
 def reconcile_orphan_report_artifacts(
@@ -550,14 +562,27 @@ def reconcile_orphan_report_artifacts(
     *,
     min_age_seconds: float = 3600.0,
     max_entries: int = 100,
+    quiescent_maintenance: bool = False,
 ) -> dict[str, int]:
     """Bounded, DB-verified cleanup of stale `.tmp` and unreferenced immutable artifact files.
 
-    Never performs broad filesystem sweeps, never follows symlinks/reparse points, and only
-    deletes an immutable file after a fresh DB lookup confirms it is NOT referenced by any
-    `report_artifacts` row and is older than `min_age_seconds`.
+    Safety contract (P10-FINAL-03):
+    - Autonomous destructive orphan deletion is **disabled by default**. Callers MUST pass
+      `quiescent_maintenance=True` (indicating no competing publisher processes are active)
+      to perform unlinks. Without it, candidate files are only counted in `would_delete_*`.
+    - In-process publication and cleanup serialize on `_ARTIFACT_PUBLISH_LOCK` so an
+      interleaved publisher cannot commit a pointer referencing a file removed by cleanup.
+    - Directory enumeration is strictly bounded via `os.scandir()` (never sorts full trees).
+    - Never follows symlinks/reparse points.
     """
-    stats = {"scanned": 0, "deleted_tmp": 0, "deleted_orphan": 0, "skipped": 0}
+    stats = {
+        "scanned": 0,
+        "deleted_tmp": 0,
+        "deleted_orphan": 0,
+        "would_delete_tmp": 0,
+        "would_delete_orphan": 0,
+        "skipped": 0,
+    }
     if max_entries <= 0 or min_age_seconds < 0:
         return stats
     root_raw = base_dir if base_dir is not None else get_reports_dir()
@@ -567,51 +592,67 @@ def reconcile_orphan_report_artifacts(
     now_wall = time.time()
     immutable_re = re.compile(r"^v(\d+)\.[0-9a-f]{64}\.(json|pdf)$")
 
-    for inc_dir in sorted(root.iterdir()):
-        if stats["scanned"] >= max_entries:
-            break
-        if _is_reparse_or_symlink(inc_dir) or not inc_dir.is_dir():
-            continue
-        if not _SAFE_REPORT_ID_RE.fullmatch(inc_dir.name):
-            continue
-        for entry in sorted(inc_dir.iterdir()):
+    with os.scandir(root) as root_it:
+        for dir_entry in root_it:
             if stats["scanned"] >= max_entries:
                 break
-            stats["scanned"] += 1
+            inc_dir = Path(dir_entry.path)
             try:
-                if _is_reparse_or_symlink(entry):
-                    stats["skipped"] += 1
+                if _is_reparse_or_symlink(inc_dir) or not dir_entry.is_dir(follow_symlinks=False):
                     continue
-                st = os.lstat(entry)
-                if not stat.S_ISREG(st.st_mode):
-                    stats["skipped"] += 1
-                    continue
-                if (now_wall - st.st_mtime) < min_age_seconds:
-                    stats["skipped"] += 1
-                    continue
-                if entry.name.startswith(".") and entry.name.endswith(".tmp"):
-                    entry.unlink(missing_ok=True)
-                    stats["deleted_tmp"] += 1
-                    continue
-                m = immutable_re.match(entry.name)
-                if not m:
-                    stats["skipped"] += 1
-                    continue
-                relpath = f"{inc_dir.name}/{entry.name}"
-                fmt = m.group(2)
-                with session_factory() as session:
-                    ref_row = session.execute(
-                        select(ReportArtifactModel.id).where(
-                            ReportArtifactModel.incident_id == inc_dir.name,
-                            ReportArtifactModel.format == fmt,
-                            ReportArtifactModel.artifact_relpath == relpath,
-                        )
-                    ).scalar_one_or_none()
-                if ref_row is None:
-                    entry.unlink(missing_ok=True)
-                    stats["deleted_orphan"] += 1
-            except Exception:
+            except OSError:
                 stats["skipped"] += 1
+                continue
+            if not _SAFE_REPORT_ID_RE.fullmatch(dir_entry.name):
+                continue
+            with os.scandir(inc_dir) as inc_it:
+                for entry_de in inc_it:
+                    if stats["scanned"] >= max_entries:
+                        break
+                    stats["scanned"] += 1
+                    entry = Path(entry_de.path)
+                    try:
+                        if _is_reparse_or_symlink(entry):
+                            stats["skipped"] += 1
+                            continue
+                        st = os.lstat(entry)
+                        if not stat.S_ISREG(st.st_mode):
+                            stats["skipped"] += 1
+                            continue
+                        if (now_wall - st.st_mtime) < min_age_seconds:
+                            stats["skipped"] += 1
+                            continue
+                        if entry_de.name.startswith(".") and entry_de.name.endswith(".tmp"):
+                            if quiescent_maintenance:
+                                with _ARTIFACT_PUBLISH_LOCK:
+                                    entry.unlink(missing_ok=True)
+                                stats["deleted_tmp"] += 1
+                            else:
+                                stats["would_delete_tmp"] += 1
+                            continue
+                        m = immutable_re.match(entry_de.name)
+                        if not m:
+                            stats["skipped"] += 1
+                            continue
+                        relpath = f"{dir_entry.name}/{entry_de.name}"
+                        fmt = m.group(2)
+                        with _ARTIFACT_PUBLISH_LOCK:
+                            with session_factory() as session:
+                                ref_row = session.execute(
+                                    select(ReportArtifactModel.id).where(
+                                        ReportArtifactModel.incident_id == dir_entry.name,
+                                        ReportArtifactModel.format == fmt,
+                                        ReportArtifactModel.artifact_relpath == relpath,
+                                    )
+                                ).scalar_one_or_none()
+                            if ref_row is None:
+                                if quiescent_maintenance:
+                                    entry.unlink(missing_ok=True)
+                                    stats["deleted_orphan"] += 1
+                                else:
+                                    stats["would_delete_orphan"] += 1
+                    except Exception:
+                        stats["skipped"] += 1
     return stats
 
 
@@ -821,8 +862,17 @@ def _record_artifact_failure_if_absent(
     incident_id: str,
     fmt: str,
     error_code: str,
+    *,
+    content_version: int = 0,
+    is_permanent: bool = False,
 ) -> None:
-    """Records a FAILED artifact row only if no row exists (never clobbers AVAILABLE)."""
+    """Records a FAILED artifact row without clobbering an AVAILABLE publication.
+
+    For permanent rendering failures (e.g. unsupported Unicode glyphs), records
+    `current_version = content_version` so bounded report reconciliation does not
+    retry the same version endlessly until content_version advances.
+    """
+    recorded_version = int(content_version) if is_permanent else 0
     try:
         with session_factory() as session:
             row = session.execute(
@@ -841,7 +891,7 @@ def _record_artifact_failure_if_absent(
                                 incident_id=incident_id,
                                 format=fmt,
                                 status="FAILED",
-                                current_version=0,
+                                current_version=recorded_version,
                                 error_code=error_code[:64],
                             )
                         )
@@ -849,6 +899,11 @@ def _record_artifact_failure_if_absent(
                     session.commit()
                 except IntegrityError:
                     session.rollback()
+            elif row.status != "AVAILABLE" and int(row.current_version or 0) <= recorded_version:
+                row.status = "FAILED"
+                row.current_version = max(int(row.current_version or 0), recorded_version)
+                row.error_code = error_code[:64]
+                session.commit()
     except Exception as exc:
         logger.warning(
             "Failed to persist artifact failure status for %s/%s (%s): %s",
@@ -937,7 +992,14 @@ def save_report_artifacts(
         statuses["pdf"] = f"FAILED:{reason}"
         logger.warning("Failed to render PDF report artifact (%s).", reason)
         if session_factory is not None:
-            _record_artifact_failure_if_absent(session_factory, authoritative_id, "pdf", reason)
+            _record_artifact_failure_if_absent(
+                session_factory,
+                authoritative_id,
+                "pdf",
+                reason,
+                content_version=content_version,
+                is_permanent=True,
+            )
     except Exception as exc:
         logger.warning(
             "Failed to render PDF report artifact (%s): %s",
@@ -1004,7 +1066,7 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
 
         event_identity_tuples.append((event_src, source_event_id, raw_hash, ts_us))
         legacy_sigs_canonical.append(
-            compute_canonical_event_signature(
+            compute_legacy_phase9_event_signature(
                 event_src=event_src,
                 source_event_id=source_event_id,
                 raw_hash=raw_hash,
@@ -1017,7 +1079,7 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
         legacy_pipe_hash = compute_legacy_phase9_raw_event_hash(a)
         legacy_raw_hashes_by_ref.setdefault(dedup_key, set()).add(legacy_pipe_hash)
         legacy_sigs_pipe.append(
-            compute_canonical_event_signature(
+            compute_legacy_phase9_event_signature(
                 event_src=event_src,
                 source_event_id=source_event_id,
                 raw_hash=legacy_pipe_hash,
@@ -1078,6 +1140,20 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
     batch_fingerprint = compute_canonical_batch_fingerprint(anomalies)
     threat_dict["batch_fingerprint"] = batch_fingerprint
 
+    # Determine intentional enrichment_status (P10-FINAL-07):
+    # - Deferred deterministic ingestion with enrichment enabled -> PENDING
+    # - Disabled enrichment or explicitly skipped low-risk/no-anomaly -> SKIPPED
+    # - Inline enrichment that succeeded -> COMPLETE (prevent double enrichment)
+    llm_status = str(state.get("_llm_status") or "").strip().lower()
+    if state.get("defer_enrichment"):
+        init_enrichment_status = "PENDING" if get_settings().enrichment_enabled else "SKIPPED"
+    elif llm_status == "ok":
+        init_enrichment_status = "COMPLETE"
+    elif llm_status in ("skipped_low_risk", "skipped_deferred") or not get_settings().enrichment_enabled:
+        init_enrichment_status = "SKIPPED"
+    else:
+        init_enrichment_status = "PENDING"
+
     incident_dto = IncidentCreate(
         incident_id=candidate_incident_id,
         idempotency_key=idempotency_key,
@@ -1089,6 +1165,7 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
         threat_intel=threat_dict,
         anomalous_events_count=len(event_refs),
         status="NEW",
+        enrichment_status=init_enrichment_status,
         event_refs=event_refs,
         actor=str(state.get("actor") or "zylar-pipeline"),
         correlation_id=str(state.get("correlation_id") or ""),

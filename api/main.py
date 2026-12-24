@@ -820,8 +820,85 @@ async def get_reports(
             pass
         safe_id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
         imm_rel_re = re.compile(
-            r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}/v([1-9][0-9]*)\.[0-9a-f]{12}(?:[0-9a-f]{52})?\.json$"
+            r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}/v([1-9][0-9]*)\.[0-9a-f]{12}(?:[0-9a-f]{52})?\.(json|pdf)$"
         )
+
+        def _verify_pdf_file_exists(relpath: str) -> tuple[bool, str | None]:
+            """Lightweight containment + lstat check for PDF availability (no full read)."""
+            from pathlib import Path
+
+            if not imm_rel_re.fullmatch(relpath):
+                return False, "PATH_REJECTED"
+            parts = Path(relpath).parts
+            if not parts or Path(relpath).is_absolute() or any(p in ("", ".", "..") for p in parts):
+                return False, "PATH_REJECTED"
+            try:
+                cur = root.resolve(strict=True)
+                resolved_root = cur
+                for comp in parts:
+                    cur = cur / comp
+                    st = os.lstat(cur)
+                    if _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse):
+                        return False, "PATH_REJECTED"
+                if not _stat.S_ISREG(st.st_mode):
+                    return False, "PATH_REJECTED"
+                cur.resolve(strict=True).relative_to(resolved_root)
+                return True, None
+            except FileNotFoundError:
+                return False, "FILE_MISSING"
+            except (OSError, ValueError):
+                return False, "PATH_REJECTED"
+
+        def _build_format_meta(
+            art_row: Any | None,
+            *,
+            desired_ver: int | None,
+            fs_verified: bool,
+            fs_reason: str | None = None,
+        ) -> dict[str, Any]:
+            if art_row is None:
+                return {
+                    "status": "UNAVAILABLE",
+                    "availability": "unavailable",
+                    "version": 0,
+                    "desired_version": desired_ver,
+                    "stale": desired_ver is not None and desired_ver > 0,
+                    "filesystem_verified": False,
+                    "sha256": None,
+                    "error_code": None,
+                }
+            pub_ver = int(art_row.current_version or 0)
+            st_val = str(art_row.status)
+            stale = desired_ver is not None and pub_ver < desired_ver
+            if st_val == "PENDING":
+                availability = "pending_regeneration"
+            elif st_val == "FAILED":
+                availability = "failed"
+            elif st_val == "AVAILABLE":
+                if fs_reason in ("DIGEST_MISMATCH", "DIGEST_INVALID", "INVALID_JSON"):
+                    availability = "integrity_failure"
+                elif fs_reason == "FILE_MISSING":
+                    availability = "missing_file"
+                elif fs_reason is not None:
+                    availability = "integrity_failure"
+                elif not fs_verified:
+                    availability = "unavailable"
+                elif stale:
+                    availability = "stale"
+                else:
+                    availability = "available"
+            else:
+                availability = "unavailable"
+            return {
+                "status": st_val,
+                "availability": availability,
+                "version": pub_ver,
+                "desired_version": desired_ver,
+                "stale": stale,
+                "filesystem_verified": fs_verified,
+                "sha256": art_row.content_sha256,
+                "error_code": art_row.error_code or fs_reason,
+            }
 
         loaded: list[dict[str, Any]] = []
         unavailable: list[dict[str, Any]] = []
@@ -829,60 +906,118 @@ async def get_reports(
         bytes_used = 0
         seen_ids: set[str] = set()
 
-        def _query_db_reports(session: Any) -> tuple[list[Any], int, dict[str, Any]]:
-            base_filter = (
-                (ReportArtifactModel.format == "json")
-                & (ReportArtifactModel.status == "AVAILABLE")
-                & (ReportArtifactModel.artifact_relpath.is_not(None))
-            )
+        def _query_db_reports(
+            session: Any,
+        ) -> tuple[list[tuple[str, int | None]], int, dict[str, Any], dict[str, Any]]:
+            # Select distinct incidents that have at least one JSON or PDF report artifact
+            # (so a failed JSON never hides an independently published PDF).
+            order_ts = func.coalesce(IncidentModel.timestamp, func.max(ReportArtifactModel.updated_at))
             total_db = int(
                 session.execute(
-                    select(func.count(ReportArtifactModel.id)).where(base_filter)
+                    select(func.count(func.distinct(ReportArtifactModel.incident_id)))
                 ).scalar()
                 or 0
             )
-            order_ts = func.coalesce(IncidentModel.timestamp, ReportArtifactModel.updated_at)
-            page_rows = (
+            page_id_rows = (
                 session.execute(
-                    select(ReportArtifactModel)
+                    select(
+                        ReportArtifactModel.incident_id,
+                        IncidentModel.report_content_version,
+                    )
                     .outerjoin(
                         IncidentModel,
                         IncidentModel.incident_id == ReportArtifactModel.incident_id,
                     )
-                    .where(base_filter)
+                    .group_by(
+                        ReportArtifactModel.incident_id,
+                        IncidentModel.timestamp,
+                        IncidentModel.report_content_version,
+                    )
                     .order_by(order_ts.desc(), ReportArtifactModel.incident_id.desc())
                     .offset(offset)
                     .limit(limit)
                 )
-                .scalars()
                 .all()
             )
-            inc_ids = [str(r.incident_id) for r in page_rows]
+            page_entries = [(str(r[0]), int(r[1]) if r[1] is not None else None) for r in page_id_rows]
+            inc_ids = [p[0] for p in page_entries]
+            json_by_id: dict[str, Any] = {}
             pdf_by_id: dict[str, Any] = {}
             if inc_ids:
-                pdf_rows = (
+                all_rows = (
                     session.execute(
                         select(ReportArtifactModel).where(
-                            ReportArtifactModel.incident_id.in_(inc_ids),
-                            ReportArtifactModel.format == "pdf",
+                            ReportArtifactModel.incident_id.in_(inc_ids)
                         )
                     )
                     .scalars()
                     .all()
                 )
-                pdf_by_id = {str(p.incident_id): p for p in pdf_rows}
-            return list(page_rows), total_db, pdf_by_id
+                for a_row in all_rows:
+                    if str(a_row.format) == "json":
+                        json_by_id[str(a_row.incident_id)] = a_row
+                    elif str(a_row.format) == "pdf":
+                        pdf_by_id[str(a_row.incident_id)] = a_row
+            return page_entries, total_db, json_by_id, pdf_by_id
+
+        def _db_has_incident_artifact(session: Any, inc_id: str) -> bool:
+            return (
+                session.execute(
+                    select(ReportArtifactModel.id)
+                    .where(ReportArtifactModel.incident_id == inc_id)
+                    .limit(1)
+                ).scalar_one_or_none()
+                is not None
+            )
 
         if db_mgr is not None:
             with db_mgr.session_factory() as session:
-                page_rows, total, pdf_by_id = _query_db_reports(session)
+                page_entries, total, json_by_id, pdf_by_id = _query_db_reports(session)
         else:
             with get_session() as session:
-                page_rows, total, pdf_by_id = _query_db_reports(session)
+                page_entries, total, json_by_id, pdf_by_id = _query_db_reports(session)
 
-        for row in page_rows:
-            inc_id = str(row.incident_id)
+        for inc_id, desired_ver in page_entries:
             seen_ids.add(inc_id)
+            row = json_by_id.get(inc_id)
+            pdf_row = pdf_by_id.get(inc_id)
+
+            pdf_fs_ok = False
+            pdf_fs_err: str | None = None
+            if pdf_row is not None and str(pdf_row.status) == "AVAILABLE" and pdf_row.artifact_relpath:
+                pdf_fs_ok, pdf_fs_err = _verify_pdf_file_exists(str(pdf_row.artifact_relpath))
+            pdf_meta = _build_format_meta(
+                pdf_row,
+                desired_ver=desired_ver,
+                fs_verified=pdf_fs_ok,
+                fs_reason=pdf_fs_err,
+            )
+
+            # JSON missing/failed/pending, but PDF is independently available -> keep PDF visible
+            if row is None or str(row.status) != "AVAILABLE" or not row.artifact_relpath:
+                json_meta = _build_format_meta(
+                    row,
+                    desired_ver=desired_ver,
+                    fs_verified=False,
+                    fs_reason=None,
+                )
+                if pdf_meta["availability"] in ("available", "stale"):
+                    loaded.append(
+                        {
+                            "incident_id": inc_id,
+                            "report_content_version": desired_ver,
+                            "artifacts": {"json": json_meta, "pdf": pdf_meta},
+                        }
+                    )
+                else:
+                    skipped += 1
+                    reason = str(
+                        (row.error_code if row is not None else None)
+                        or (row.status if row is not None else "JSON_UNAVAILABLE")
+                    )
+                    unavailable.append({"incident_id": inc_id, "format": "json", "reason": reason})
+                continue
+
             relpath = str(row.artifact_relpath or "")
             expected_sha = str(row.content_sha256 or "").strip().lower()
             if not safe_id_re.fullmatch(inc_id) or not imm_rel_re.fullmatch(relpath):
@@ -933,29 +1068,20 @@ async def get_reports(
                 continue
 
             bytes_used += len(raw)
-            pdf_row = pdf_by_id.get(inc_id)
-            pdf_meta: dict[str, Any] = (
-                {
-                    "status": str(pdf_row.status),
-                    "version": int(pdf_row.current_version or 0),
-                    "sha256": pdf_row.content_sha256,
-                    "error_code": pdf_row.error_code,
-                }
-                if pdf_row is not None
-                else {"status": "UNAVAILABLE", "version": 0, "sha256": None, "error_code": None}
+            json_meta = _build_format_meta(
+                row,
+                desired_ver=desired_ver,
+                fs_verified=True,
+                fs_reason=None,
             )
             parsed_doc["artifacts"] = {
-                "json": {
-                    "status": str(row.status),
-                    "version": int(row.current_version or 0),
-                    "sha256": expected_sha,
-                    "error_code": row.error_code,
-                },
+                "json": json_meta,
                 "pdf": pdf_meta,
             }
             loaded.append(parsed_doc)
 
-        # Explicit opt-in backward compatibility for historical flat filesystem reports only
+        # Explicit opt-in backward compatibility for historical flat filesystem reports only.
+        # Deduplicates against ALL DB report_artifacts rows (not just the current page).
         if include_legacy and root.exists() and len(loaded) < limit:
             remaining_budget = max(0, MAX_REPORT_RESPONSE_BYTES - bytes_used)
             scanned = 0
@@ -967,6 +1093,14 @@ async def get_reports(
                     continue
                 if entry.stem in seen_ids:
                     continue
+                if db_mgr is not None:
+                    with db_mgr.session_factory() as session:
+                        if _db_has_incident_artifact(session, entry.stem):
+                            continue
+                else:
+                    with get_session() as session:
+                        if _db_has_incident_artifact(session, entry.stem):
+                            continue
                 raw, read_err = _read_bounded_contained_file(
                     root, entry.name, min(MAX_REPORT_FILE_BYTES, remaining_budget)
                 )
