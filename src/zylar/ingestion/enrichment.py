@@ -16,17 +16,22 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from agents.mitigation_agent import generate_mitigation_node
-from agents.report_agent import build_report_content_from_incident, save_report_artifacts
+from agents.report_agent import (
+    PERMANENT_REPORT_ERROR_CODES,
+    build_report_content_from_incident,
+    resolve_immutable_artifact_path,
+    save_report_artifacts,
+)
 from agents.state import AgentState
 from agents.threat_agent import extract_threat_intel_node
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
-from zylar.core.llm_resilience import get_llm_circuit_breaker
+from zylar.core.llm_resilience import LLMCapacityExhaustedError, get_llm_circuit_breaker
 from zylar.core.metrics import get_metrics_collector
 from zylar.core.redaction import sanitize_exception_message, sanitize_text
 from zylar.core.settings import Settings, get_settings
-from zylar.persistence.models import IncidentModel
+from zylar.persistence.models import IncidentModel, ReportArtifactModel
 
 logger = logging.getLogger("zylar.ingestion.enrichment")
 
@@ -327,6 +332,146 @@ def regenerate_incident_report(
     )
 
 
+def _artifact_file_exists_for_row(row: ReportArtifactModel, base_dir: Any = None) -> bool:
+    """Checks safely whether an AVAILABLE report_artifacts row points to an existing regular file."""
+    if not row.artifact_relpath or not row.content_sha256:
+        return False
+    try:
+        target, _ = resolve_immutable_artifact_path(
+            incident_id=str(row.incident_id),
+            content_version=int(row.current_version),
+            content_sha256=str(row.content_sha256),
+            extension=str(row.format),
+            base_dir=base_dir,
+        )
+        return target.is_file()
+    except Exception:
+        return False
+
+
+def reconcile_pending_reports(
+    session_factory: sessionmaker[Session],
+    *,
+    max_per_cycle: int = 5,
+    base_dir: Any = None,
+) -> list[dict[str, Any]]:
+    """Bounded report reconciliation running independently of enrichment status (P10-FINAL-02).
+
+    Recovers:
+    - Initial incident committed without report publication.
+    - Enrichment committed without report regeneration (current_version < report_content_version).
+    - Missing files or retryable FAILED/PENDING JSON/PDF publications.
+    Never re-executes LLM enrichment; regenerates strictly from authoritative persisted IncidentModel.
+    Skips permanent rendering errors (e.g. unsupported Unicode glyphs) at the same content_version.
+    """
+    if max_per_cycle <= 0:
+        return []
+
+    collector = get_metrics_collector()
+    scan_limit = max(max_per_cycle * 5, 25)
+    candidates: list[uuid.UUID] = []
+
+    with session_factory() as session:
+        incidents = list(
+            session.execute(
+                select(IncidentModel)
+                .order_by(IncidentModel.updated_at.desc(), IncidentModel.id.desc())
+                .limit(scan_limit)
+            )
+            .scalars()
+            .all()
+        )
+        if not incidents:
+            return []
+
+        inc_ids = [str(i.incident_id) for i in incidents]
+        art_rows = list(
+            session.execute(
+                select(ReportArtifactModel).where(ReportArtifactModel.incident_id.in_(inc_ids))
+            )
+            .scalars()
+            .all()
+        )
+        arts_by_key: dict[tuple[str, str], ReportArtifactModel] = {
+            (str(r.incident_id), str(r.format)): r for r in art_rows
+        }
+
+        for inc in incidents:
+            if len(candidates) >= max_per_cycle:
+                break
+            desired_ver = int(inc.report_content_version or 1)
+            needs_regen = False
+            for fmt in ("json", "pdf"):
+                row = arts_by_key.get((str(inc.incident_id), fmt))
+                if row is None:
+                    needs_regen = True
+                    break
+                cur_ver = int(row.current_version or 0)
+                if cur_ver < desired_ver:
+                    needs_regen = True
+                    break
+                if row.status == "PENDING":
+                    needs_regen = True
+                    break
+                if row.status == "FAILED":
+                    err = str(row.error_code or "")
+                    if err in PERMANENT_REPORT_ERROR_CODES and cur_ver >= desired_ver:
+                        continue
+                    needs_regen = True
+                    break
+                if row.status == "AVAILABLE" and not _artifact_file_exists_for_row(row, base_dir=base_dir):
+                    needs_regen = True
+                    break
+            if needs_regen:
+                candidates.append(inc.id)
+
+    outcomes: list[dict[str, Any]] = []
+    for inc_uuid in candidates:
+        try:
+            with session_factory() as session:
+                inc_row = session.execute(
+                    select(IncidentModel).where(IncidentModel.id == inc_uuid)
+                ).scalar_one_or_none()
+                if inc_row is None:
+                    continue
+                inc_id = str(inc_row.incident_id)
+                report_content = build_report_content_from_incident(inc_row)
+                mitigation_plan = list(inc_row.mitigation_plan or [])
+                content_version = int(inc_row.report_content_version or 1)
+
+            statuses = save_report_artifacts(
+                report_content,
+                mitigation_plan,
+                content_version=content_version,
+                session_factory=session_factory,
+            )
+            outcomes.append(
+                {
+                    "incident_id": inc_id,
+                    "content_version": content_version,
+                    "statuses": statuses,
+                }
+            )
+        except Exception as exc:
+            safe_err = sanitize_exception_message(exc, max_len=256)
+            logger.warning(
+                "Report reconciliation failed for incident_uuid=%s (%s): %s",
+                inc_uuid,
+                type(exc).__name__,
+                safe_err,
+            )
+            collector.record_report_publication("reconcile", "error")
+            outcomes.append(
+                {
+                    "incident_uuid": str(inc_uuid),
+                    "status": "ERROR",
+                    "error": safe_err,
+                }
+            )
+
+    return outcomes
+
+
 def enrich_incident_post_commit(
     session_factory: sessionmaker[Session],
     owner_id: str,
@@ -337,6 +482,7 @@ def enrich_incident_post_commit(
     lease_seconds: int = DEFAULT_ENRICHMENT_LEASE_SECONDS,
     reaper_batch_size: int = DEFAULT_REAPER_BATCH_SIZE,
     regenerate_report: bool = False,
+    cycle_deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """Executes one post-commit advisory enrichment attempt outside all ingestion locks/leases.
 
@@ -421,7 +567,12 @@ def enrich_incident_post_commit(
         return {"status": "CIRCUIT_OPEN", "incident_id": None, "reaped": reaped_count}
 
     # 3. Execute bounded advisory Ollama enrichment outside all DB locks/transactions.
-    deadline = time.monotonic() + float(cfg.ollama_total_deadline_seconds)
+    item_deadline = time.monotonic() + float(cfg.ollama_total_deadline_seconds)
+    deadline = (
+        min(item_deadline, float(cycle_deadline_monotonic))
+        if cycle_deadline_monotonic is not None
+        else item_deadline
+    )
     breaker_recorded = False
     try:
         if time.monotonic() >= deadline:
@@ -559,6 +710,24 @@ def enrich_incident_post_commit(
 
     except BaseException as exc:
         if isinstance(exc, Exception):
+            if isinstance(exc, LLMCapacityExhaustedError):
+                # Local in-flight capacity exhaustion is backpressure, not a server failure.
+                _release_unattempted_claim(
+                    session_factory,
+                    claimed_uuid=claimed_uuid,
+                    owner_id=owner_id,
+                    claim_generation=claim_generation,
+                    prev_status=prev_status,
+                    prev_attempts=prev_attempts,
+                    prev_next_retry_at=prev_next_retry_at,
+                    prev_last_error=prev_last_error,
+                )
+                collector.record_enrichment_attempt("capacity_exhausted")
+                return {
+                    "status": "CAPACITY_EXHAUSTED",
+                    "incident_id": claimed_inc_id,
+                    "reaped": reaped_count,
+                }
             if isinstance(exc, TimeoutError):
                 breaker.record_failure(probe_token)
                 breaker_recorded = True

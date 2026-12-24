@@ -269,6 +269,16 @@ class Settings(BaseSettings):
         return kwargs
 
     @model_validator(mode="after")
+    def validate_llm_lease_and_deadlines(self) -> Settings:
+        """Ensures enrichment lease duration covers at least the per-item LLM deadline."""
+        if self.enrichment_lease_seconds < self.ollama_total_deadline_seconds:
+            raise ValueError(
+                f"enrichment_lease_seconds ({self.enrichment_lease_seconds}) must be >= "
+                f"ollama_total_deadline_seconds ({self.ollama_total_deadline_seconds})."
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
         """Enforces that staging and production deployments do not use placeholder or weak secrets."""
         if self.environment in ("production", "staging"):

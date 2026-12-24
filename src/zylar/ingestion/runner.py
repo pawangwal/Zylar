@@ -27,7 +27,7 @@ from zylar.core.metrics import get_metrics_collector
 from zylar.core.redaction import sanitize_exception_message
 from zylar.core.settings import Settings, get_settings
 from zylar.ingestion.engine import CheckpointedIngestionWorker, IngestionBatchResult
-from zylar.ingestion.enrichment import enrich_incident_post_commit
+from zylar.ingestion.enrichment import enrich_incident_post_commit, reconcile_pending_reports
 from zylar.persistence.database import DatabaseManager
 from zylar.persistence.repositories import WorkerInstanceRepository
 
@@ -310,6 +310,7 @@ class IngestionRunner:
                     max_attempts=int(self._settings.enrichment_max_attempts),
                     lease_seconds=int(self._settings.enrichment_lease_seconds),
                     regenerate_report=True,
+                    cycle_deadline_monotonic=deadline,
                 )
             except Exception as exc:
                 safe_err = sanitize_exception_message(exc, max_len=256)
@@ -324,10 +325,29 @@ class IngestionRunner:
                 break
 
             outcomes.append(outcome)
-            if outcome.get("status") in ("NONE_ELIGIBLE", "CIRCUIT_OPEN"):
+            if outcome.get("status") in ("NONE_ELIGIBLE", "CIRCUIT_OPEN", "CAPACITY_EXHAUSTED"):
                 break
 
         return outcomes
+
+    def run_report_reconciliation_cycle(self, max_per_cycle: int = 5) -> list[dict[str, Any]]:
+        """Runs bounded report publication recovery independently of enrichment status."""
+        if self._session_factory is None or not self.should_continue_polling():
+            return []
+        try:
+            return reconcile_pending_reports(
+                self._session_factory,
+                max_per_cycle=max_per_cycle,
+            )
+        except Exception as exc:
+            safe_err = sanitize_exception_message(exc, max_len=256)
+            logger.warning(
+                "Report reconciliation cycle error for worker '%s' [%s]: %s",
+                self.worker_instance_id,
+                type(exc).__name__,
+                safe_err,
+            )
+            return [{"status": "RUNNER_ERROR", "error": safe_err}]
 
     def run_poll_cycle(self) -> IngestionBatchResult:
         """Executes ingestion first, records telemetry, then runs bounded post-commit enrichment."""
@@ -377,10 +397,12 @@ class IngestionRunner:
                     sanitize_exception_message(exc, max_len=256),
                 )
 
-        # Always drain a bounded slice of pending post-commit enrichments AFTER ingestion
-        # commits and releases its checkpoint lease (even when ingestion returned IDLE).
+        # Always drain a bounded slice of pending post-commit enrichments AND reconcile
+        # missing/outdated report artifacts AFTER ingestion commits and releases its lease.
         if self.should_continue_polling():
             self.run_enrichment_cycle()
+        if self.should_continue_polling():
+            self.run_report_reconciliation_cycle()
 
         return result
 

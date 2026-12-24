@@ -30,6 +30,23 @@ class CircuitBreakerOpenError(RuntimeError):
     """Raised when the local Ollama circuit breaker is open and fast-failing calls."""
 
 
+class LLMCapacityExhaustedError(RuntimeError):
+    """Raised when the bounded in-flight LLM execution capacity is full.
+
+    Because abandoning a waiting Python thread does NOT stop underlying model execution,
+    capacity remains occupied until the underlying thread terminates.
+    """
+
+
+DEFAULT_MAX_IN_FLIGHT_LLM_CALLS = 2
+_llm_inflight_semaphore = threading.BoundedSemaphore(DEFAULT_MAX_IN_FLIGHT_LLM_CALLS)
+
+
+def get_llm_inflight_semaphore() -> threading.BoundedSemaphore:
+    """Returns the process-wide bounded semaphore limiting concurrent LLM execution threads."""
+    return _llm_inflight_semaphore
+
+
 class CircuitBreaker:
     """Thread-safe in-process circuit breaker with probe-token fencing for HALF_OPEN."""
 
@@ -184,15 +201,29 @@ def remaining_deadline_seconds(deadline_monotonic: float | None) -> float | None
     return remaining
 
 
-def run_with_deadline[T](fn: Callable[[], T], deadline_monotonic: float) -> T:
-    """Runs `fn` in a daemon thread and waits at most `deadline_monotonic - now`.
+def run_with_deadline[T](
+    fn: Callable[[], T],
+    deadline_monotonic: float,
+    *,
+    max_in_flight_semaphore: threading.BoundedSemaphore | None = None,
+) -> T:
+    """Runs `fn` in a daemon thread under bounded in-flight capacity and waits until `deadline_monotonic`.
 
     IMPORTANT: Raising `TimeoutError` here unblocks the caller promptly when a slow server
     trickles bytes past per-phase socket timeouts, **but does NOT terminate the underlying
     worker thread or Ollama model generation on the server side**.
+    To prevent unbounded accumulation of abandoned threads, the bounded in-flight semaphore
+    slot is acquired before spawning the thread and released ONLY in the worker thread's
+    `finally` block after underlying execution actually terminates.
     """
     remaining = remaining_deadline_seconds(deadline_monotonic)
     assert remaining is not None
+
+    sem = max_in_flight_semaphore if max_in_flight_semaphore is not None else _llm_inflight_semaphore
+    if not sem.acquire(blocking=False):
+        raise LLMCapacityExhaustedError(
+            "Bounded in-flight LLM call capacity exhausted (previous call(s) still draining)."
+        )
 
     done = threading.Event()
     outcome: dict[str, Any] = {}
@@ -203,10 +234,18 @@ def run_with_deadline[T](fn: Callable[[], T], deadline_monotonic: float) -> T:
         except BaseException as exc:
             outcome["error"] = exc
         finally:
-            done.set()
+            try:
+                sem.release()
+            finally:
+                done.set()
 
-    worker = threading.Thread(target=_target, name="zylar-llm-call", daemon=True)
-    worker.start()
+    try:
+        worker = threading.Thread(target=_target, name="zylar-llm-call", daemon=True)
+        worker.start()
+    except BaseException:
+        sem.release()
+        raise
+
     if not done.wait(timeout=remaining):
         raise TimeoutError(
             "Overall LLM execution deadline exceeded (underlying call may still be draining)."

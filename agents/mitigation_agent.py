@@ -11,6 +11,7 @@ from pydantic import Field, StringConstraints, TypeAdapter
 
 from agents.state import AgentState
 from zylar.core.llm_resilience import (
+    LLMCapacityExhaustedError,
     build_ollama_client,
     get_llm_circuit_breaker,
     remaining_deadline_seconds,
@@ -128,6 +129,12 @@ def generate_mitigation_node(state: AgentState) -> dict[str, Any]:
         if not breaker_managed:
             breaker.record_success(probe_token)
             breaker_recorded = True
+    except LLMCapacityExhaustedError:
+        if breaker_managed:
+            raise
+        llm_status = "fallback_capacity"
+        logger.warning("Local LLM in-flight capacity exhausted; using deterministic fallback.")
+        plan = _deterministic_mitigation_fallback(classification)
     except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
         if not breaker_managed:
             breaker.record_failure(probe_token)

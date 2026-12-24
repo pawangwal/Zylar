@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from agents.state import AgentState
 from zylar.core.llm_resilience import (
+    LLMCapacityExhaustedError,
     build_ollama_client,
     get_llm_circuit_breaker,
     remaining_deadline_seconds,
@@ -168,6 +169,17 @@ def extract_threat_intel_node(state: AgentState) -> dict[str, Any]:
             breaker.record_success(probe_token)
             breaker_recorded = True
         intel: dict[str, Any] = validated.model_dump()
+    except LLMCapacityExhaustedError:
+        if breaker_managed:
+            raise
+        llm_status = "fallback_capacity"
+        logger.warning("Local LLM in-flight capacity exhausted; using deterministic fallback.")
+        intel = {
+            "summary": "Local LLM capacity exhausted; deterministic enrichment fallback active.",
+            "error_type": "LLMCapacityExhaustedError",
+            "attacker_ips": [],
+            "targeted_users": [],
+        }
     except (ollama.ResponseError, ConnectionError, TimeoutError, OSError, httpx.HTTPError) as exc:
         if not breaker_managed:
             breaker.record_failure(probe_token)
