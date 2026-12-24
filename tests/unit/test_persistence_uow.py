@@ -17,21 +17,76 @@ def test_uow_access_outside_context_raises_persistence_error():
         _ = uow.session
 
 
-def test_uow_lifecycle_commit_on_clean_exit():
+def test_uow_lifecycle_rolls_back_on_uncommitted_clean_exit():
     mock_session = MagicMock(spec=Session)
     mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
 
+    executed: list[str] = []
     uow = UnitOfWork(session_factory=mock_factory)
     with uow:
         assert uow.session is mock_session
         assert uow.incidents is not None
         assert uow.offenders is not None
+        assert uow.checkpoints is not None
+        assert uow.users is not None
+        assert uow.workers is not None
+        uow.add_post_commit_action(lambda: executed.append("never"))
 
-    mock_session.commit.assert_called_once()
-    mock_session.rollback.assert_not_called()
+    mock_session.commit.assert_not_called()
+    mock_session.rollback.assert_called_once()
     mock_session.close.assert_called_once()
+    assert executed == []
     assert uow.incidents is None
     assert uow.offenders is None
+    assert uow.checkpoints is None
+    assert uow.users is None
+    assert uow.workers is None
+
+
+def test_uow_guards_reentry_and_repeated_commit_and_handles_commit_failure(caplog):
+    mock_session = MagicMock(spec=Session)
+    mock_factory = MagicMock(spec=sessionmaker, return_value=mock_session)
+
+    uow = UnitOfWork(session_factory=mock_factory)
+    with uow:
+        with pytest.raises(PersistenceError, match="cannot be re-entered"):
+            with uow:
+                pass
+        uow.commit()
+        with pytest.raises(PersistenceError, match="already committed"):
+            uow.commit()
+        with pytest.raises(PersistenceError, match="already committed"):
+            uow.add_post_commit_action(lambda: None)
+
+    # Commit failure rolls back, discards post-commit actions, and re-raises
+    failing_session = MagicMock(spec=Session)
+    failing_session.commit.side_effect = RuntimeError("db commit dropped")
+    failing_factory = MagicMock(spec=sessionmaker, return_value=failing_session)
+    executed: list[str] = []
+    uow2 = UnitOfWork(session_factory=failing_factory)
+    with pytest.raises(RuntimeError, match="db commit dropped"):
+        with uow2:
+            uow2.add_post_commit_action(lambda: executed.append("must_not_run"))
+            uow2.commit()
+    assert executed == []
+    assert failing_session.rollback.call_count >= 1
+    failing_session.close.assert_called_once()
+    assert uow2.users is None
+    assert uow2.workers is None
+
+    # Post-commit action errors are sanitized before logging
+    clean_session = MagicMock(spec=Session)
+    clean_factory = MagicMock(spec=sessionmaker, return_value=clean_session)
+    uow3 = UnitOfWork(session_factory=clean_factory)
+    with caplog.at_level("ERROR"):
+        with uow3:
+            uow3.add_post_commit_action(
+                lambda: (_ for _ in ()).throw(
+                    RuntimeError("boom postgresql://u:TopSecretPw99@db/zylar")
+                )
+            )
+            uow3.commit()
+    assert "TopSecretPw99" not in caplog.text
 
 
 def test_uow_lifecycle_rollback_on_exception():

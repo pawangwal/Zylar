@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session, sessionmaker
 
-from zylar.persistence.database import get_database_manager
+from zylar.persistence.database import get_database_manager, sanitize_error_message
 from zylar.persistence.dtos import IncidentCreate, PersistIncidentResult
 from zylar.persistence.exceptions import PersistenceError
 from zylar.persistence.repositories import (
@@ -23,10 +23,14 @@ logger = logging.getLogger("zylar.persistence.uow")
 class UnitOfWork:
     """Transaction coordinator and session boundary owner for Zylar persistence operations.
 
-    Controls transaction commit, rollback, and guaranteed session cleanup.
-    Ensures that incident creation, constituent event references, risk records,
-    entity-history increments, and audit logs are committed atomically.
-    Executes post-commit actions strictly after successful commit.
+    Enforces **explicit commit ownership**:
+    - Entering starts a new session and binds repository helpers.
+    - Leaving without calling `commit()` **always rolls back** (never silently auto-commits).
+    - Exceptions inside the context trigger rollback and discard post-commit actions.
+    - Commit failures trigger rollback, discard post-commit actions, and re-raise.
+    - Re-entering an already active `UnitOfWork` raises `PersistenceError`.
+    - Exiting clears every repository reference (`incidents`, `offenders`, `checkpoints`,
+      `users`, `workers`) and closes the underlying session.
     """
 
     def __init__(self, session_factory: sessionmaker[Session] | None = None) -> None:
@@ -52,9 +56,17 @@ class UnitOfWork:
 
         If the transaction rolls back or commit raises an error, the callback will not execute.
         """
+        if self._session is None:
+            raise PersistenceError("Cannot register post-commit action: UnitOfWork is not active.")
+        if self._committed:
+            raise PersistenceError(
+                "Cannot register post-commit action: UnitOfWork has already committed."
+            )
         self._post_commit_actions.append(action)
 
     def __enter__(self) -> UnitOfWork:
+        if self._session is not None:
+            raise PersistenceError("UnitOfWork is already active and cannot be re-entered.")
         if self._session_factory is None:
             self._session_factory = get_database_manager().session_factory
         self._session = self._session_factory()
@@ -71,17 +83,37 @@ class UnitOfWork:
         """Commits the active transaction and executes registered post-commit actions."""
         if self._session is None:
             raise PersistenceError("Cannot commit: UnitOfWork is not active.")
-        self._session.commit()
+        if self._committed:
+            raise PersistenceError("Cannot commit: UnitOfWork has already committed.")
+
+        try:
+            self._session.commit()
+        except Exception:
+            self._post_commit_actions.clear()
+            try:
+                self._session.rollback()
+            except Exception as rb_exc:
+                logger.warning(
+                    "Rollback after failed commit raised %s: %s",
+                    type(rb_exc).__name__,
+                    sanitize_error_message(rb_exc),
+                )
+            raise
+
         self._committed = True
 
-        # Execute post-commit actions only after successful database commit
+        # Execute post-commit actions strictly after successful database commit
         actions = list(self._post_commit_actions)
         self._post_commit_actions.clear()
         for action in actions:
             try:
                 action()
             except Exception as exc:
-                logger.error("Error executing post-commit action: %s", exc)
+                logger.error(
+                    "Error executing post-commit action (%s): %s",
+                    type(exc).__name__,
+                    sanitize_error_message(exc),
+                )
 
     def rollback(self) -> None:
         """Rolls back the active transaction and discards any queued post-commit actions."""
@@ -95,8 +127,9 @@ class UnitOfWork:
         source_ips: list[str] | None = None,
         user_identifiers: list[str] | None = None,
     ) -> PersistIncidentResult:
-        """Atomically persists an incident and updates offender histories in a single transaction.
+        """Atomically persists an incident and updates offender histories in the active transaction.
 
+        Caller MUST call `uow.commit()` explicitly to persist changes.
         If the incident already exists with matching payload (idempotency replay):
           - Returns existing incident with created=False
           - Offender recurrence counts are NOT incremented
@@ -146,13 +179,26 @@ class UnitOfWork:
     ) -> None:
         if self._session is not None:
             try:
-                if exc_type is not None:
-                    self.rollback()
-                elif not self._committed:
-                    self.commit()
+                if not self._committed:
+                    try:
+                        self.rollback()
+                    except Exception as rb_exc:
+                        logger.warning(
+                            "Rollback on UnitOfWork exit raised %s: %s",
+                            type(rb_exc).__name__,
+                            sanitize_error_message(rb_exc),
+                        )
+                        if exc_type is None:
+                            raise
             finally:
-                self._session.close()
-                self._session = None
-                self.incidents = None
-                self.offenders = None
-                self.checkpoints = None
+                self._post_commit_actions.clear()
+                try:
+                    self._session.close()
+                finally:
+                    self._session = None
+                    self._committed = False
+                    self.incidents = None
+                    self.offenders = None
+                    self.checkpoints = None
+                    self.users = None
+                    self.workers = None

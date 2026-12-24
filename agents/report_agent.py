@@ -407,13 +407,14 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             "contributing_users": state.get("contributing_users"),
         }
 
-    # Immediate persistence path
+    # Immediate persistence path (explicit commit required by UnitOfWork contract)
     with UnitOfWork() as uow:
         result = uow.persist_incident_lifecycle(
             incident_dto,
             source_ips=state.get("contributing_ips"),
             user_identifiers=state.get("contributing_users"),
         )
+        uow.commit()
 
     authoritative_id = result.incident.incident_id
     if not result.created:
