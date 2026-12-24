@@ -48,3 +48,7 @@ class AgentState(TypedDict, total=False):
     defer_persistence: bool
     defer_enrichment: bool
     incident_dto: Any
+    session_factory: Any
+    _llm_breaker_managed: bool
+    _llm_deadline_monotonic: float
+    _llm_status: str

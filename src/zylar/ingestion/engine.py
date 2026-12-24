@@ -20,19 +20,25 @@ from typing import Any, cast
 
 from agents.anomaly_agent import detect_anomalies_node
 from agents.log_analyzer import analyze_logs_node
-from agents.report_agent import parse_event_timestamp, save_report_artifacts
+from agents.report_agent import (
+    build_report_content_from_incident,
+    parse_event_timestamp,
+    save_report_artifacts,
+)
 from agents.state import AgentState
 from elasticsearch import Elasticsearch
 from elasticsearch.exceptions import ConnectionError as ESConnectionError
 from elasticsearch.exceptions import ConnectionTimeout, TransportError
 from orchestrator.workflow_graph import build_workflow
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from zylar.core.metrics import get_metrics_collector
+from zylar.core.redaction import sanitize_exception_message
 from zylar.core.security import _sanitize_string
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.dtos import IncidentCreate
-from zylar.persistence.exceptions import StaleLeaseError
+from zylar.persistence.exceptions import FencedLeaseError, StaleLeaseError
 from zylar.persistence.repositories import derive_dlq_source_doc_id
 from zylar.persistence.unit_of_work import UnitOfWork
 
@@ -137,6 +143,7 @@ class IngestionBatchResult:
     checkpoint_id: str | None = None
     error: str | None = None
     retry_count: int = 0
+    artifact_status: dict[str, str] | None = None
 
 
 class CheckpointedIngestionWorker:
@@ -297,10 +304,18 @@ class CheckpointedIngestionWorker:
             collector = get_metrics_collector()
             collector.record_events_received(len(hits))
         except (ESConnectionError, ConnectionTimeout, TransportError, OSError) as exc:
-            logger.error("Transient error fetching events from Elasticsearch: %s", exc)
+            logger.error(
+                "Transient error fetching events from Elasticsearch [%s]: %s",
+                type(exc).__name__,
+                sanitize_exception_message(exc),
+            )
             return self._handle_failure(exc, lease_generation=lease_generation, is_transient=True)
         except Exception as exc:
-            logger.error("Fatal or unclassified error connecting to Elasticsearch: %s", exc)
+            logger.error(
+                "Fatal or unclassified error connecting to Elasticsearch [%s]: %s",
+                type(exc).__name__,
+                sanitize_exception_message(exc),
+            )
             return self._handle_failure(exc, lease_generation=lease_generation, is_transient=False)
 
         if not hits:
@@ -563,11 +578,9 @@ class CheckpointedIngestionWorker:
                         self.stream_id, self.worker_id, lease_generation
                     )
                     if not released:
-                        logger.warning(
-                            "Worker '%s' (gen=%d) could not release lease for stream '%s' after quarantine commit.",
-                            self.worker_id,
-                            lease_generation,
-                            self.stream_id,
+                        raise FencedLeaseError(
+                            f"Worker '{self.worker_id}' (gen={lease_generation}) could not release "
+                            f"lease for stream '{self.stream_id}' prior to quarantine commit."
                         )
                     uow.commit()
             except StaleLeaseError as exc:
@@ -614,6 +627,11 @@ class CheckpointedIngestionWorker:
             )
 
         # 7. Process valid events through anomaly detection and workflow (with defer_persistence=True)
+        persisted_incident_result: Any = None
+        expected_batch_seq: int | None = None
+        active_sf: Any = self._session_factory
+        commit_succeeded = False
+        commit_attempted = False
         try:
             # Pre-screen for anomalies before invoking LLM workflow
             analyzed_state: AgentState = cast(
@@ -692,8 +710,8 @@ class CheckpointedIngestionWorker:
             # Canonical lock ordering: verify & lock checkpoint row FIRST, then persist incident
             # lifecycle, dead-letter events, advance checkpoint, and release lease.
             # If ANY operation fails or StaleLeaseError fires, the entire transaction rolls back.
-            persisted_incident_result: Any = None
             with UnitOfWork(self._session_factory) as uow:
+                active_sf = uow.session_factory
                 assert uow.checkpoints is not None
                 _, _, remaining_budget = uow.checkpoints.verify_write_lease(
                     stream_id=self.stream_id,
@@ -716,7 +734,7 @@ class CheckpointedIngestionWorker:
                     uow.checkpoints.quarantine_events(self.stream_id, dead_letters)
 
                 uow.checkpoints.tighten_statement_timeout(deadline - time.monotonic())
-                uow.checkpoints.advance_checkpoint(
+                advanced_cp = uow.checkpoints.advance_checkpoint(
                     stream_id=self.stream_id,
                     new_timestamp=latest_event_ts,
                     last_id=latest_event_id,
@@ -725,15 +743,14 @@ class CheckpointedIngestionWorker:
                     lease_generation=lease_generation,
                     lease_seconds=self.lease_duration_seconds,
                 )
+                expected_batch_seq = int(advanced_cp.batch_sequence)
                 released = uow.checkpoints.release_lease(
                     self.stream_id, self.worker_id, lease_generation
                 )
                 if not released:
-                    logger.warning(
-                        "Worker '%s' (gen=%d) could not release lease for stream '%s' after commit staging.",
-                        self.worker_id,
-                        lease_generation,
-                        self.stream_id,
+                    raise FencedLeaseError(
+                        f"Worker '{self.worker_id}' (gen={lease_generation}) could not release "
+                        f"lease for stream '{self.stream_id}' prior to commit."
                     )
 
                 # Register transaction-bound metrics to execute strictly post-commit
@@ -750,35 +767,9 @@ class CheckpointedIngestionWorker:
                         lambda: collector.record_events_quarantined(dl_len)
                     )
 
+                commit_attempted = True
                 uow.commit()
-
-            # 9. Save file artifacts strictly using the authoritative persisted incident_id
-            if incident_dto is not None:
-                report_content = dict(workflow_result.get("report_content", {}) or {})
-                persisted_inc = getattr(persisted_incident_result, "incident", None)
-                if persisted_inc is not None and isinstance(
-                    getattr(persisted_inc, "incident_id", None), str
-                ):
-                    report_content["incident_id"] = persisted_inc.incident_id
-                    if getattr(persisted_inc, "attack_classification", None):
-                        report_content["attack_classification"] = (
-                            persisted_inc.attack_classification
-                        )
-                    if getattr(persisted_inc, "risk_score", None) is not None:
-                        report_content["risk_score"] = persisted_inc.risk_score
-                    if getattr(persisted_inc, "risk_category", None):
-                        report_content["risk_category"] = persisted_inc.risk_category
-                save_report_artifacts(report_content, incident_dto.mitigation_plan)
-
-            return IngestionBatchResult(
-                stream_id=self.stream_id,
-                status="SUCCESS",
-                events_read=len(hits),
-                events_processed=len(valid_records),
-                dead_letters_count=len(dead_letters),
-                checkpoint_timestamp=latest_event_ts,
-                checkpoint_id=latest_event_id,
-            )
+                commit_succeeded = True
 
         except StaleLeaseError as exc:
             logger.warning(
@@ -786,7 +777,7 @@ class CheckpointedIngestionWorker:
                 self.worker_id,
                 lease_generation,
                 self.stream_id,
-                _sanitize_string(str(exc)),
+                sanitize_exception_message(exc),
             )
             return IngestionBatchResult(
                 stream_id=self.stream_id,
@@ -797,13 +788,132 @@ class CheckpointedIngestionWorker:
                 checkpoint_id=watermark_id,
             )
         except Exception as exc:
-            logger.error(
-                "Error processing batch for stream '%s'; watermark will NOT advance (%s): %s",
+            if commit_attempted and not commit_succeeded and isinstance(
+                exc, (OperationalError, InterfaceError, TimeoutError, OSError)
+            ):
+                reconciled = self._reconcile_uncertain_commit(
+                    expected_batch_sequence=expected_batch_seq,
+                    expected_watermark_ts=latest_event_ts,
+                    expected_watermark_id=latest_event_id,
+                )
+                if reconciled is True:
+                    commit_succeeded = True
+                    logger.warning(
+                        "Uncertain commit acknowledgment for stream '%s' reconciled as COMMITTED.",
+                        self.stream_id,
+                    )
+                elif reconciled is None:
+                    safe_err = sanitize_exception_message(exc)
+                    logger.error(
+                        "Commit acknowledgment for stream '%s' is UNCERTAIN [%s]: %s",
+                        self.stream_id,
+                        type(exc).__name__,
+                        safe_err,
+                    )
+                    return IngestionBatchResult(
+                        stream_id=self.stream_id,
+                        status="COMMIT_UNCERTAIN",
+                        events_read=len(hits),
+                        events_processed=0,
+                        error=safe_err,
+                        checkpoint_timestamp=watermark_ts,
+                        checkpoint_id=watermark_id,
+                    )
+
+            if not commit_succeeded:
+                logger.error(
+                    "Error processing batch for stream '%s'; watermark will NOT advance (%s): %s",
+                    self.stream_id,
+                    type(exc).__name__,
+                    sanitize_exception_message(exc),
+                )
+                return self._handle_failure(
+                    exc, lease_generation=lease_generation, is_transient=True
+                )
+
+        # 9. POST-COMMIT ONLY: artifact publication failures NEVER affect ingestion outcome
+        #    or record checkpoint failure (P10-EXIT-03 & P10-EXIT-12).
+        artifact_statuses: dict[str, str] | None = None
+        if incident_dto is not None:
+            try:
+                persisted_inc = getattr(persisted_incident_result, "incident", None)
+                if persisted_inc is not None and isinstance(
+                    getattr(persisted_inc, "incident_id", None), str
+                ):
+                    report_content = build_report_content_from_incident(persisted_inc)
+                    mitigation_plan = list(persisted_inc.mitigation_plan or [])
+                    content_version = int(getattr(persisted_inc, "report_content_version", 1) or 1)
+                else:
+                    report_content = dict(workflow_result.get("report_content", {}) or {})
+                    mitigation_plan = list(incident_dto.mitigation_plan or [])
+                    content_version = 1
+
+                artifact_statuses = save_report_artifacts(
+                    report_content,
+                    mitigation_plan,
+                    content_version=content_version,
+                    session_factory=active_sf,
+                )
+            except Exception as exc:
+                logger.error(
+                    "Post-commit report artifact publication failed for stream '%s' "
+                    "(ingestion commit already succeeded) [%s]: %s",
+                    self.stream_id,
+                    type(exc).__name__,
+                    sanitize_exception_message(exc),
+                )
+                artifact_statuses = {"json": "FAILED", "pdf": "FAILED"}
+
+        return IngestionBatchResult(
+            stream_id=self.stream_id,
+            status="SUCCESS",
+            events_read=len(hits),
+            events_processed=len(valid_records),
+            dead_letters_count=len(dead_letters),
+            checkpoint_timestamp=latest_event_ts,
+            checkpoint_id=latest_event_id,
+            artifact_status=artifact_statuses,
+        )
+
+    def _reconcile_uncertain_commit(
+        self,
+        *,
+        expected_batch_sequence: int | None,
+        expected_watermark_ts: datetime,
+        expected_watermark_id: str | None,
+    ) -> bool | None:
+        """Queries authoritative DB state after an uncertain commit acknowledgment.
+
+        Returns True if confirmed committed, False if confirmed not committed, None if unknown.
+        """
+        try:
+            with UnitOfWork(self._session_factory) as uow:
+                assert uow.checkpoints is not None
+                cp = uow.checkpoints.get(self.stream_id)
+                if cp is None:
+                    return False
+                if expected_batch_sequence is not None and int(cp.batch_sequence) >= expected_batch_sequence:
+                    return True
+                cp_ts = normalize_cursor_timestamp(cp.last_processed_timestamp)
+                exp_ts = normalize_cursor_timestamp(expected_watermark_ts)
+                if cp_ts > exp_ts:
+                    return True
+                if (
+                    cp_ts == exp_ts
+                    and expected_watermark_id is not None
+                    and cp.last_processed_id is not None
+                    and cp.last_processed_id >= expected_watermark_id
+                ):
+                    return True
+                return False
+        except Exception as exc:
+            logger.warning(
+                "Authoritative commit reconciliation query failed for stream '%s' [%s]: %s",
                 self.stream_id,
                 type(exc).__name__,
-                _sanitize_string(str(exc)),
+                sanitize_exception_message(exc),
             )
-            return self._handle_failure(exc, lease_generation=lease_generation, is_transient=True)
+            return None
 
     def _handle_failure(
         self,
@@ -875,13 +985,18 @@ class CheckpointedIngestionWorker:
                 )
             return res
         except Exception as exc:
+            safe_err = sanitize_exception_message(exc)
             self._last_failed_cycle = datetime.now(UTC)
-            self._last_error = str(exc)
-            logger.error("Unhandled exception in ingestion worker cycle: %s", exc)
+            self._last_error = safe_err
+            logger.error(
+                "Unhandled exception in ingestion worker cycle [%s]: %s",
+                type(exc).__name__,
+                safe_err,
+            )
             return IngestionBatchResult(
                 stream_id=self.stream_id,
                 status="PERMANENT_FAILURE",
                 events_read=0,
                 events_processed=0,
-                error=str(exc),
+                error=safe_err,
             )

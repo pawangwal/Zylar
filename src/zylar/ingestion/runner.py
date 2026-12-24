@@ -2,8 +2,8 @@
 
 Implements standalone worker process execution (`python -m zylar.ingestion.runner`),
 decoupled heartbeat persistence to PostgreSQL (`worker_instances`), optimistic lease
-fencing, graceful signal draining on SIGINT/SIGTERM, and a process-local Prometheus
-metrics HTTP server.
+fencing, bounded post-commit advisory LLM enrichment scheduling (P10-EXIT-01),
+graceful signal draining on SIGINT/SIGTERM, and a process-local Prometheus metrics server.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import logging
 import signal
 import socket
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
@@ -23,8 +24,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from zylar.core.logging import configure_logging
 from zylar.core.metrics import get_metrics_collector
+from zylar.core.redaction import sanitize_exception_message
 from zylar.core.settings import Settings, get_settings
 from zylar.ingestion.engine import CheckpointedIngestionWorker, IngestionBatchResult
+from zylar.ingestion.enrichment import enrich_incident_post_commit
 from zylar.persistence.database import DatabaseManager
 from zylar.persistence.repositories import WorkerInstanceRepository
 
@@ -60,7 +63,7 @@ class _MetricsHandler(BaseHTTPRequestHandler):
 
 
 class IngestionRunner:
-    """Standalone worker runner orchestrating ingestion batches, heartbeats, and lifecycle."""
+    """Standalone worker runner orchestrating ingestion batches, enrichment, heartbeats, and lifecycle."""
 
     def __init__(
         self,
@@ -73,6 +76,9 @@ class IngestionRunner:
         poll_interval_seconds: float = 10.0,
         heartbeat_interval_seconds: float = 10.0,
         metrics_port: int | None = None,
+        enrichment_enabled: bool | None = None,
+        enrichment_max_per_cycle: int | None = None,
+        enrichment_cycle_budget_seconds: float | None = None,
     ) -> None:
         self.worker_instance_id: str = str(uuid.uuid4())
         self._settings = settings or get_settings()
@@ -81,6 +87,21 @@ class IngestionRunner:
         self._poll_interval = poll_interval_seconds
         self._heartbeat_interval = heartbeat_interval_seconds
         self._metrics_port = metrics_port or self._settings.worker_metrics_port
+        self._enrichment_enabled = (
+            self._settings.enrichment_enabled
+            if enrichment_enabled is None
+            else bool(enrichment_enabled)
+        )
+        self._enrichment_max_per_cycle = (
+            int(self._settings.enrichment_max_per_cycle)
+            if enrichment_max_per_cycle is None
+            else max(0, int(enrichment_max_per_cycle))
+        )
+        self._enrichment_cycle_budget_seconds = (
+            float(self._settings.enrichment_cycle_budget_seconds)
+            if enrichment_cycle_budget_seconds is None
+            else max(0.0, float(enrichment_cycle_budget_seconds))
+        )
 
         self._database_manager = database_manager
         self._session_factory = session_factory
@@ -138,10 +159,11 @@ class IngestionRunner:
                     )
         except Exception as exc:
             logger.warning(
-                "Heartbeat emission failed for worker '%s' (%s): %s",
+                "Heartbeat emission failed for worker '%s' (%s) [%s]: %s",
                 self.worker_name,
                 self.worker_instance_id,
-                exc,
+                type(exc).__name__,
+                sanitize_exception_message(exc, max_len=256),
             )
 
     def _heartbeat_loop(self) -> None:
@@ -208,9 +230,10 @@ class IngestionRunner:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Failed to start worker metrics server on port %d: %s",
+                        "Failed to start worker metrics server on port %d [%s]: %s",
                         self._metrics_port,
-                        exc,
+                        type(exc).__name__,
+                        sanitize_exception_message(exc, max_len=256),
                     )
 
     def stop_metrics_server(self, timeout: float = 5.0) -> None:
@@ -228,7 +251,11 @@ class IngestionRunner:
                 server.shutdown()
                 server.server_close()
             except Exception as exc:
-                logger.warning("Error shutting down worker metrics server: %s", exc)
+                logger.warning(
+                    "Error shutting down worker metrics server [%s]: %s",
+                    type(exc).__name__,
+                    sanitize_exception_message(exc, max_len=256),
+                )
 
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
@@ -251,8 +278,59 @@ class IngestionRunner:
             )
         return self._ingestion_worker
 
+    def run_enrichment_cycle(self) -> list[dict[str, Any]]:
+        """Processes a bounded batch of pending post-commit enrichments outside ingestion leases.
+
+        Runs after ingestion completes (including when ingestion is IDLE) so pending work
+        recovers after restarts without starving ingestion or blocking graceful shutdown.
+        """
+        if (
+            not self._enrichment_enabled
+            or self._enrichment_max_per_cycle <= 0
+            or self._enrichment_cycle_budget_seconds <= 0.0
+            or self._session_factory is None
+            or not self.should_continue_polling()
+        ):
+            return []
+
+        owner_id = f"{self.worker_name}:{self.worker_instance_id[:8]}"
+        deadline = time.monotonic() + self._enrichment_cycle_budget_seconds
+        outcomes: list[dict[str, Any]] = []
+
+        for _ in range(self._enrichment_max_per_cycle):
+            if not self.should_continue_polling():
+                break
+            if time.monotonic() >= deadline:
+                break
+            try:
+                outcome = enrich_incident_post_commit(
+                    self._session_factory,
+                    owner_id=owner_id,
+                    settings=self._settings,
+                    max_attempts=int(self._settings.enrichment_max_attempts),
+                    lease_seconds=int(self._settings.enrichment_lease_seconds),
+                    regenerate_report=True,
+                )
+            except Exception as exc:
+                safe_err = sanitize_exception_message(exc, max_len=256)
+                logger.warning(
+                    "Post-commit enrichment cycle error for worker '%s' [%s]: %s",
+                    self.worker_instance_id,
+                    type(exc).__name__,
+                    safe_err,
+                )
+                get_metrics_collector().record_enrichment_attempt("runner_error")
+                outcomes.append({"status": "RUNNER_ERROR", "error": safe_err})
+                break
+
+            outcomes.append(outcome)
+            if outcome.get("status") in ("NONE_ELIGIBLE", "CIRCUIT_OPEN"):
+                break
+
+        return outcomes
+
     def run_poll_cycle(self) -> IngestionBatchResult:
-        """Executes a single batch poll cycle and records results in WorkerInstanceRepository."""
+        """Executes ingestion first, records telemetry, then runs bounded post-commit enrichment."""
         if self._is_draining:
             return IngestionBatchResult(
                 stream_id="elasticsearch-soc-events",
@@ -285,6 +363,7 @@ class IngestionRunner:
                             "TRANSIENT_FAILURE",
                             "PERMANENT_FAILURE",
                             "LEASE_LOST",
+                            "COMMIT_UNCERTAIN",
                         ):
                             repo.record_cycle_failure(
                                 worker_instance_id=self.worker_instance_id,
@@ -292,10 +371,16 @@ class IngestionRunner:
                             )
             except Exception as exc:
                 logger.warning(
-                    "Failed to record cycle telemetry for worker '%s': %s",
+                    "Failed to record cycle telemetry for worker '%s' [%s]: %s",
                     self.worker_instance_id,
-                    exc,
+                    type(exc).__name__,
+                    sanitize_exception_message(exc, max_len=256),
                 )
+
+        # Always drain a bounded slice of pending post-commit enrichments AFTER ingestion
+        # commits and releases its checkpoint lease (even when ingestion returned IDLE).
+        if self.should_continue_polling():
+            self.run_enrichment_cycle()
 
         return result
 
@@ -334,8 +419,9 @@ class IngestionRunner:
                 )
             except Exception as exc:
                 logger.warning(
-                    "Failed to update worker shutdown status in database: %s",
-                    exc,
+                    "Failed to update worker shutdown status in database [%s]: %s",
+                    type(exc).__name__,
+                    sanitize_exception_message(exc, max_len=256),
                 )
 
         if self._database_manager is not None:
@@ -343,14 +429,22 @@ class IngestionRunner:
                 self._database_manager.dispose()
                 logger.info("Worker database connection pool disposed.")
             except Exception as exc:
-                logger.warning("Error disposing worker database manager: %s", exc)
+                logger.warning(
+                    "Error disposing worker database manager [%s]: %s",
+                    type(exc).__name__,
+                    sanitize_exception_message(exc, max_len=256),
+                )
 
         if self._es_client is not None:
             try:
                 self._es_client.close()
                 logger.info("Worker Elasticsearch client closed.")
             except Exception as exc:
-                logger.warning("Error closing worker Elasticsearch client: %s", exc)
+                logger.warning(
+                    "Error closing worker Elasticsearch client [%s]: %s",
+                    type(exc).__name__,
+                    sanitize_exception_message(exc, max_len=256),
+                )
 
     def run(self) -> None:
         """Runs the continuous ingestion polling loop until drained or interrupted."""

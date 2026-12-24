@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from zylar.analysis.correlation_service import CorrelationGraphResult, build_correlation_graph
 from zylar.core.logging import configure_logging
 from zylar.core.metrics import get_metrics_collector
+from zylar.core.redaction import sanitize_exception_message
 from zylar.core.security import (
     Role,
     UserPrincipal,
@@ -113,14 +114,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             scheduler.shutdown(wait=False)
             logger.info("Autonomous background scheduler shut down cleanly.")
         except Exception as exc:
-            logger.warning("Error during scheduler shutdown: %s", exc)
+            logger.warning(
+                "Error during scheduler shutdown [%s]: %s",
+                type(exc).__name__,
+                sanitize_exception_message(exc, max_len=256),
+            )
 
     if getattr(app.state, "es_client", None) is not None:
         try:
             app.state.es_client.close()
             logger.info("Shared Elasticsearch client closed.")
         except Exception as exc:
-            logger.warning("Error during Elasticsearch client closure: %s", exc)
+            logger.warning(
+                "Error during Elasticsearch client closure [%s]: %s",
+                type(exc).__name__,
+                sanitize_exception_message(exc, max_len=256),
+            )
         finally:
             app.state.es_client = None
 
@@ -128,7 +137,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         db_manager.dispose()
         logger.info("Shared PostgreSQL DatabaseManager connection pool disposed.")
     except Exception as exc:
-        logger.warning("Error during database manager disposal: %s", exc)
+        logger.warning(
+            "Error during database manager disposal [%s]: %s",
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
 
 
 app = FastAPI(
@@ -538,14 +551,24 @@ async def get_threat_graph(
         }
     except (ESConnectionError, ConnectionTimeout, TransportError, OSError) as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
-        logger.exception("Upstream search backend error building threat graph [%s]: %s", corr_id, type(exc).__name__)
+        logger.error(
+            "Upstream search backend error building threat graph [%s] (%s): %s",
+            corr_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to retrieve log telemetry from search backend for threat correlation graph.",
         ) from exc
     except Exception as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
-        logger.exception("Failed to build threat graph [%s]: %s", corr_id, type(exc).__name__)
+        logger.error(
+            "Failed to build threat graph [%s] (%s): %s",
+            corr_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Internal error while computing threat correlation graph.",
@@ -571,10 +594,14 @@ async def run_workflow(
         )
 
     t0 = datetime.now(UTC)
+    db_mgr: DatabaseManager | None = getattr(request.app.state, "db_manager", None)
+    workflow_state: dict[str, Any] = {"raw_logs": raw_logs}
+    if db_mgr is not None:
+        workflow_state["session_factory"] = db_mgr.session_factory
     try:
         graph = build_workflow()
         # Execute synchronous LangGraph workflow on bounded worker pool
-        final_state = await anyio.to_thread.run_sync(graph.invoke, {"raw_logs": raw_logs})
+        final_state = await anyio.to_thread.run_sync(graph.invoke, workflow_state)
         duration_sec = (datetime.now(UTC) - t0).total_seconds()
         collector.record_workflow_execution("success", duration_sec)
         collector.record_workflow_events_completed(len(raw_logs))
@@ -611,7 +638,12 @@ async def run_workflow(
         duration_sec = (datetime.now(UTC) - t0).total_seconds()
         collector.record_workflow_execution("failed", duration_sec)
         corr_id = getattr(request.state, "correlation_id", "unknown")
-        logger.exception("Workflow execution error [%s]: %s", corr_id, type(exc).__name__)
+        logger.error(
+            "Workflow execution error [%s] (%s): %s",
+            corr_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Workflow execution failed due to an internal processing error.",
@@ -645,7 +677,12 @@ async def get_recent_logs(
             return {"logs": []}
     except Exception as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
-        logger.exception("Failed to query recent logs [%s]: %s", corr_id, type(exc).__name__)
+        logger.error(
+            "Failed to query recent logs [%s] (%s): %s",
+            corr_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to retrieve recent logs from search backend.",
@@ -653,7 +690,97 @@ async def get_recent_logs(
 
 
 MAX_REPORT_FILE_BYTES = 1 * 1024 * 1024  # 1 MiB per JSON report
-MAX_REPORT_SCAN_ENTRIES = 1000
+MAX_REPORT_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB aggregate response payload cap
+MAX_REPORT_SCAN_ENTRIES = 200  # Used solely when explicit include_legacy=True
+
+
+def _read_bounded_contained_file(root: Any, relpath: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+    """Reads a strictly contained, non-symlink regular file under `root` up to `max_bytes`.
+
+    Uses `dir_fd` + `O_NOFOLLOW` on POSIX to eliminate TOCTOU symlink swaps.
+    Returns `(bytes_or_none, error_reason_or_none)`.
+    """
+    import stat as _stat
+    from pathlib import Path
+
+    reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    parts = Path(relpath).parts
+    if not parts or Path(relpath).is_absolute() or any(p in ("", ".", "..") for p in parts):
+        return None, "PATH_REJECTED"
+
+    def _is_link(st: os.stat_result) -> bool:
+        return _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+    try:
+        root_path = Path(root)
+        if not root_path.exists() or _is_link(os.lstat(root_path)):
+            return None, "PATH_REJECTED"
+        resolved_root = root_path.resolve(strict=True)
+    except FileNotFoundError:
+        return None, "FILE_MISSING"
+    except OSError:
+        return None, "PATH_REJECTED"
+
+    if os.name == "posix":
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fds_to_close: list[int] = []
+        try:
+            cur_fd = os.open(str(resolved_root), dir_flags)
+            fds_to_close.append(cur_fd)
+            for comp in parts[:-1]:
+                next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+                fds_to_close.append(next_fd)
+                cur_fd = next_fd
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+            try:
+                fst = os.fstat(file_fd)
+                if not _stat.S_ISREG(fst.st_mode):
+                    return None, "PATH_REJECTED"
+                if fst.st_size > max_bytes:
+                    return None, "SIZE_EXCEEDED"
+                with os.fdopen(file_fd, "rb") as fh:
+                    raw = fh.read(max_bytes + 1)
+                file_fd = -1
+                if len(raw) > max_bytes:
+                    return None, "SIZE_EXCEEDED"
+                return raw, None
+            finally:
+                if file_fd >= 0:
+                    os.close(file_fd)
+        except FileNotFoundError:
+            return None, "FILE_MISSING"
+        except OSError:
+            return None, "PATH_REJECTED"
+        finally:
+            for fd in reversed(fds_to_close):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # Windows path: check every path component with lstat for reparse/symlink points
+    try:
+        cur = resolved_root
+        for comp in parts:
+            cur = cur / comp
+            st = os.lstat(cur)
+            if _is_link(st):
+                return None, "PATH_REJECTED"
+        if not _stat.S_ISREG(st.st_mode):
+            return None, "PATH_REJECTED"
+        if st.st_size > max_bytes:
+            return None, "SIZE_EXCEEDED"
+        cur.resolve(strict=True).relative_to(resolved_root)
+        with open(cur, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None, "SIZE_EXCEEDED"
+        return raw, None
+    except FileNotFoundError:
+        return None, "FILE_MISSING"
+    except (OSError, ValueError):
+        return None, "PATH_REJECTED"
 
 
 @app.get("/api/reports")
@@ -662,113 +789,222 @@ async def get_reports(
     current_user: Annotated[UserPrincipal, Depends(get_current_user)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0, le=10000)] = 0,
+    include_legacy: Annotated[bool, Query()] = False,
 ) -> dict[str, Any]:
-    """Fetches bounded, paginated incident reports for authenticated users."""
+    """Fetches authoritative, DB-paginated incident reports from committed `report_artifacts` pointers.
 
-    def read_reports() -> tuple[list[dict[str, Any]], int, int]:
-        import re as _re
+    - Never scans the filesystem or exposes uncommitted/orphaned/rejected artifacts by default.
+    - Verifies full 64-char SHA-256 content digests before returning report JSON.
+    - Enforces per-file (`1 MiB`) and aggregate response (`8 MiB`) byte caps.
+    - Historical root-level flat JSON reports require explicit `include_legacy=true`.
+    """
+    import hashlib as _hashlib
+    from pathlib import Path
+
+    from sqlalchemy import func, select
+
+    from zylar.persistence.models import IncidentModel, ReportArtifactModel
+
+    db_mgr: DatabaseManager | None = getattr(request.app.state, "db_manager", None)
+
+    def read_reports() -> tuple[list[dict[str, Any]], int, int, list[dict[str, Any]]]:
         import stat as _stat
-        from pathlib import Path
 
+        root = Path(_get_reports_dir())
         reparse = getattr(_stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        version_re = _re.compile(r"^v(\d+)\.[0-9a-f]{12}\.json$")
-
-        def _is_link_or_reparse(path: Path) -> bool:
-            st = os.lstat(path)
-            return _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse)
+        try:
+            root_st = os.lstat(root)
+            if _stat.S_ISLNK(root_st.st_mode) or bool(getattr(root_st, "st_file_attributes", 0) & reparse):
+                raise ValueError("Refusing to access symlink/reparse REPORTS_DIR root.")
+        except FileNotFoundError:
+            pass
+        safe_id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+        imm_rel_re = re.compile(
+            r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}/v([1-9][0-9]*)\.[0-9a-f]{12}(?:[0-9a-f]{52})?\.json$"
+        )
 
         loaded: list[dict[str, Any]] = []
+        unavailable: list[dict[str, Any]] = []
         skipped = 0
-        root = Path(_get_reports_dir()).resolve()
-        if not root.exists():
-            return [], 0, 0
+        bytes_used = 0
+        seen_ids: set[str] = set()
 
-        candidates: list[Path] = []
-        for entry in sorted(root.iterdir())[:MAX_REPORT_SCAN_ENTRIES]:
-            try:
-                if _is_link_or_reparse(entry):
-                    skipped += 1
-                    continue
-            except OSError:
+        def _query_db_reports(session: Any) -> tuple[list[Any], int, dict[str, Any]]:
+            base_filter = (
+                (ReportArtifactModel.format == "json")
+                & (ReportArtifactModel.status == "AVAILABLE")
+                & (ReportArtifactModel.artifact_relpath.is_not(None))
+            )
+            total_db = int(
+                session.execute(
+                    select(func.count(ReportArtifactModel.id)).where(base_filter)
+                ).scalar()
+                or 0
+            )
+            order_ts = func.coalesce(IncidentModel.timestamp, ReportArtifactModel.updated_at)
+            page_rows = (
+                session.execute(
+                    select(ReportArtifactModel)
+                    .outerjoin(
+                        IncidentModel,
+                        IncidentModel.incident_id == ReportArtifactModel.incident_id,
+                    )
+                    .where(base_filter)
+                    .order_by(order_ts.desc(), ReportArtifactModel.incident_id.desc())
+                    .offset(offset)
+                    .limit(limit)
+                )
+                .scalars()
+                .all()
+            )
+            inc_ids = [str(r.incident_id) for r in page_rows]
+            pdf_by_id: dict[str, Any] = {}
+            if inc_ids:
+                pdf_rows = (
+                    session.execute(
+                        select(ReportArtifactModel).where(
+                            ReportArtifactModel.incident_id.in_(inc_ids),
+                            ReportArtifactModel.format == "pdf",
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                pdf_by_id = {str(p.incident_id): p for p in pdf_rows}
+            return list(page_rows), total_db, pdf_by_id
+
+        if db_mgr is not None:
+            with db_mgr.session_factory() as session:
+                page_rows, total, pdf_by_id = _query_db_reports(session)
+        else:
+            with get_session() as session:
+                page_rows, total, pdf_by_id = _query_db_reports(session)
+
+        for row in page_rows:
+            inc_id = str(row.incident_id)
+            seen_ids.add(inc_id)
+            relpath = str(row.artifact_relpath or "")
+            expected_sha = str(row.content_sha256 or "").strip().lower()
+            if not safe_id_re.fullmatch(inc_id) or not imm_rel_re.fullmatch(relpath):
                 skipped += 1
+                unavailable.append({"incident_id": inc_id, "format": "json", "reason": "PATH_REJECTED"})
                 continue
-            if entry.is_file() and entry.suffix.lower() == ".json":
-                candidates.append(entry)
-            elif entry.is_dir():
-                versioned: list[tuple[int, str, Path]] = []
-                try:
-                    sub_entries = list(entry.iterdir())
-                except OSError:
-                    skipped += 1
-                    continue
-                for p in sub_entries:
-                    try:
-                        if _is_link_or_reparse(p) or not p.is_file() or p.name.startswith("."):
-                            continue
-                    except OSError:
-                        continue
-                    if p.suffix.lower() != ".json":
-                        continue
-                    m = version_re.match(p.name)
-                    ver = int(m.group(1)) if m else 0
-                    versioned.append((ver, p.name, p))
-                if versioned:
-                    versioned.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                    candidates.append(versioned[0][2])
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                skipped += 1
+                unavailable.append({"incident_id": inc_id, "format": "json", "reason": "DIGEST_INVALID"})
+                continue
 
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        for candidate in candidates:
+            raw, read_err = _read_bounded_contained_file(root, relpath, MAX_REPORT_FILE_BYTES)
+            if read_err is not None or raw is None:
+                skipped += 1
+                unavailable.append(
+                    {"incident_id": inc_id, "format": "json", "reason": read_err or "READ_FAILED"}
+                )
+                continue
+
+            if bytes_used + len(raw) > MAX_REPORT_RESPONSE_BYTES:
+                skipped += 1
+                unavailable.append(
+                    {"incident_id": inc_id, "format": "json", "reason": "RESPONSE_SIZE_LIMIT"}
+                )
+                continue
+
+            actual_sha = _hashlib.sha256(raw).hexdigest().lower()
+            if actual_sha != expected_sha:
+                skipped += 1
+                unavailable.append(
+                    {"incident_id": inc_id, "format": "json", "reason": "DIGEST_MISMATCH"}
+                )
+                continue
+
             try:
-                st = os.lstat(candidate)
-                if _stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & reparse):
-                    skipped += 1
-                    continue
-                if not _stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPORT_FILE_BYTES:
-                    skipped += 1
-                    continue
-                candidate.resolve(strict=True).relative_to(root)
-                fd = os.open(str(candidate), flags)
-                try:
-                    fst = os.fstat(fd)
-                    if not _stat.S_ISREG(fst.st_mode):
-                        os.close(fd)
-                        skipped += 1
-                        continue
-                except Exception:
-                    os.close(fd)
-                    raise
-                with os.fdopen(fd, "rb") as f:
-                    raw = f.read(MAX_REPORT_FILE_BYTES + 1)
-                if len(raw) > MAX_REPORT_FILE_BYTES:
-                    skipped += 1
-                    logger.warning("Skipping report artifact that exceeded size cap during read.")
-                    continue
                 parsed_doc = json.loads(raw.decode("utf-8"))
+            except Exception:
+                skipped += 1
+                unavailable.append(
+                    {"incident_id": inc_id, "format": "json", "reason": "INVALID_JSON"}
+                )
+                continue
+            if not isinstance(parsed_doc, dict):
+                skipped += 1
+                unavailable.append(
+                    {"incident_id": inc_id, "format": "json", "reason": "INVALID_JSON"}
+                )
+                continue
+
+            bytes_used += len(raw)
+            pdf_row = pdf_by_id.get(inc_id)
+            pdf_meta: dict[str, Any] = (
+                {
+                    "status": str(pdf_row.status),
+                    "version": int(pdf_row.current_version or 0),
+                    "sha256": pdf_row.content_sha256,
+                    "error_code": pdf_row.error_code,
+                }
+                if pdf_row is not None
+                else {"status": "UNAVAILABLE", "version": 0, "sha256": None, "error_code": None}
+            )
+            parsed_doc["artifacts"] = {
+                "json": {
+                    "status": str(row.status),
+                    "version": int(row.current_version or 0),
+                    "sha256": expected_sha,
+                    "error_code": row.error_code,
+                },
+                "pdf": pdf_meta,
+            }
+            loaded.append(parsed_doc)
+
+        # Explicit opt-in backward compatibility for historical flat filesystem reports only
+        if include_legacy and root.exists() and len(loaded) < limit:
+            remaining_budget = max(0, MAX_REPORT_RESPONSE_BYTES - bytes_used)
+            scanned = 0
+            for entry in sorted(root.iterdir()):
+                if scanned >= MAX_REPORT_SCAN_ENTRIES or len(loaded) >= limit:
+                    break
+                scanned += 1
+                if entry.suffix.lower() != ".json" or not safe_id_re.fullmatch(entry.stem):
+                    continue
+                if entry.stem in seen_ids:
+                    continue
+                raw, read_err = _read_bounded_contained_file(
+                    root, entry.name, min(MAX_REPORT_FILE_BYTES, remaining_budget)
+                )
+                if read_err is not None or raw is None:
+                    skipped += 1
+                    continue
+                try:
+                    parsed_doc = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    skipped += 1
+                    continue
                 if not isinstance(parsed_doc, dict):
                     skipped += 1
-                    logger.warning("Skipping non-object JSON report artifact.")
                     continue
+                parsed_doc.setdefault("source", "legacy_filesystem")
                 loaded.append(parsed_doc)
-            except Exception as exc:
-                skipped += 1
-                logger.warning("Skipping unreadable report artifact (%s).", type(exc).__name__)
+                remaining_budget -= len(raw)
 
-        loaded.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
-        total = len(loaded)
-        return loaded[offset : offset + limit], total, skipped
+        return loaded, total, skipped, unavailable
 
     try:
-        reports, total, skipped = await anyio.to_thread.run_sync(read_reports)
+        reports, total, skipped, unavailable = await anyio.to_thread.run_sync(read_reports)
         return {
             "reports": reports,
             "total": total,
             "limit": limit,
             "offset": offset,
             "skipped": skipped,
+            "unavailable_artifacts": unavailable,
         }
     except Exception as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
-        logger.exception("Failed to read reports [%s]: %s", corr_id, type(exc).__name__)
+        logger.error(
+            "Failed to read reports [%s] (%s): %s",
+            corr_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to retrieve incident reports.",
@@ -794,7 +1030,12 @@ async def get_offenders(
         return {"status": "success", "data": data}
     except Exception as exc:
         corr_id = getattr(request.state, "correlation_id", "unknown")
-        logger.exception("Failed to fetch offenders [%s]: %s", corr_id, type(exc).__name__)
+        logger.error(
+            "Failed to fetch offenders [%s] (%s): %s",
+            corr_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Failed to retrieve offender statistics from storage backend.",

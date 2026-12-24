@@ -173,6 +173,28 @@ class Settings(BaseSettings):
     ollama_max_predict_tokens: PositiveInt = 256
     ollama_circuit_breaker_failures: PositiveInt = 3
     ollama_circuit_breaker_cooldown_seconds: float = Field(default=30.0, gt=0.0, le=600.0)
+    enrichment_enabled: bool = Field(
+        default=True,
+        description="Enable bounded post-commit advisory LLM enrichment inside the worker runner.",
+    )
+    enrichment_max_per_cycle: PositiveInt = Field(
+        default=2,
+        description="Maximum pending enrichment incidents processed per worker polling cycle.",
+    )
+    enrichment_cycle_budget_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=120.0,
+        description="Wall-clock budget for post-commit enrichment per worker polling cycle.",
+    )
+    enrichment_max_attempts: PositiveInt = Field(
+        default=3,
+        description="Maximum enrichment retry attempts before transitioning to terminal FAILED.",
+    )
+    enrichment_lease_seconds: PositiveInt = Field(
+        default=30,
+        description="Lease duration in seconds for post-commit enrichment claims.",
+    )
     auth_signing_key: SecretStr = SecretStr("replace-with-a-long-random-secret")
     bootstrap_admin_username: str = Field(default="admin", min_length=1, max_length=64)
     bootstrap_admin_password: SecretStr = SecretStr("change-admin-password-in-production")
@@ -400,30 +422,10 @@ class Settings(BaseSettings):
 
 
 def _redact_url_credentials_and_query(raw_url: str, *, fallback: str, extra_userinfo: str | None = None) -> str:
-    """Redacts URL passwords, sensitive query params, and IPv6-safely formats hostnames."""
-    sensitive_q = ("password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "sslpassword", "sslkey", "credential", "sig")
-    try:
-        parsed = urllib.parse.urlsplit(raw_url)
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        port_str = f":{parsed.port}" if parsed.port is not None else ""
-        if parsed.password is not None:
-            user = parsed.username or ""
-            netloc = f"{user}:***@{host}{port_str}"
-        elif extra_userinfo:
-            netloc = f"{extra_userinfo}@{host}{port_str}"
-        else:
-            netloc = parsed.netloc
-        query = parsed.query
-        if query:
-            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
-            query = urllib.parse.urlencode(
-                [(k, "***" if any(s in k.lower() for s in sensitive_q) else v) for k, v in pairs]
-            )
-        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
-    except Exception:
-        return fallback
+    """Delegates URL password, query-param, and IPv6-safe redaction to shared helper."""
+    from zylar.core.redaction import redact_url_for_log
+
+    return redact_url_for_log(raw_url, fallback=fallback, extra_userinfo=extra_userinfo)
 
 
 @lru_cache

@@ -1,9 +1,10 @@
-"""Recoverable post-commit advisory LLM enrichment service (M10.6).
+"""Recoverable post-commit advisory LLM enrichment service (M10.6 / P10-EXIT-01/02/05).
 
 Runs strictly AFTER deterministic incident persistence commits and AFTER ingestion
 checkpoint leases are released. Uses PostgreSQL row-level locking (`FOR UPDATE SKIP LOCKED`
-+ `clock_timestamp()`) so crashes, restarts, and concurrent workers recover cleanly without
-Redis, Celery, Kafka, or any new distributed infrastructure.
++ post-lock `clock_timestamp()`) and a monotonically increasing `enrichment_generation`
+claim token so crashes, restarts, same-owner reclamation, and concurrent workers recover
+cleanly without Redis, Celery, Kafka, or any new distributed infrastructure.
 """
 
 from __future__ import annotations
@@ -15,13 +16,15 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from agents.mitigation_agent import generate_mitigation_node
+from agents.report_agent import build_report_content_from_incident, save_report_artifacts
 from agents.state import AgentState
 from agents.threat_agent import extract_threat_intel_node
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from zylar.core.llm_resilience import get_llm_circuit_breaker
-from zylar.core.security import _sanitize_string
+from zylar.core.metrics import get_metrics_collector
+from zylar.core.redaction import sanitize_exception_message, sanitize_text
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.models import IncidentModel
 
@@ -30,23 +33,90 @@ logger = logging.getLogger("zylar.ingestion.enrichment")
 DEFAULT_MAX_ENRICHMENT_ATTEMPTS = 3
 DEFAULT_ENRICHMENT_LEASE_SECONDS = 30
 DEFAULT_ENRICHMENT_RETRY_BACKOFF_SECONDS = 15.0
+DEFAULT_REAPER_BATCH_SIZE = 50
+DEFAULT_ENRICHMENT_LOCK_TIMEOUT_MS = 3000
+DEFAULT_ENRICHMENT_STMT_TIMEOUT_MS = 5000
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _is_postgresql_session(session: Session) -> bool:
+    try:
+        bind = session.get_bind()
+    except Exception:
+        return False
+    return (
+        bind is not None
+        and getattr(bind, "dialect", None) is not None
+        and bind.dialect.name == "postgresql"
+    )
+
+
+def _set_enrichment_timeouts(
+    session: Session,
+    *,
+    lock_timeout_ms: int = DEFAULT_ENRICHMENT_LOCK_TIMEOUT_MS,
+    statement_timeout_ms: int = DEFAULT_ENRICHMENT_STMT_TIMEOUT_MS,
+) -> None:
+    if not _is_postgresql_session(session):
+        return
+    l_ms = max(1, int(lock_timeout_ms))
+    s_ms = max(1, int(statement_timeout_ms))
+    session.execute(text(f"SET LOCAL lock_timeout = '{l_ms}ms'"))
+    session.execute(text(f"SET LOCAL statement_timeout = '{s_ms}ms'"))
 
 
 def _db_now(session: Session) -> datetime:
-    bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
+    if _is_postgresql_session(session):
         val = session.execute(text("SELECT clock_timestamp()")).scalar_one()
         if isinstance(val, datetime):
-            return val.replace(tzinfo=UTC) if val.tzinfo is None else val.astimezone(UTC)
+            return _ensure_utc(val) or datetime.now(UTC)
     return datetime.now(UTC)
+
+
+def _check_enrichment_fence(
+    row: IncidentModel | None,
+    *,
+    claimed_uuid: uuid.UUID,
+    owner_id: str,
+    claim_generation: int,
+    db_now: datetime,
+) -> bool:
+    """Validates exact writeback authority after acquiring row lock `FOR UPDATE`.
+
+    Checks identity, owner, exact monotonic claim generation, current IN_PROGRESS state,
+    and post-lock lease expiration against PostgreSQL `clock_timestamp()`.
+    """
+    if row is None:
+        return False
+    if row.id != claimed_uuid:
+        return False
+    if row.enrichment_owner != owner_id:
+        return False
+    if int(row.enrichment_generation or 0) != claim_generation:
+        return False
+    if row.enrichment_status != "IN_PROGRESS":
+        return False
+    expires_at = _ensure_utc(row.enrichment_lease_expires_at)
+    if expires_at is None or expires_at <= db_now:
+        return False
+    return True
 
 
 def reap_expired_final_attempt_enrichments(
     session: Session,
     *,
     max_attempts: int = DEFAULT_MAX_ENRICHMENT_ATTEMPTS,
+    batch_size: int = DEFAULT_REAPER_BATCH_SIZE,
 ) -> int:
-    """Transitions expired IN_PROGRESS rows at attempt budget exhaustion to terminal FAILED."""
+    """Transitions a bounded batch of expired IN_PROGRESS rows at max attempts to terminal FAILED."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+    _set_enrichment_timeouts(session)
     now = _db_now(session)
     stmt = (
         select(IncidentModel)
@@ -58,6 +128,8 @@ def reap_expired_final_attempt_enrichments(
                 IncidentModel.enrichment_lease_expires_at <= now,
             )
         )
+        .order_by(IncidentModel.enrichment_lease_expires_at.asc())
+        .limit(batch_size)
         .with_for_update(skip_locked=True)
     )
     rows = list(session.execute(stmt).scalars().all())
@@ -80,9 +152,20 @@ def claim_enrichment_incident(
     incident_uuid: uuid.UUID | None = None,
     lease_seconds: int = DEFAULT_ENRICHMENT_LEASE_SECONDS,
     max_attempts: int = DEFAULT_MAX_ENRICHMENT_ATTEMPTS,
-) -> IncidentModel | None:
-    """Claims one eligible PENDING/retryable/expired-lease incident for advisory enrichment."""
-    reap_expired_final_attempt_enrichments(session, max_attempts=max_attempts)
+    reaper_batch_size: int = DEFAULT_REAPER_BATCH_SIZE,
+) -> tuple[IncidentModel | None, int]:
+    """Reaps bounded expired final-attempt rows and claims one eligible incident.
+
+    Returns `(claimed_incident_or_none, reaped_count)`. Callers MUST commit even when
+    `claimed_incident` is `None` if `reaped_count > 0` so terminal transitions persist!
+    """
+    if lease_seconds <= 0:
+        raise ValueError("lease_seconds must be positive.")
+    reaped = reap_expired_final_attempt_enrichments(
+        session,
+        max_attempts=max_attempts,
+        batch_size=reaper_batch_size,
+    )
     now = _db_now(session)
     eligible = and_(
         IncidentModel.enrichment_attempts < max_attempts,
@@ -114,15 +197,134 @@ def claim_enrichment_incident(
 
     incident = session.execute(stmt).scalar_one_or_none()
     if incident is None:
-        return None
+        return None, reaped
 
+    prev_last_error = incident.enrichment_last_error
     incident.enrichment_status = "IN_PROGRESS"
     incident.enrichment_owner = owner_id
     incident.enrichment_attempts = int(incident.enrichment_attempts or 0) + 1
+    incident.enrichment_generation = int(incident.enrichment_generation or 0) + 1
     incident.enrichment_lease_expires_at = now + timedelta(seconds=lease_seconds)
     incident.enrichment_last_error = None
+    incident._prev_last_error = prev_last_error  # type: ignore[attr-defined]
     session.flush()
-    return incident
+    return incident, reaped
+
+
+def _release_unattempted_claim(
+    session_factory: sessionmaker[Session],
+    *,
+    claimed_uuid: uuid.UUID,
+    owner_id: str,
+    claim_generation: int,
+    prev_status: str,
+    prev_attempts: int,
+    prev_next_retry_at: datetime | None,
+    prev_last_error: str | None,
+) -> None:
+    """Restores a claimed row when breaker denies admission BEFORE any LLM invocation."""
+    try:
+        with session_factory() as session:
+            _set_enrichment_timeouts(session)
+            row = session.execute(
+                select(IncidentModel).where(IncidentModel.id == claimed_uuid).with_for_update()
+            ).scalar_one_or_none()
+            db_now = _db_now(session)
+            if not _check_enrichment_fence(
+                row,
+                claimed_uuid=claimed_uuid,
+                owner_id=owner_id,
+                claim_generation=claim_generation,
+                db_now=db_now,
+            ):
+                session.rollback()
+                return
+            assert row is not None
+            row.enrichment_status = prev_status
+            row.enrichment_attempts = prev_attempts
+            row.enrichment_owner = None
+            row.enrichment_lease_expires_at = None
+            row.enrichment_next_retry_at = prev_next_retry_at
+            row.enrichment_last_error = prev_last_error
+            session.commit()
+    except Exception as exc:
+        logger.warning(
+            "Failed to release unattempted enrichment claim (%s): %s",
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
+
+
+def _persist_enrichment_failure(
+    session_factory: sessionmaker[Session],
+    *,
+    claimed_uuid: uuid.UUID,
+    claimed_inc_id: str,
+    owner_id: str,
+    claim_generation: int,
+    claimed_attempts: int,
+    max_attempts: int,
+    safe_err: str,
+) -> str:
+    """Persists failure state strictly under exact claim fence + post-lock DB clock."""
+    with session_factory() as session:
+        _set_enrichment_timeouts(session)
+        row = session.execute(
+            select(IncidentModel).where(IncidentModel.id == claimed_uuid).with_for_update()
+        ).scalar_one_or_none()
+        db_now = _db_now(session)
+        if not _check_enrichment_fence(
+            row,
+            claimed_uuid=claimed_uuid,
+            owner_id=owner_id,
+            claim_generation=claim_generation,
+            db_now=db_now,
+        ):
+            session.rollback()
+            logger.warning(
+                "Enrichment failure writeback fenced for %s (owner=%s, gen=%d).",
+                claimed_inc_id,
+                owner_id,
+                claim_generation,
+            )
+            return "FENCED"
+
+        assert row is not None
+        row.enrichment_owner = None
+        row.enrichment_lease_expires_at = None
+        row.enrichment_last_error = safe_err[:256]
+        if claimed_attempts >= max_attempts:
+            row.enrichment_status = "FAILED"
+            row.enrichment_next_retry_at = None
+        else:
+            row.enrichment_status = "PENDING"
+            backoff = DEFAULT_ENRICHMENT_RETRY_BACKOFF_SECONDS * (2 ** (claimed_attempts - 1))
+            row.enrichment_next_retry_at = db_now + timedelta(seconds=backoff)
+        session.commit()
+    return "FAILED_ATTEMPT"
+
+
+def regenerate_incident_report(
+    session_factory: sessionmaker[Session],
+    incident_uuid: uuid.UUID,
+) -> dict[str, str]:
+    """Regenerates immutable versioned report artifacts from the authoritative persisted row."""
+    with session_factory() as session:
+        row = session.execute(
+            select(IncidentModel).where(IncidentModel.id == incident_uuid)
+        ).scalar_one_or_none()
+        if row is None:
+            return {"json": "SKIPPED_NOT_FOUND", "pdf": "SKIPPED_NOT_FOUND"}
+        report_content = build_report_content_from_incident(row)
+        mitigation_plan = list(row.mitigation_plan or [])
+        content_version = int(row.report_content_version or 1)
+
+    return save_report_artifacts(
+        report_content,
+        mitigation_plan,
+        content_version=content_version,
+        session_factory=session_factory,
+    )
 
 
 def enrich_incident_post_commit(
@@ -133,33 +335,59 @@ def enrich_incident_post_commit(
     settings: Settings | None = None,
     max_attempts: int = DEFAULT_MAX_ENRICHMENT_ATTEMPTS,
     lease_seconds: int = DEFAULT_ENRICHMENT_LEASE_SECONDS,
+    reaper_batch_size: int = DEFAULT_REAPER_BATCH_SIZE,
+    regenerate_report: bool = False,
 ) -> dict[str, Any]:
-    """Executes one post-commit advisory enrichment attempt outside all DB locks/leases.
+    """Executes one post-commit advisory enrichment attempt outside all ingestion locks/leases.
 
-    Never alters `incident_id`, `idempotency_key`, `risk_score`, `risk_category`, or `event_refs`.
+    Never alters `incident_id`, `idempotency_key`, `attack_classification`, `risk_score`,
+    `risk_category`, or `event_refs`.
+    Uses ONE circuit-breaker admission boundary and propagates remaining wall-clock deadline
+    through every LLM node.
     """
     cfg = settings or get_settings()
     breaker = get_llm_circuit_breaker(cfg)
+    collector = get_metrics_collector()
 
-    if not breaker.allow_request():
+    # Fast-fail when breaker is OPEN without consuming a probe or claiming an incident.
+    if breaker.state == "OPEN":
+        collector.record_enrichment_attempt("circuit_open")
         return {"status": "CIRCUIT_OPEN", "incident_id": None}
 
-    # 1. Claim row in a short transaction and immediately release DB connection
+    # 1. Reap bounded expired final-attempt rows and claim one eligible row in a short txn.
+    reaped_count = 0
     with session_factory() as session:
-        inc = claim_enrichment_incident(
+        inc, reaped_count = claim_enrichment_incident(
             session,
             owner_id,
             incident_uuid=incident_uuid,
             lease_seconds=lease_seconds,
             max_attempts=max_attempts,
+            reaper_batch_size=reaper_batch_size,
         )
         if inc is None:
-            session.rollback()
-            return {"status": "NONE_ELIGIBLE", "incident_id": None}
+            # MUST commit if reaper transitioned any expired final-attempt rows to FAILED!
+            if reaped_count > 0:
+                session.commit()
+                collector.record_enrichment_attempt("reaped_failed", reaped_count)
+            else:
+                session.rollback()
+            collector.record_enrichment_attempt("none_eligible")
+            return {
+                "status": "NONE_ELIGIBLE",
+                "incident_id": None,
+                "reaped": reaped_count,
+            }
+
+        prev_status = "PENDING"
+        prev_attempts = max(0, int(inc.enrichment_attempts or 1) - 1)
+        prev_next_retry_at = inc.enrichment_next_retry_at
+        prev_last_error = getattr(inc, "_prev_last_error", inc.enrichment_last_error)
 
         claimed_uuid = inc.id
         claimed_inc_id = inc.incident_id
         claimed_attempts = int(inc.enrichment_attempts or 1)
+        claim_generation = int(inc.enrichment_generation or 1)
         attack_cls = inc.attack_classification
         risk_score = inc.risk_score
         anomalies = [
@@ -173,8 +401,28 @@ def enrich_incident_post_commit(
         ]
         session.commit()
 
-    # 2. Execute bounded advisory Ollama enrichment outside all DB locks/transactions
+    if reaped_count > 0:
+        collector.record_enrichment_attempt("reaped_failed", reaped_count)
+
+    # 2. Single circuit-breaker admission boundary strictly AFTER claiming an eligible incident.
+    allowed, probe_token = breaker.acquire_probe()
+    if not allowed:
+        _release_unattempted_claim(
+            session_factory,
+            claimed_uuid=claimed_uuid,
+            owner_id=owner_id,
+            claim_generation=claim_generation,
+            prev_status=prev_status,
+            prev_attempts=prev_attempts,
+            prev_next_retry_at=prev_next_retry_at,
+            prev_last_error=prev_last_error,
+        )
+        collector.record_enrichment_attempt("circuit_open")
+        return {"status": "CIRCUIT_OPEN", "incident_id": None, "reaped": reaped_count}
+
+    # 3. Execute bounded advisory Ollama enrichment outside all DB locks/transactions.
     deadline = time.monotonic() + float(cfg.ollama_total_deadline_seconds)
+    breaker_recorded = False
     try:
         if time.monotonic() >= deadline:
             raise TimeoutError("Total LLM enrichment deadline exhausted before threat-intel call.")
@@ -184,68 +432,167 @@ def enrich_incident_post_commit(
             "risk_score": risk_score,
             "threat_intel": {},
             "defer_enrichment": False,
+            "_llm_breaker_managed": True,
+            "_llm_deadline_monotonic": deadline,
         }
         intel_out = extract_threat_intel_node(state)
+        intel_status = str(intel_out.get("_llm_status") or "unknown")
+        if intel_status != "ok":
+            if intel_status in ("fallback_transport", "fallback_deadline"):
+                breaker.record_failure(probe_token)
+                breaker_recorded = True
+            safe_err = f"THREAT_INTEL_{intel_status.upper()}"
+            outcome = _persist_enrichment_failure(
+                session_factory,
+                claimed_uuid=claimed_uuid,
+                claimed_inc_id=claimed_inc_id,
+                owner_id=owner_id,
+                claim_generation=claim_generation,
+                claimed_attempts=claimed_attempts,
+                max_attempts=max_attempts,
+                safe_err=safe_err,
+            )
+            collector.record_enrichment_attempt(outcome.lower())
+            return {
+                "status": outcome,
+                "incident_id": claimed_inc_id,
+                "error": safe_err,
+                "reaped": reaped_count,
+            }
+
         if time.monotonic() >= deadline:
             raise TimeoutError("Total LLM enrichment deadline exhausted before mitigation call.")
         state["threat_intel"] = intel_out.get("threat_intel", {})
         mit_out = generate_mitigation_node(state)
+        mit_status = str(mit_out.get("_llm_status") or "unknown")
+        if mit_status not in ("ok", "skipped_low_risk"):
+            if mit_status in ("fallback_transport", "fallback_deadline"):
+                breaker.record_failure(probe_token)
+                breaker_recorded = True
+            safe_err = f"MITIGATION_{mit_status.upper()}"
+            outcome = _persist_enrichment_failure(
+                session_factory,
+                claimed_uuid=claimed_uuid,
+                claimed_inc_id=claimed_inc_id,
+                owner_id=owner_id,
+                claim_generation=claim_generation,
+                claimed_attempts=claimed_attempts,
+                max_attempts=max_attempts,
+                safe_err=safe_err,
+            )
+            collector.record_enrichment_attempt(outcome.lower())
+            return {
+                "status": outcome,
+                "incident_id": claimed_inc_id,
+                "error": safe_err,
+                "reaped": reaped_count,
+            }
+
         advisory_intel = intel_out.get("threat_intel") or {}
         advisory_plan = mit_out.get("mitigation_plan") or []
-    except Exception as exc:
-        breaker.record_failure()
-        safe_err = _sanitize_string(f"{type(exc).__name__}: {exc}", max_str_len=256)
+
+        # 4. Write back ONLY advisory fields & advance report_content_version under exact fence.
         with session_factory() as session:
-            now = _db_now(session)
+            _set_enrichment_timeouts(session)
             row = session.execute(
-                select(IncidentModel)
-                .where(
-                    IncidentModel.id == claimed_uuid,
-                    IncidentModel.enrichment_owner == owner_id,
-                    IncidentModel.enrichment_status == "IN_PROGRESS",
-                )
-                .with_for_update()
+                select(IncidentModel).where(IncidentModel.id == claimed_uuid).with_for_update()
             ).scalar_one_or_none()
-            if row is not None:
-                row.enrichment_owner = None
-                row.enrichment_lease_expires_at = None
-                row.enrichment_last_error = safe_err
-                if claimed_attempts >= max_attempts:
-                    row.enrichment_status = "FAILED"
-                    row.enrichment_next_retry_at = None
-                else:
-                    row.enrichment_status = "PENDING"
-                    backoff = DEFAULT_ENRICHMENT_RETRY_BACKOFF_SECONDS * (2 ** (claimed_attempts - 1))
-                    row.enrichment_next_retry_at = now + timedelta(seconds=backoff)
-                session.commit()
-        logger.warning("Post-commit enrichment failed for %s: %s", claimed_inc_id, safe_err)
-        return {"status": "FAILED_ATTEMPT", "incident_id": claimed_inc_id, "error": safe_err}
+            db_now = _db_now(session)
+            if not _check_enrichment_fence(
+                row,
+                claimed_uuid=claimed_uuid,
+                owner_id=owner_id,
+                claim_generation=claim_generation,
+                db_now=db_now,
+            ):
+                session.rollback()
+                collector.record_enrichment_attempt("fenced")
+                return {
+                    "status": "FENCED",
+                    "incident_id": claimed_inc_id,
+                    "reaped": reaped_count,
+                }
 
-    # 3. Write back ONLY advisory fields under owner fence
-    with session_factory() as session:
-        row = session.execute(
-            select(IncidentModel)
-            .where(
-                IncidentModel.id == claimed_uuid,
-                IncidentModel.enrichment_owner == owner_id,
-                IncidentModel.enrichment_status == "IN_PROGRESS",
+            assert row is not None
+            merged_intel = dict(row.threat_intel or {})
+            merged_intel["advisory_enrichment"] = advisory_intel
+            row.threat_intel = merged_intel
+            if advisory_plan:
+                row.mitigation_plan = list(advisory_plan)
+            new_report_version = int(row.report_content_version or 1) + 1
+            row.report_content_version = new_report_version
+            row.enrichment_status = "COMPLETE"
+            row.enrichment_owner = None
+            row.enrichment_lease_expires_at = None
+            row.enrichment_next_retry_at = None
+            row.enrichment_last_error = None
+            # NOTE: enrichment_generation is intentionally NEVER reset (stays monotonic).
+            session.commit()
+
+        breaker.record_success(probe_token)
+        breaker_recorded = True
+        collector.record_enrichment_attempt("complete")
+
+        artifact_status: dict[str, str] | None = None
+        if regenerate_report:
+            try:
+                artifact_status = regenerate_incident_report(session_factory, claimed_uuid)
+            except Exception as rep_exc:
+                logger.warning(
+                    "Post-enrichment report regeneration failed for %s (%s): %s",
+                    claimed_inc_id,
+                    type(rep_exc).__name__,
+                    sanitize_exception_message(rep_exc, max_len=256),
+                )
+                artifact_status = {"json": "FAILED", "pdf": "FAILED"}
+
+        result: dict[str, Any] = {
+            "status": "COMPLETE",
+            "incident_id": claimed_inc_id,
+            "incident_uuid": str(claimed_uuid),
+            "report_content_version": new_report_version,
+            "reaped": reaped_count,
+        }
+        if artifact_status is not None:
+            result["artifact_status"] = artifact_status
+        return result
+
+    except BaseException as exc:
+        if isinstance(exc, Exception):
+            if isinstance(exc, TimeoutError):
+                breaker.record_failure(probe_token)
+                breaker_recorded = True
+            safe_err = sanitize_text(
+                f"{type(exc).__name__}: {sanitize_exception_message(exc, max_len=220)}", max_len=256
             )
-            .with_for_update()
-        ).scalar_one_or_none()
-        if row is None:
-            session.rollback()
-            return {"status": "FENCED", "incident_id": claimed_inc_id}
-
-        merged_intel = dict(row.threat_intel or {})
-        merged_intel["advisory_enrichment"] = advisory_intel
-        row.threat_intel = merged_intel
-        if advisory_plan:
-            row.mitigation_plan = list(advisory_plan)
-        row.enrichment_status = "COMPLETE"
-        row.enrichment_owner = None
-        row.enrichment_lease_expires_at = None
-        row.enrichment_next_retry_at = None
-        row.enrichment_last_error = None
-        session.commit()
-
-    return {"status": "COMPLETE", "incident_id": claimed_inc_id}
+            try:
+                outcome = _persist_enrichment_failure(
+                    session_factory,
+                    claimed_uuid=claimed_uuid,
+                    claimed_inc_id=claimed_inc_id,
+                    owner_id=owner_id,
+                    claim_generation=claim_generation,
+                    claimed_attempts=claimed_attempts,
+                    max_attempts=max_attempts,
+                    safe_err=safe_err,
+                )
+            except Exception as persist_exc:
+                logger.warning(
+                    "Failed persisting enrichment error for %s (%s): %s",
+                    claimed_inc_id,
+                    type(persist_exc).__name__,
+                    sanitize_exception_message(persist_exc, max_len=256),
+                )
+                outcome = "FAILED_ATTEMPT"
+            collector.record_enrichment_attempt(outcome.lower())
+            logger.warning("Post-commit enrichment failed for %s: %s", claimed_inc_id, safe_err)
+            return {
+                "status": outcome,
+                "incident_id": claimed_inc_id,
+                "error": safe_err,
+                "reaped": reaped_count,
+            }
+        raise
+    finally:
+        if not breaker_recorded:
+            breaker.release_half_open_probe(probe_token)

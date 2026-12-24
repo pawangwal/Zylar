@@ -7,18 +7,27 @@ import logging
 import os
 import re
 import stat
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fpdf import FPDF, XPos, YPos
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError
 
 from agents.state import AgentState
 from zylar.analysis.risk_scoring import parse_valid_port
 from zylar.core.llm_resilience import sanitize_untrusted_telemetry_text
+from zylar.core.metrics import get_metrics_collector
+from zylar.core.redaction import sanitize_exception_message
 from zylar.core.settings import get_settings
-from zylar.domain.events import compute_incident_idempotency_key, compute_raw_event_hash
+from zylar.domain.events import (
+    compute_incident_idempotency_key,
+    compute_legacy_phase9_idempotency_key,
+    compute_legacy_phase9_raw_event_hash,
+    compute_raw_event_hash,
+)
 from zylar.persistence.dtos import EventRefData, IncidentCreate
 from zylar.persistence.models import ReportArtifactModel
 from zylar.persistence.unit_of_work import UnitOfWork
@@ -30,6 +39,7 @@ logger = logging.getLogger("ZYLAR-ReportAgent")
 REPORTS_DIR: Path | None = None
 
 _SAFE_REPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ALLOWED_REPORT_EXTS = frozenset({"json", "pdf"})
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -47,6 +57,14 @@ _VENDORED_FONT_PATH = (
     Path(__file__).resolve().parents[1] / "src" / "zylar" / "assets" / "fonts" / "DejaVuSans.ttf"
 )
 _SYSTEM_DEJAVU_FONT_PATH = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+
+# Supported script/glyph contract (P10-EXIT-11):
+# - Without a Unicode TTF font: ISO-8859-1 (Latin-1) only via PDF built-in Helvetica.
+# - With verified Unicode TTF font (e.g. Debian `fonts-dejavu-core` DejaVuSans.ttf):
+#   every printable character is verified strictly against the font's cmap table before
+#   rendering; unsupported glyphs (e.g., CJK or emoji missing from the font) fail loudly
+#   with `UnicodeEncodeError('UNICODE_GLYPH_UNSUPPORTED: ...')` instead of rendering tofu.
+# - Complex bidirectional/Indic shaping is NOT claimed supported.
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -66,7 +84,7 @@ def _fsync_directory_best_effort(directory: Path) -> None:
     """Calls `fsync` on the directory FD on POSIX (explicit no-op on Windows)."""
     if os.name != "posix":
         return
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     dir_fd = os.open(str(directory), dir_flags)
     try:
         os.fsync(dir_fd)
@@ -75,10 +93,17 @@ def _fsync_directory_best_effort(directory: Path) -> None:
 
 
 def get_reports_dir() -> Path:
-    """Returns the resolved report root directory (Settings.reports_dir unless overridden)."""
+    """Returns the unresolved report root path so callers can reject root symlinks/reparse points."""
     if REPORTS_DIR is not None:
-        return Path(REPORTS_DIR).resolve()
-    return Path(get_settings().reports_dir).resolve()
+        return Path(REPORTS_DIR)
+    return Path(get_settings().reports_dir)
+
+
+def _validate_report_id(report_id: str) -> None:
+    if not isinstance(report_id, str) or not _SAFE_REPORT_ID_RE.fullmatch(report_id):
+        raise ValueError("Invalid report identifier; must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$.")
+    if report_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("Invalid report identifier; reserved device name is forbidden.")
 
 
 def resolve_safe_report_path(
@@ -87,15 +112,15 @@ def resolve_safe_report_path(
     base_dir: Path | None = None,
 ) -> Path:
     """Validates report identifier and resolves a contained, non-symlink path under base_dir."""
-    if not isinstance(report_id, str) or not _SAFE_REPORT_ID_RE.fullmatch(report_id):
-        raise ValueError("Invalid report identifier; must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$.")
-    if report_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
-        raise ValueError("Invalid report identifier; reserved device name is forbidden.")
+    _validate_report_id(report_id)
     ext = extension.strip().lower().lstrip(".")
     if ext not in _ALLOWED_REPORT_EXTS:
         raise ValueError(f"Unsupported report extension '{extension}'.")
 
-    root = (base_dir if base_dir is not None else get_reports_dir()).resolve()
+    root_raw = base_dir if base_dir is not None else get_reports_dir()
+    if _is_reparse_or_symlink(root_raw):
+        raise ValueError("Refusing to use symlink/reparse REPORTS_DIR root.")
+    root = root_raw.resolve()
     candidate = root / f"{report_id}.{ext}"
     if _is_reparse_or_symlink(candidate):
         raise ValueError("Refusing to access symlink report target.")
@@ -114,26 +139,27 @@ def resolve_immutable_artifact_path(
     extension: str,
     base_dir: Path | None = None,
 ) -> tuple[Path, str]:
-    """Resolves an immutable digest-addressed artifact path `<id>/v<N>.<sha[:12]>.<ext>`."""
-    if not isinstance(incident_id, str) or not _SAFE_REPORT_ID_RE.fullmatch(incident_id):
-        raise ValueError("Invalid report identifier.")
-    if incident_id.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
-        raise ValueError("Invalid report identifier; reserved device name is forbidden.")
+    """Resolves a full-digest immutable artifact path `<id>/v<N>.<sha256>.<ext>`."""
+    _validate_report_id(incident_id)
     if content_version < 1:
         raise ValueError("content_version must be >= 1.")
     ext = extension.strip().lower().lstrip(".")
     if ext not in _ALLOWED_REPORT_EXTS:
         raise ValueError(f"Unsupported report extension '{extension}'.")
     digest = content_sha256.strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+    if not _HEX_64_RE.fullmatch(digest):
         raise ValueError("content_sha256 must be a 64-character lowercase hex SHA-256 digest.")
 
-    root = (base_dir if base_dir is not None else get_reports_dir()).resolve()
-    relpath = f"{incident_id}/v{content_version}.{digest[:12]}.{ext}"
+    root_raw = base_dir if base_dir is not None else get_reports_dir()
+    if _is_reparse_or_symlink(root_raw):
+        raise ValueError("Refusing to use symlink/reparse REPORTS_DIR root.")
+    root = root_raw.resolve()
+    filename = f"v{content_version}.{digest}.{ext}"
+    relpath = f"{incident_id}/{filename}"
     inc_dir = root / incident_id
     if _is_reparse_or_symlink(inc_dir):
         raise ValueError("Refusing to access symlink incident report directory.")
-    target = inc_dir / f"v{content_version}.{digest[:12]}.{ext}"
+    target = inc_dir / filename
     if _is_reparse_or_symlink(target):
         raise ValueError("Refusing to access symlink report target.")
     resolved = target.resolve(strict=False)
@@ -144,12 +170,21 @@ def resolve_immutable_artifact_path(
     return resolved, relpath
 
 
-def _write_bytes_safely(target: Path, data: bytes) -> None:
-    """Atomically writes bytes via unique same-directory temp file, fsync, os.replace, and dir fsync."""
+def _write_bytes_safely(target: Path, data: bytes, *, no_clobber: bool = False) -> bool:
+    """Atomically writes bytes via unique same-directory temp file, fsync, and dir fsync.
+
+    When `no_clobber=True`, refuses to overwrite an existing target (`os.link` atomic
+    create on POSIX; safe existence check on Windows). Returns True if this call created
+    `target`, False if `target` already existed with identical bytes.
+    """
+    parent_existed = target.parent.exists()
     target.parent.mkdir(parents=True, exist_ok=True)
+    if not parent_existed:
+        _fsync_directory_best_effort(target.parent.parent)
     if _is_reparse_or_symlink(target.parent) or _is_reparse_or_symlink(target):
         raise ValueError("Refusing to overwrite symlink/reparse report target.")
 
+    expected_digest = hashlib.sha256(data).hexdigest() if no_clobber else ""
     tmp_name = f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     tmp_path = target.parent / tmp_name
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -159,8 +194,38 @@ def _write_bytes_safely(target: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+
+        if no_clobber:
+            if os.name == "posix":
+                try:
+                    os.link(tmp_path, target)
+                except FileExistsError:
+                    tmp_path.unlink(missing_ok=True)
+                    if _is_reparse_or_symlink(target):
+                        raise ValueError("Refusing to read symlink/reparse artifact target.") from None
+                    existing_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                    if existing_digest != expected_digest:
+                        raise ValueError("Immutable artifact digest collision detected.") from None
+                    return False
+                tmp_path.unlink(missing_ok=True)
+                _fsync_directory_best_effort(target.parent)
+                return True
+
+            # Non-POSIX fallback: check non-existence and verify digest on collision
+            if target.exists():
+                tmp_path.unlink(missing_ok=True)
+                if _is_reparse_or_symlink(target):
+                    raise ValueError("Refusing to read symlink/reparse artifact target.")
+                existing_digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                if existing_digest != expected_digest:
+                    raise ValueError("Immutable artifact digest collision detected.")
+                return False
+            os.replace(tmp_path, target)
+            return True
+
         os.replace(tmp_path, target)
         _fsync_directory_best_effort(target.parent)
+        return True
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -170,23 +235,58 @@ def _write_bytes_safely(target: Path, data: bytes) -> None:
 
 
 def _resolve_unicode_font() -> Path | None:
-    """Resolves a trusted Unicode TTF font with optional SHA-256 verification."""
+    """Resolves a trusted Unicode TTF font.
+
+    Requires a valid 64-character hex `ZYLAR_PDF_FONT_SHA256` whenever `ZYLAR_PDF_FONT_PATH`
+    is configured (fail-closed; P10-EXIT-11).
+    """
     env_font = os.environ.get("ZYLAR_PDF_FONT_PATH", "").strip()
     env_sha = os.environ.get("ZYLAR_PDF_FONT_SHA256", "").strip().lower()
     if env_font:
+        if not env_sha or not _HEX_64_RE.fullmatch(env_sha):
+            raise ValueError(
+                "ZYLAR_PDF_FONT_SHA256 must be a valid 64-character hex SHA-256 checksum "
+                "whenever ZYLAR_PDF_FONT_PATH is configured."
+            )
         fp = Path(env_font)
-        if not fp.is_file():
-            raise ValueError("Configured ZYLAR_PDF_FONT_PATH does not exist.")
-        if env_sha:
-            actual = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
-            if actual != env_sha:
-                raise ValueError("Configured ZYLAR_PDF_FONT_PATH failed SHA-256 verification.")
+        if not fp.is_file() or _is_reparse_or_symlink(fp):
+            raise ValueError("Configured ZYLAR_PDF_FONT_PATH does not exist or is a symlink.")
+        actual = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
+        if actual != env_sha:
+            raise ValueError("Configured ZYLAR_PDF_FONT_PATH failed SHA-256 verification.")
         return fp
 
     for candidate in (_VENDORED_FONT_PATH, _SYSTEM_DEJAVU_FONT_PATH):
-        if candidate.is_file():
+        if candidate.is_file() and not _is_reparse_or_symlink(candidate):
             return candidate
     return None
+
+
+def _verify_font_glyph_coverage(font_path: Path, text: str) -> None:
+    """Verifies every printable code point in `text` exists in `font_path`'s cmap table."""
+    from fontTools.ttLib import TTFont
+
+    with TTFont(str(font_path)) as tt:
+        cmap = tt.getBestCmap() or {}
+    missing: list[str] = []
+    seen: set[int] = set()
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or cp in seen:
+            continue
+        seen.add(cp)
+        if cp not in cmap:
+            missing.append(f"U+{cp:04X}")
+            if len(missing) >= 8:
+                break
+    if missing:
+        raise UnicodeEncodeError(
+            "unicode-font-cmap",
+            text,
+            0,
+            1,
+            f"UNICODE_GLYPH_UNSUPPORTED: font lacks glyph(s) for {', '.join(missing)}.",
+        )
 
 
 def _is_latin1_safe(text: str) -> bool:
@@ -201,10 +301,10 @@ def render_incident_pdf_bytes(
     report_content: dict[str, Any],
     mitigation_plan: list[str] | None = None,
 ) -> bytes:
-    """Renders incident report PDF with multi_cell wrapping, control stripping, and Unicode safety.
+    """Renders incident report PDF with multi_cell wrapping, control stripping, and glyph verification.
 
-    Raises `UnicodeEncodeError` if non-Latin-1 characters are present and no trusted
-    Unicode TTF font is installed (never silently transliterates/corrupts Unicode).
+    Raises `UnicodeEncodeError` if characters cannot be rendered cleanly with the active font
+    (never silently emits missing glyphs or corrupts Unicode).
     """
     authoritative_id = sanitize_untrusted_telemetry_text(
         report_content.get("incident_id", "UNKNOWN"), 64
@@ -221,7 +321,15 @@ def render_incident_pdf_bytes(
     ]
 
     all_text = "\n".join(
-        [authoritative_id, timestamp_str, attack_classification, str(risk_score), risk_category, *steps]
+        [
+            "ZYLAR INCIDENT REPORT",
+            f"Incident ID: {authoritative_id}",
+            f"Time: {timestamp_str}",
+            f"Classification: {attack_classification}",
+            f"Risk: {risk_score} ({risk_category})",
+            "Mitigation Plan:",
+            *(f"- {s}" for s in steps),
+        ]
     )
     font_path = _resolve_unicode_font()
 
@@ -229,6 +337,7 @@ def render_incident_pdf_bytes(
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
     if font_path is not None:
+        _verify_font_glyph_coverage(font_path, all_text)
         pdf.add_font("ZylarUnicode", "", str(font_path))
         pdf.set_font("ZylarUnicode", size=11)
     else:
@@ -258,6 +367,36 @@ def render_incident_pdf_bytes(
     return bytes(pdf.output())
 
 
+def _reconcile_artifact_pointer(
+    session_factory: Any,
+    *,
+    incident_id: str,
+    fmt: str,
+    expected_version: int,
+    expected_sha256: str,
+) -> str:
+    """Reconciles an uncertain DB commit on `report_artifacts` via a fresh read session."""
+    try:
+        with session_factory() as session:
+            row = session.execute(
+                select(ReportArtifactModel).where(
+                    ReportArtifactModel.incident_id == incident_id,
+                    ReportArtifactModel.format == fmt,
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return "COMMIT_UNCERTAIN"
+            if int(row.current_version) == expected_version and row.content_sha256 == expected_sha256:
+                return "AVAILABLE"
+            if int(row.current_version) > expected_version:
+                return "STALE_REJECTED"
+            if int(row.current_version) == expected_version and row.content_sha256 != expected_sha256:
+                return "CONFLICT"
+            return "COMMIT_UNCERTAIN"
+    except Exception:
+        return "COMMIT_UNCERTAIN"
+
+
 def publish_report_artifact_atomic(
     *,
     incident_id: str,
@@ -267,13 +406,14 @@ def publish_report_artifact_atomic(
     session_factory: Any | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Publishes an immutable digest-addressed artifact and updates its DB pointer via CAS.
+    """Publishes a full-digest immutable artifact with no-clobber write and DB CAS pointer.
 
-    Guarantees:
-    - Rejected/stale writers (`version < current_version`) never overwrite a published file.
-    - Same-version identical SHA-256 is an idempotent no-op.
-    - Same-version differing SHA-256 is rejected with status `CONFLICT`.
-    - JSON and PDF states are tracked independently.
+    Guarantees (P10-EXIT-09):
+    - Full 64-character SHA-256 digest in filename (`<id>/v<N>.<sha256>.<ext>`).
+    - Atomic no-clobber creation (never overwrites an existing immutable file).
+    - Rejected/stale writers never delete immutable files based on local ownership assumptions;
+      orphan cleanup is performed exclusively by bounded DB-verified `reconcile_orphan_report_artifacts()`.
+    - Uncertain DB commits are reconciled explicitly via fresh read rather than blindly failing or deleting.
     """
     digest = hashlib.sha256(data).hexdigest()
     target, relpath = resolve_immutable_artifact_path(
@@ -283,21 +423,15 @@ def publish_report_artifact_atomic(
         extension=fmt,
         base_dir=base_dir,
     )
-    created_file = False
-    if target.exists():
-        if _is_reparse_or_symlink(target):
-            raise ValueError("Refusing to read symlink/reparse artifact target.")
-        existing_digest = hashlib.sha256(target.read_bytes()).hexdigest()
-        if existing_digest != digest:
-            raise ValueError("Immutable artifact prefix collision detected.")
-    else:
-        _write_bytes_safely(target, data)
-        created_file = True
+    _write_bytes_safely(target, data, no_clobber=True)
 
     if session_factory is None:
-        return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
-
-    from sqlalchemy.exc import IntegrityError
+        return {
+            "status": "AVAILABLE",
+            "relpath": relpath,
+            "sha256": digest,
+            "version": content_version,
+        }
 
     with session_factory() as session:
         row = session.execute(
@@ -309,7 +443,6 @@ def publish_report_artifact_atomic(
             .with_for_update()
         ).scalar_one_or_none()
         if row is None:
-            # Conflict-safe first insert: savepoint handles concurrent race cleanly across PG & SQLite
             try:
                 with session.begin_nested():
                     new_row = ReportArtifactModel(
@@ -324,8 +457,28 @@ def publish_report_artifact_atomic(
                     )
                     session.add(new_row)
                     session.flush()
-                session.commit()
-                return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+                try:
+                    session.commit()
+                except (OperationalError, InterfaceError, TimeoutError, OSError):
+                    status_reconciled = _reconcile_artifact_pointer(
+                        session_factory,
+                        incident_id=incident_id,
+                        fmt=fmt,
+                        expected_version=content_version,
+                        expected_sha256=digest,
+                    )
+                    return {
+                        "status": status_reconciled,
+                        "relpath": relpath,
+                        "sha256": digest,
+                        "version": content_version,
+                    }
+                return {
+                    "status": "AVAILABLE",
+                    "relpath": relpath,
+                    "sha256": digest,
+                    "version": content_version,
+                }
             except IntegrityError:
                 row = session.execute(
                     select(ReportArtifactModel)
@@ -338,18 +491,28 @@ def publish_report_artifact_atomic(
 
         if content_version < int(row.current_version):
             session.rollback()
-            if created_file:
-                target.unlink(missing_ok=True)
-            return {"status": "STALE_REJECTED", "relpath": row.artifact_relpath, "version": row.current_version}
+            return {
+                "status": "STALE_REJECTED",
+                "relpath": row.artifact_relpath,
+                "version": row.current_version,
+            }
 
         if content_version == int(row.current_version):
             if row.content_sha256 == digest:
                 session.rollback()
-                return {"status": "IDEMPOTENT_NOOP", "relpath": row.artifact_relpath, "sha256": digest, "version": content_version}
+                return {
+                    "status": "IDEMPOTENT_NOOP",
+                    "relpath": row.artifact_relpath,
+                    "sha256": digest,
+                    "version": content_version,
+                }
             session.rollback()
-            if created_file:
-                target.unlink(missing_ok=True)
-            return {"status": "CONFLICT", "relpath": row.artifact_relpath, "sha256": row.content_sha256, "version": row.current_version}
+            return {
+                "status": "CONFLICT",
+                "relpath": row.artifact_relpath,
+                "sha256": row.content_sha256,
+                "version": row.current_version,
+            }
 
         row.status = "AVAILABLE"
         row.current_version = content_version
@@ -357,8 +520,146 @@ def publish_report_artifact_atomic(
         row.content_sha256 = digest
         row.artifact_schema_version = ARTIFACT_SCHEMA_VERSION
         row.error_code = None
-        session.commit()
-        return {"status": "AVAILABLE", "relpath": relpath, "sha256": digest, "version": content_version}
+        try:
+            session.commit()
+        except (OperationalError, InterfaceError, TimeoutError, OSError):
+            status_reconciled = _reconcile_artifact_pointer(
+                session_factory,
+                incident_id=incident_id,
+                fmt=fmt,
+                expected_version=content_version,
+                expected_sha256=digest,
+            )
+            return {
+                "status": status_reconciled,
+                "relpath": relpath,
+                "sha256": digest,
+                "version": content_version,
+            }
+        return {
+            "status": "AVAILABLE",
+            "relpath": relpath,
+            "sha256": digest,
+            "version": content_version,
+        }
+
+
+def reconcile_orphan_report_artifacts(
+    session_factory: Any,
+    base_dir: Path | None = None,
+    *,
+    min_age_seconds: float = 3600.0,
+    max_entries: int = 100,
+) -> dict[str, int]:
+    """Bounded, DB-verified cleanup of stale `.tmp` and unreferenced immutable artifact files.
+
+    Never performs broad filesystem sweeps, never follows symlinks/reparse points, and only
+    deletes an immutable file after a fresh DB lookup confirms it is NOT referenced by any
+    `report_artifacts` row and is older than `min_age_seconds`.
+    """
+    stats = {"scanned": 0, "deleted_tmp": 0, "deleted_orphan": 0, "skipped": 0}
+    if max_entries <= 0 or min_age_seconds < 0:
+        return stats
+    root_raw = base_dir if base_dir is not None else get_reports_dir()
+    if _is_reparse_or_symlink(root_raw) or not root_raw.exists():
+        return stats
+    root = root_raw.resolve()
+    now_wall = time.time()
+    immutable_re = re.compile(r"^v(\d+)\.[0-9a-f]{64}\.(json|pdf)$")
+
+    for inc_dir in sorted(root.iterdir()):
+        if stats["scanned"] >= max_entries:
+            break
+        if _is_reparse_or_symlink(inc_dir) or not inc_dir.is_dir():
+            continue
+        if not _SAFE_REPORT_ID_RE.fullmatch(inc_dir.name):
+            continue
+        for entry in sorted(inc_dir.iterdir()):
+            if stats["scanned"] >= max_entries:
+                break
+            stats["scanned"] += 1
+            try:
+                if _is_reparse_or_symlink(entry):
+                    stats["skipped"] += 1
+                    continue
+                st = os.lstat(entry)
+                if not stat.S_ISREG(st.st_mode):
+                    stats["skipped"] += 1
+                    continue
+                if (now_wall - st.st_mtime) < min_age_seconds:
+                    stats["skipped"] += 1
+                    continue
+                if entry.name.startswith(".") and entry.name.endswith(".tmp"):
+                    entry.unlink(missing_ok=True)
+                    stats["deleted_tmp"] += 1
+                    continue
+                m = immutable_re.match(entry.name)
+                if not m:
+                    stats["skipped"] += 1
+                    continue
+                relpath = f"{inc_dir.name}/{entry.name}"
+                fmt = m.group(2)
+                with session_factory() as session:
+                    ref_row = session.execute(
+                        select(ReportArtifactModel.id).where(
+                            ReportArtifactModel.incident_id == inc_dir.name,
+                            ReportArtifactModel.format == fmt,
+                            ReportArtifactModel.artifact_relpath == relpath,
+                        )
+                    ).scalar_one_or_none()
+                if ref_row is None:
+                    entry.unlink(missing_ok=True)
+                    stats["deleted_orphan"] += 1
+            except Exception:
+                stats["skipped"] += 1
+    return stats
+
+
+def build_report_content_from_incident(
+    incident: Any,
+    *,
+    fallback_threat_intel: dict[str, Any] | None = None,
+    fallback_policy_version: str = "risk-policy-v1",
+    fallback_batch_fingerprint: str = "",
+) -> dict[str, Any]:
+    """Constructs authoritative report JSON content strictly from a persisted IncidentModel.
+
+    Prevents mixing persisted classification/risk fields with conflicting newly generated
+    advisory fields during replay or post-enrichment regeneration (P10-EXIT-03).
+    """
+    raw_ts = incident.timestamp
+    if isinstance(raw_ts, datetime.datetime):
+        aware_ts = raw_ts.replace(tzinfo=datetime.UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(datetime.UTC)
+        timestamp_str = aware_ts.isoformat().replace("+00:00", "Z")
+    else:
+        timestamp_str = str(raw_ts or "")
+
+    persisted_threat = (
+        dict(incident.threat_intel)
+        if isinstance(incident.threat_intel, dict)
+        else (dict(fallback_threat_intel) if isinstance(fallback_threat_intel, dict) else {})
+    )
+    persisted_bd = persisted_threat.get("risk_breakdown", {})
+    report_ver = int(getattr(incident, "report_content_version", 1) or 1)
+    return {
+        "incident_id": str(incident.incident_id),
+        "timestamp": timestamp_str,
+        "attack_classification": str(incident.attack_classification),
+        "risk_category": str(incident.risk_category),
+        "risk_score": int(incident.risk_score),
+        "risk_policy_version": str(
+            persisted_threat.get("risk_policy_version", fallback_policy_version)
+        ),
+        "risk_breakdown": dict(persisted_bd) if hasattr(persisted_bd, "items") else persisted_bd,
+        "batch_fingerprint": str(
+            persisted_threat.get("batch_fingerprint", fallback_batch_fingerprint)
+        ),
+        "threat_intel": persisted_threat,
+        "mitigation_plan": list(incident.mitigation_plan or []),
+        "anomalous_events_count": int(incident.anomalous_events_count or 0),
+        "idempotency_key": str(incident.idempotency_key),
+        "report_content_version": report_ver,
+    }
 
 
 def log_incident(incident_data: dict[str, Any]) -> None:
@@ -407,9 +708,11 @@ def extract_event_source(event_data: dict[str, Any]) -> str:
 
 
 def extract_or_compute_raw_hash(event_data: dict[str, Any]) -> str:
-    """Extracts valid 64-char hex hash or delegates to canonical `compute_raw_event_hash()`."""
+    """Validates strict 64-char hex SHA-256 or delegates to canonical `compute_raw_event_hash()`."""
     raw_hash = event_data.get("raw_event_hash")
-    if isinstance(raw_hash, str) and len(raw_hash.strip()) == 64:
+    if raw_hash is not None:
+        if not isinstance(raw_hash, str) or not _HEX_64_RE.fullmatch(raw_hash.strip()):
+            raise ValueError("Invalid raw_event_hash: must be a 64-character hex SHA-256 string.")
         return raw_hash.strip().lower()
     hash_source = {k: v for k, v in event_data.items() if k != "raw_event_hash"}
     return compute_raw_event_hash(hash_source)
@@ -520,8 +823,6 @@ def _record_artifact_failure_if_absent(
     error_code: str,
 ) -> None:
     """Records a FAILED artifact row only if no row exists (never clobbers AVAILABLE)."""
-    from sqlalchemy.exc import IntegrityError
-
     try:
         with session_factory() as session:
             row = session.execute(
@@ -550,10 +851,11 @@ def _record_artifact_failure_if_absent(
                     session.rollback()
     except Exception as exc:
         logger.warning(
-            "Failed to persist artifact failure status for %s/%s (%s).",
+            "Failed to persist artifact failure status for %s/%s (%s): %s",
             incident_id,
             fmt,
             type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
         )
 
 
@@ -563,14 +865,28 @@ def save_report_artifacts(
     *,
     content_version: int = 1,
     session_factory: Any | None = None,
+    allow_filesystem_only: bool = False,
 ) -> dict[str, str]:
-    """Saves JSON and PDF report artifacts atomically without database failure coupling."""
+    """Saves JSON and PDF report artifacts atomically via DB-backed `report_artifacts` pointers.
+
+    Normal runtime execution MUST pass `session_factory`. Standalone filesystem-only mode
+    requires explicit `allow_filesystem_only=True` (P10-EXIT-03).
+    """
+    if session_factory is None and not allow_filesystem_only:
+        raise ValueError(
+            "save_report_artifacts requires an authoritative session_factory; "
+            "pass allow_filesystem_only=True only for explicit standalone filesystem mode."
+        )
+
     authoritative_id = str(report_content.get("incident_id", "UNKNOWN"))
     statuses: dict[str, str] = {"json": "FAILED", "pdf": "FAILED"}
+    collector = get_metrics_collector()
 
-    # 1. Save JSON report artifact (atomic temp + fsync + replace; immutable versioned if session_factory given)
+    # 1. Save JSON report artifact (independent of PDF)
     try:
-        json_bytes = json.dumps(report_content, indent=4, ensure_ascii=False).encode("utf-8")
+        json_bytes = json.dumps(
+            report_content, indent=4, sort_keys=True, ensure_ascii=False
+        ).encode("utf-8")
         if session_factory is not None:
             res_j = publish_report_artifact_atomic(
                 incident_id=authoritative_id,
@@ -582,17 +898,21 @@ def save_report_artifacts(
             statuses["json"] = str(res_j["status"])
         else:
             json_path = resolve_safe_report_path(authoritative_id, "json")
-            _write_bytes_safely(json_path, json_bytes)
+            _write_bytes_safely(json_path, json_bytes, no_clobber=False)
             statuses["json"] = "AVAILABLE"
     except Exception as exc:
         logger.warning(
-            "Failed to write JSON report artifact (%s).",
+            "Failed to write JSON report artifact (%s): %s",
             type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
         )
         if session_factory is not None:
-            _record_artifact_failure_if_absent(session_factory, authoritative_id, "json", type(exc).__name__)
+            _record_artifact_failure_if_absent(
+                session_factory, authoritative_id, "json", type(exc).__name__
+            )
+    collector.record_report_publication("json", statuses["json"])
 
-    # 2. Save PDF report artifact (independent of JSON; Unicode-safe when font present)
+    # 2. Save PDF report artifact (independent of JSON; strict Unicode glyph verification)
     try:
         pdf_bytes = render_incident_pdf_bytes(report_content, mitigation_plan)
         if session_factory is not None:
@@ -606,24 +926,29 @@ def save_report_artifacts(
             statuses["pdf"] = str(res_p["status"])
         else:
             pdf_path = resolve_safe_report_path(authoritative_id, "pdf")
-            _write_bytes_safely(pdf_path, pdf_bytes)
+            _write_bytes_safely(pdf_path, pdf_bytes, no_clobber=False)
             statuses["pdf"] = "AVAILABLE"
-    except UnicodeEncodeError:
-        statuses["pdf"] = "FAILED:UNICODE_FONT_UNAVAILABLE"
-        logger.warning("Failed to render PDF report artifact (UNICODE_FONT_UNAVAILABLE).")
+    except UnicodeEncodeError as u_exc:
+        reason = (
+            "UNICODE_GLYPH_UNSUPPORTED"
+            if "UNICODE_GLYPH_UNSUPPORTED" in str(u_exc)
+            else "UNICODE_FONT_UNAVAILABLE"
+        )
+        statuses["pdf"] = f"FAILED:{reason}"
+        logger.warning("Failed to render PDF report artifact (%s).", reason)
         if session_factory is not None:
-            _record_artifact_failure_if_absent(
-                session_factory, authoritative_id, "pdf", "UNICODE_FONT_UNAVAILABLE"
-            )
+            _record_artifact_failure_if_absent(session_factory, authoritative_id, "pdf", reason)
     except Exception as exc:
         logger.warning(
-            "Failed to render PDF report artifact (%s).",
+            "Failed to render PDF report artifact (%s): %s",
             type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
         )
         if session_factory is not None:
             _record_artifact_failure_if_absent(
                 session_factory, authoritative_id, "pdf", type(exc).__name__
             )
+    collector.record_report_publication("pdf", statuses["pdf"])
 
     return statuses
 
@@ -636,16 +961,20 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
     candidate_incident_id = f"ZYLAR-INC-{uuid.uuid4().hex[:16].upper()}"
     now_utc = datetime.datetime.now(datetime.UTC)
 
-    # 1. Parse and extract constituent events canonically
+    # 1. Parse, validate, and canonically deduplicate constituent events (P10-EXIT-06)
     anomalies = state.get("anomalies") or []
-    event_refs: list[EventRefData] = []
+    event_refs_by_key: dict[tuple[str, str], EventRefData] = {}
     event_identity_tuples: list[tuple[str, str, str, int]] = []
+    legacy_sigs_canonical: list[str] = []
+    legacy_sigs_pipe: list[str] = []
+    legacy_raw_hashes_by_ref: dict[tuple[str, str], set[str]] = {}
 
     for a in anomalies:
         raw_hash = extract_or_compute_raw_hash(a)
         event_src = extract_event_source(a)
         source_event_id = derive_event_reference_id(a, event_src, raw_hash)
         event_ts = parse_event_timestamp(a.get("timestamp"), event_id=source_event_id)
+        ts_us = _datetime_to_utc_micros(event_ts)
         source_ip = str(a["source_ip"]).strip() if a.get("source_ip") else None
         dest_port = parse_valid_port(a.get("destination_port"))
         user_id = (
@@ -654,34 +983,80 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             else None
         )
 
-        event_identity_tuples.append(
-            (event_src, source_event_id, raw_hash, _datetime_to_utc_micros(event_ts))
+        ref_obj = EventRefData(
+            event_source=event_src,
+            source_event_id=source_event_id,
+            raw_event_hash=raw_hash,
+            event_timestamp=event_ts,
+            source_ip=source_ip,
+            destination_port=dest_port,
+            user_identifier=user_id,
         )
+        dedup_key = (event_src, source_event_id)
+        existing_ref = event_refs_by_key.get(dedup_key)
+        if existing_ref is not None:
+            if existing_ref != ref_obj:
+                raise ValueError(
+                    f"Conflicting duplicate event reference '{event_src}:{source_event_id}' in batch."
+                )
+            continue
+        event_refs_by_key[dedup_key] = ref_obj
 
-        event_refs.append(
-            EventRefData(
-                event_source=event_src,
+        event_identity_tuples.append((event_src, source_event_id, raw_hash, ts_us))
+        legacy_sigs_canonical.append(
+            compute_canonical_event_signature(
+                event_src=event_src,
                 source_event_id=source_event_id,
-                raw_event_hash=raw_hash,
-                event_timestamp=event_ts,
+                raw_hash=raw_hash,
+                event_ts=event_ts,
+                source_ip=source_ip,
+                destination_port=dest_port,
+                user_identifier=user_id,
+            )
+        )
+        legacy_pipe_hash = compute_legacy_phase9_raw_event_hash(a)
+        legacy_raw_hashes_by_ref.setdefault(dedup_key, set()).add(legacy_pipe_hash)
+        legacy_sigs_pipe.append(
+            compute_canonical_event_signature(
+                event_src=event_src,
+                source_event_id=source_event_id,
+                raw_hash=legacy_pipe_hash,
+                event_ts=event_ts,
                 source_ip=source_ip,
                 destination_port=dest_port,
                 user_identifier=user_id,
             )
         )
 
+    event_refs = sorted(
+        event_refs_by_key.values(),
+        key=lambda r: (r.event_source, r.source_event_id),
+    )
+
     # 2. Establish stable, LLM-independent deterministic idempotency key (no UUID fallback)
-    idempotency_key = state.get("idempotency_key")
-    if not idempotency_key:
-        det_res = state.get("detection_result")
-        det_rule_id = (
-            det_res.get("primary_rule_id")
-            if isinstance(det_res, dict) and det_res.get("primary_rule_id")
-            else None
-        )
+    explicit_key = state.get("idempotency_key")
+    det_res = state.get("detection_result")
+    det_rule_id = (
+        str(det_res.get("primary_rule_id")).strip()
+        if isinstance(det_res, dict) and det_res.get("primary_rule_id")
+        else None
+    )
+    classification = str(state.get("attack_classification") or "Unknown")
+    if explicit_key:
+        idempotency_key = str(explicit_key)
+        is_canonical_auto_key = False
+        legacy_keys: list[str] = []
+    else:
         idempotency_key = compute_incident_idempotency_key(
             event_identity_tuples,
-            deterministic_rule_id=str(det_rule_id) if det_rule_id else None,
+            deterministic_rule_id=det_rule_id,
+        )
+        is_canonical_auto_key = True
+        legacy_keys = sorted(
+            {
+                compute_legacy_phase9_idempotency_key(classification, legacy_sigs_pipe),
+                compute_legacy_phase9_idempotency_key(classification, legacy_sigs_canonical),
+            }
         )
 
     # 3. Build validated DTO
@@ -698,6 +1073,8 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
     if "risk_breakdown" in state:
         bd = state["risk_breakdown"]
         threat_dict["risk_breakdown"] = dict(bd) if hasattr(bd, "items") else bd
+    if det_rule_id:
+        threat_dict["primary_rule_id"] = det_rule_id
     batch_fingerprint = compute_canonical_batch_fingerprint(anomalies)
     threat_dict["batch_fingerprint"] = batch_fingerprint
 
@@ -705,16 +1082,20 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
         incident_id=candidate_incident_id,
         idempotency_key=idempotency_key,
         timestamp=now_utc,
-        attack_classification=str(state.get("attack_classification") or "Unknown"),
+        attack_classification=classification,
         risk_score=int(state.get("risk_score", 0)),
         risk_category=str(state.get("risk_category") or "Low"),
         mitigation_plan=list(state.get("mitigation_plan") or []),
         threat_intel=threat_dict,
-        anomalous_events_count=len(state.get("anomalies", [])),
+        anomalous_events_count=len(event_refs),
         status="NEW",
         event_refs=event_refs,
         actor=str(state.get("actor") or "zylar-pipeline"),
         correlation_id=str(state.get("correlation_id") or ""),
+        is_canonical_auto_key=is_canonical_auto_key,
+        legacy_idempotency_keys=legacy_keys,
+        legacy_raw_hashes_by_ref=legacy_raw_hashes_by_ref if is_canonical_auto_key else {},
+        primary_rule_id=det_rule_id,
     )
 
     # If persistence is deferred (e.g. caller manages atomic boundary with checkpoint),
@@ -735,6 +1116,7 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             "mitigation_plan": incident_dto.mitigation_plan,
             "anomalous_events_count": incident_dto.anomalous_events_count,
             "idempotency_key": idempotency_key,
+            "report_content_version": 1,
         }
         return {
             "incident_id": candidate_incident_id,
@@ -745,7 +1127,9 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
         }
 
     # Immediate persistence path (explicit commit required by UnitOfWork contract)
-    with UnitOfWork() as uow:
+    provided_sf = state.get("session_factory")
+    with UnitOfWork(provided_sf) as uow:
+        active_sf = uow.session_factory
         result = uow.persist_incident_lifecycle(
             incident_dto,
             source_ips=state.get("contributing_ips"),
@@ -757,34 +1141,30 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
     if not result.created:
         logger.info(
             "Replay detected for idempotency key '%s'; reusing existing incident '%s'",
-            idempotency_key,
+            result.idempotency_key,
             authoritative_id,
         )
 
-    timestamp_str = result.incident.timestamp.isoformat().replace("+00:00", "Z")
-    persisted_threat = (
-        result.incident.threat_intel if isinstance(result.incident.threat_intel, dict) else {}
+    report_content = build_report_content_from_incident(
+        result.incident,
+        fallback_threat_intel=incident_dto.threat_intel,
+        fallback_policy_version=str(state.get("risk_policy_version", "risk-policy-v1")),
+        fallback_batch_fingerprint=batch_fingerprint,
     )
 
-    persisted_bd = persisted_threat.get("risk_breakdown", state.get("risk_breakdown", {}))
-    report_content = {
-        "incident_id": authoritative_id,
-        "timestamp": timestamp_str,
-        "attack_classification": result.incident.attack_classification,
-        "risk_category": result.incident.risk_category,
-        "risk_score": result.incident.risk_score,
-        "risk_policy_version": str(
-            persisted_threat.get(
-                "risk_policy_version", state.get("risk_policy_version", "risk-policy-v1")
-            )
-        ),
-        "risk_breakdown": dict(persisted_bd) if hasattr(persisted_bd, "items") else persisted_bd,
-        "batch_fingerprint": str(persisted_threat.get("batch_fingerprint", batch_fingerprint)),
-        "threat_intel": result.incident.threat_intel,
-        "mitigation_plan": result.incident.mitigation_plan,
-        "anomalous_events_count": result.incident.anomalous_events_count,
-        "idempotency_key": idempotency_key,
-    }
-
-    save_report_artifacts(report_content, result.incident.mitigation_plan)
+    # Post-commit artifact publication errors are isolated and never fail incident creation.
+    try:
+        save_report_artifacts(
+            report_content,
+            list(result.incident.mitigation_plan or []),
+            content_version=int(getattr(result.incident, "report_content_version", 1) or 1),
+            session_factory=active_sf,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Post-commit report artifact publication failed for %s (%s): %s",
+            authoritative_id,
+            type(exc).__name__,
+            sanitize_exception_message(exc, max_len=256),
+        )
     return {"incident_id": authoritative_id, "report_content": report_content}
