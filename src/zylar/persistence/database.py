@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import threading
 import urllib.parse
 from collections.abc import Generator
@@ -9,6 +8,7 @@ from contextlib import contextmanager
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from zylar.core.redaction import redact_url_for_log, sanitize_exception_message
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.exceptions import (
     DatabaseConfigurationError,
@@ -17,73 +17,18 @@ from zylar.persistence.exceptions import (
 
 
 def _redact_url_for_log(raw_url: str, *, fallback: str = "[redacted-url]") -> str:
-    """Masks passwords, IPv6-safely formats hosts, and redacts sensitive query parameters."""
-    _sensitive_q = ("password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "sslpassword", "sslkey", "credential", "sig")
-    try:
-        parsed = urllib.parse.urlsplit(raw_url)
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        port_str = f":{parsed.port}" if parsed.port is not None else ""
-        if parsed.password is not None:
-            user = parsed.username or ""
-            netloc = f"{user}:***@{host}{port_str}"
-        else:
-            netloc = parsed.netloc
-        query = parsed.query
-        if query:
-            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
-            redacted_pairs = [
-                (k, "***" if any(s in k.lower() for s in _sensitive_q) else v)
-                for k, v in pairs
-            ]
-            query = urllib.parse.urlencode(redacted_pairs)
-        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
-    except Exception:
-        return fallback
+    """Delegates URL redaction to the single shared redaction module."""
+    return redact_url_for_log(raw_url, fallback=fallback)
 
 
 def sanitize_db_url(url: str) -> str:
     """Masks database passwords, sensitive query params, and IPv6-safe hosts from URLs."""
-    return _redact_url_for_log(url, fallback="[redacted-database-url]")
+    return redact_url_for_log(url, fallback="[redacted-database-url]")
 
 
 def sanitize_error_message(exc: Exception, raw_url: str | None = None) -> str:
-    """Strips database credentials, decoded passwords, and sensitive query params from errors."""
-    msg = str(exc)
-    if raw_url:
-        secrets_to_scrub: set[str] = set()
-        try:
-            parsed = urllib.parse.urlsplit(raw_url)
-            if parsed.password:
-                secrets_to_scrub.add(parsed.password)
-                secrets_to_scrub.add(urllib.parse.unquote(parsed.password))
-        except Exception:
-            pass
-        try:
-            from sqlalchemy.engine import make_url
-
-            sa_url = make_url(raw_url)
-            if sa_url.password:
-                secrets_to_scrub.add(sa_url.password)
-                secrets_to_scrub.add(urllib.parse.unquote(sa_url.password))
-        except Exception:
-            pass
-        for s in sorted(secrets_to_scrub, key=len, reverse=True):
-            if s:
-                msg = msg.replace(s, "***")
-    msg = re.sub(
-        r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@]+:)([^\s]+)(@)",
-        r"\1***\3",
-        msg,
-    )
-    msg = re.sub(
-        r"((?:password|passwd|pwd|sslpassword|token|secret)\s*=\s*)[^\s&;]+",
-        r"\1***",
-        msg,
-        flags=re.IGNORECASE,
-    )
-    return msg
+    """Strips database credentials, decoded passwords, SQL params, and sensitive query params."""
+    return sanitize_exception_message(exc, raw_url=raw_url)
 
 
 class DatabaseManager:

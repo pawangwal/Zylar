@@ -337,12 +337,10 @@ def require_roles(*allowed_roles: Role | str) -> Callable[..., UserPrincipal]:
     return role_checker
 
 
-_URL_PASSWORD_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@]+:)([^\s@]+)(@)")
-_BEARER_TOKEN_RE = re.compile(r"((?:Bearer|ApiKey|Basic)\s+)[A-Za-z0-9_\-\.\+/=:\%]+", re.IGNORECASE)
-_KV_SECRET_RE = re.compile(
-    r"""(["']?(?:password|passwd|pwd|secret|token|api_?key|sslpassword|passfile|signing_?key|credential|authorization)["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&"']+)""",
-    re.IGNORECASE,
-)
+def _sanitize_string(s: str, max_str_len: int = 1024) -> str:
+    from zylar.core.redaction import sanitize_text
+
+    return sanitize_text(s, max_len=max_str_len, strip_sql=True)
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -360,17 +358,6 @@ def _is_sensitive_key(key: str) -> bool:
             "authorization",
         )
     )
-
-
-def _sanitize_string(s: str, max_str_len: int = 1024) -> str:
-    redacted = _URL_PASSWORD_RE.sub(r"\1***\3", s)
-    redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _KV_SECRET_RE.sub(r"\1[REDACTED]", redacted)
-    suffix = "...[TRUNCATED]"
-    if len(redacted) > max_str_len:
-        prefix_len = max(0, max_str_len - len(suffix))
-        return redacted[:prefix_len] + suffix
-    return redacted
 
 
 def sanitize_audit_details(

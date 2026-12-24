@@ -84,6 +84,7 @@ CRITICAL_TABLES: tuple[str, ...] = (
     "dead_letter_events",
     "users",
     "worker_instances",
+    "report_artifacts",
     "alembic_version",
 )
 
@@ -99,6 +100,7 @@ _TABLE_DIGEST_ORDER_COLUMNS: dict[str, str] = {
     "dead_letter_events": "id",
     "users": "id",
     "worker_instances": "worker_instance_id",
+    "report_artifacts": "id",
     "alembic_version": "version_num",
 }
 
@@ -419,15 +421,20 @@ def _psycopg_connect_via_pgpass(
     pgpass_path: Path,
     autocommit: bool = False,
     connect_timeout: int = 10,
+    statement_timeout_ms: int = 30000,
+    lock_timeout_ms: int = 10000,
 ) -> psycopg.Connection[Any]:
-    """Connects with psycopg using explicit `passfile` and zero plaintext password in DSN/env."""
+    """Connects with psycopg using explicit `passfile`, bounded timeouts, and zero DSN password."""
+    stmt_ms = max(1000, int(statement_timeout_ms))
+    lock_ms = max(1000, int(lock_timeout_ms))
     return psycopg.connect(
         host=host,
         port=port,
         dbname=database,
         user=username,
         passfile=str(pgpass_path),
-        connect_timeout=connect_timeout,
+        connect_timeout=max(1, min(10, int(connect_timeout))),
+        options=f"-c statement_timeout={stmt_ms} -c lock_timeout={lock_ms}",
         autocommit=autocommit,
     )
 
@@ -504,6 +511,10 @@ def run_drill(
     pgpass_path: Path | None = None
     dump_file: Path | None = None
     target_db_created = False
+    primary_error: BaseException | None = None
+    drill_succeeded = False
+    stmt_timeout_ms = max(1000, min(int(command_timeout_seconds * 1000), 3_600_000))
+    lock_timeout_ms = max(1000, min(stmt_timeout_ms, 30_000))
 
     try:
         # 1. Create restricted 0o700 staging dir, 0o600 PGPASSFILE, and 0o600 dump file
@@ -535,6 +546,8 @@ def run_drill(
             database=source_db,
             username=username,
             pgpass_path=pgpass_path,
+            statement_timeout_ms=stmt_timeout_ms,
+            lock_timeout_ms=lock_timeout_ms,
         ) as src_conn:
             with src_conn.cursor() as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -604,6 +617,8 @@ def run_drill(
             username=username,
             pgpass_path=pgpass_path,
             autocommit=True,
+            statement_timeout_ms=stmt_timeout_ms,
+            lock_timeout_ms=lock_timeout_ms,
         ) as admin_conn:
             with admin_conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (target_db,))
@@ -654,6 +669,8 @@ def run_drill(
             database=target_db,
             username=username,
             pgpass_path=pgpass_path,
+            statement_timeout_ms=stmt_timeout_ms,
+            lock_timeout_ms=lock_timeout_ms,
         ) as target_conn:
             with target_conn.cursor() as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -678,10 +695,14 @@ def run_drill(
             run_data_smoke_test(target_conn)
             logger.info("Data smoke test succeeded.")
 
-        logger.info("Disaster recovery verification drill completed successfully.")
-        return True
+        drill_succeeded = True
+
+    except BaseException as exc:
+        primary_error = exc
+        raise
 
     finally:
+        cleanup_errors: list[str] = []
         # Clean up target DB ONLY if created by this run
         if target_db_created and pgpass_path is not None and pgpass_path.exists():
             try:
@@ -692,6 +713,8 @@ def run_drill(
                     username=username,
                     pgpass_path=pgpass_path,
                     autocommit=True,
+                    statement_timeout_ms=min(stmt_timeout_ms, 30_000),
+                    lock_timeout_ms=lock_timeout_ms,
                 ) as admin_conn:
                     with admin_conn.cursor() as cur:
                         cur.execute(
@@ -701,32 +724,52 @@ def run_drill(
                         )
                 logger.info("Torn down verification target database %s.", target_db)
             except Exception as exc:
-                logger.warning(
-                    "Failed to teardown verification database '%s': %s",
-                    target_db,
-                    redact_sensitive_text(str(exc), extra_secrets=secrets_to_redact),
+                msg = (
+                    f"Failed to teardown verification database '{target_db}': "
+                    f"{redact_sensitive_text(str(exc), extra_secrets=secrets_to_redact)}"
                 )
+                cleanup_errors.append(msg)
+                logger.error("%s", msg)
+        elif target_db_created:
+            msg = f"Cannot teardown verification database '{target_db}': PGPASSFILE missing."
+            cleanup_errors.append(msg)
+            logger.error("%s", msg)
 
-        # Always delete dump file, PGPASSFILE, and staging directory
+        # Always delete dump file, PGPASSFILE, and staging directory (fail if any remain!)
         for fpath in (dump_file, pgpass_path):
             if fpath is not None:
                 try:
                     fpath.unlink(missing_ok=True)
+                    if fpath.exists():
+                        msg = f"Temporary drill file still present after unlink: '{fpath.name}'."
+                        cleanup_errors.append(msg)
+                        logger.error("%s", msg)
                 except OSError as exc:
-                    logger.warning(
-                        "Failed to remove temporary drill file '%s': %s",
-                        fpath.name,
-                        type(exc).__name__,
-                    )
+                    msg = f"Failed to remove temporary drill file '{fpath.name}': {type(exc).__name__}"
+                    cleanup_errors.append(msg)
+                    logger.error("%s", msg)
         if staging_dir is not None:
             try:
                 staging_dir.rmdir()
+                if staging_dir.exists():
+                    msg = f"Temporary drill staging directory still present: '{staging_dir.name}'."
+                    cleanup_errors.append(msg)
+                    logger.error("%s", msg)
             except OSError as exc:
-                logger.warning(
-                    "Failed to remove temporary drill staging directory '%s': %s",
-                    staging_dir.name,
-                    type(exc).__name__,
-                )
+                msg = f"Failed to remove temporary drill staging directory '{staging_dir.name}': {type(exc).__name__}"
+                cleanup_errors.append(msg)
+                logger.error("%s", msg)
+
+        # Preserve primary error when cleanup also fails; fail closed when body succeeded!
+        if primary_error is None and drill_succeeded and cleanup_errors:
+            raise RuntimeError(
+                "Disaster recovery drill mandatory cleanup failed: " + "; ".join(cleanup_errors)
+            )
+
+    if drill_succeeded:
+        logger.info("Disaster recovery verification drill completed successfully.")
+        return True
+    return False
 
 
 def main() -> int:

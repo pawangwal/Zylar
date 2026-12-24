@@ -14,7 +14,6 @@ import json
 import os
 import re
 import subprocess
-import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -90,16 +89,6 @@ _ALLOWLISTED_CHILD_ENV_KEYS: tuple[str, ...] = (
 )
 
 _PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
-_URL_USERINFO_PW_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/?#\s]+:)([^/?#\s]+)(@)")
-_URL_QUERY_SECRET_RE = re.compile(
-    r"([?&](?:password|passwd|sslpassword|secret|token|api_?key|passfile)=)([^&\s]+)",
-    re.IGNORECASE,
-)
-_AUTH_HEADER_RE = re.compile(r"((?:Bearer|Basic|ApiKey)\s+)[A-Za-z0-9_\-\.=+/]+", re.IGNORECASE)
-_KV_SECRET_RE = re.compile(
-    r"((?:password|passwd|sslpassword|secret|token|api_?key)\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'&]+)",
-    re.IGNORECASE,
-)
 
 DRILL_ISOLATION_LABEL_KEY = "zylar.drill.isolation"
 DRILL_RUN_ID_LABEL_KEY = "zylar.drill.run_id"
@@ -208,21 +197,10 @@ def redact_sensitive_text(
     extra_secrets: Sequence[str] = (),
     max_len: int = 2000,
 ) -> str:
-    """Redacts URL passwords, query-param secrets, auth headers, KV secrets, and literal secret values."""
-    redacted = str(text or "")
-    for secret in extra_secrets:
-        if secret:
-            redacted = redacted.replace(secret, "[REDACTED]")
-            encoded = urllib.parse.quote(secret, safe="")
-            if encoded and encoded != secret:
-                redacted = redacted.replace(encoded, "[REDACTED]")
-    redacted = _URL_USERINFO_PW_RE.sub(r"\1***\3", redacted)
-    redacted = _URL_QUERY_SECRET_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _KV_SECRET_RE.sub(r"\1[REDACTED]", redacted)
-    if len(redacted) > max_len:
-        redacted = redacted[:max_len] + "...[truncated]"
-    return redacted
+    """Delegates redaction to shared `zylar.core.redaction.sanitize_text` (single source of truth)."""
+    from zylar.core.redaction import sanitize_text
+
+    return sanitize_text(text, extra_secrets=extra_secrets, max_len=max_len, strip_sql=True)
 
 
 def redact_db_url(raw_url: str) -> str:
