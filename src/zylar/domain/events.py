@@ -16,17 +16,44 @@ _HEX_64_PATTERN = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
 def _nfc_normalize_value(value: Any) -> Any:
-    """Recursively applies Unicode NFC normalization to strings and dict keys."""
+    """Recursively applies Unicode NFC normalization to strings and dict keys.
+
+    Raises `ValueError` on NFC dictionary-key collision (e.g. `'e\\u0301'` vs `'\\u00e9'`)
+    rather than silently dropping one key's value.
+    """
     if isinstance(value, str):
         return unicodedata.normalize("NFC", value)
     if isinstance(value, dict):
-        return {
-            _nfc_normalize_value(str(k)): _nfc_normalize_value(v)
-            for k, v in value.items()
-        }
+        result: dict[str, Any] = {}
+        for k, v in value.items():
+            norm_k = _nfc_normalize_value(str(k))
+            if norm_k in result:
+                raise ValueError(
+                    f"Unicode NFC dictionary key collision detected for normalized key {norm_k!r}."
+                )
+            result[norm_k] = _nfc_normalize_value(v)
+        return result
     if isinstance(value, (list, tuple)):
         return [_nfc_normalize_value(v) for v in value]
     return value
+
+
+def compute_legacy_phase9_raw_event_hash(data: dict[str, Any]) -> str:
+    """Reproduces Phase 9 (`d8c9c49`) pipe-delimited raw event SHA-256 strictly for replay lookup."""
+    hash_keys = sorted(k for k in data if k != "raw_event_hash")
+    canonical_repr = "|".join(f"{k}:{data[k]}" for k in hash_keys)
+    return hashlib.sha256(canonical_repr.encode("utf-8")).hexdigest()
+
+
+def compute_legacy_phase9_idempotency_key(
+    attack_classification: str,
+    canonical_signatures: Sequence[str],
+) -> str:
+    """Reproduces Phase 9 (`d8c9c49`) `batch:<classification>:<sha256[:24]>` key for replay lookup."""
+    sorted_sigs = sorted(canonical_signatures)
+    sig_digest = hashlib.sha256("||".join(sorted_sigs).encode("utf-8")).hexdigest()[:24]
+    cls_val = str(attack_classification or "Unknown")
+    return f"batch:{cls_val}:{sig_digest}"
 
 
 def compute_raw_event_hash(data: Any) -> str:
@@ -67,17 +94,22 @@ def compute_incident_idempotency_key(
         raise ValueError(
             "Cannot derive deterministic idempotency_key without constituent events."
         )
-    canonical_events = sorted(
-        {
+    normalized_tuples: set[tuple[str, str, str, int]] = set()
+    for src, eid, h, ts_us in event_tuples:
+        clean_hash = str(h).strip().lower()
+        if not _HEX_64_PATTERN.fullmatch(clean_hash):
+            raise ValueError(
+                "Invalid raw_event_hash in idempotency key derivation: expected 64-char hex SHA-256."
+            )
+        normalized_tuples.add(
             (
                 unicodedata.normalize("NFC", src.strip()),
                 unicodedata.normalize("NFC", eid.strip()),
-                h.strip().lower(),
+                clean_hash,
                 int(ts_us),
             )
-            for src, eid, h, ts_us in event_tuples
-        }
-    )
+        )
+    canonical_events = sorted(normalized_tuples)
     body: dict[str, Any] = {"events": [list(t) for t in canonical_events]}
     if deterministic_rule_id and deterministic_rule_id.strip():
         body["rule_id"] = unicodedata.normalize("NFC", deterministic_rule_id.strip())

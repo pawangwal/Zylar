@@ -63,6 +63,9 @@ class IncidentModel(Base):
     enrichment_attempts: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    enrichment_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
     enrichment_next_retry_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -71,6 +74,9 @@ class IncidentModel(Base):
         DateTime(timezone=True), nullable=True
     )
     enrichment_last_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    report_content_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -83,6 +89,8 @@ class IncidentModel(Base):
         kwargs.setdefault("status", "NEW")
         kwargs.setdefault("enrichment_status", "PENDING")
         kwargs.setdefault("enrichment_attempts", 0)
+        kwargs.setdefault("enrichment_generation", 0)
+        kwargs.setdefault("report_content_version", 1)
         kwargs.setdefault("anomalous_events_count", 0)
         kwargs.setdefault("mitigation_plan", [])
         kwargs.setdefault("threat_intel", {})
@@ -116,6 +124,14 @@ class IncidentModel(Base):
         CheckConstraint(
             "enrichment_attempts >= 0",
             name="chk_incidents_enrichment_attempts_nonneg",
+        ),
+        CheckConstraint(
+            "enrichment_generation >= 0",
+            name="chk_incidents_enrichment_generation_nonneg",
+        ),
+        CheckConstraint(
+            "report_content_version >= 1",
+            name="chk_incidents_report_content_version_pos",
         ),
         CheckConstraint("length(trim(incident_id)) > 0", name="chk_incidents_id_not_blank"),
         CheckConstraint(
@@ -330,6 +346,10 @@ class DeadLetterEventModel(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     stream_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     source_doc_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    id_provenance: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="legacy_pk", server_default=text("'legacy_pk'")
+    )
+    legacy_source_doc_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     event_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     raw_event_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     raw_payload: Mapped[dict[str, Any]] = mapped_column(
@@ -353,6 +373,10 @@ class DeadLetterEventModel(Base):
         CheckConstraint("length(trim(stream_id)) > 0", name="chk_dead_letter_stream_not_blank"),
         CheckConstraint(
             "length(trim(source_doc_id)) > 0", name="chk_dead_letter_source_doc_not_blank"
+        ),
+        CheckConstraint(
+            "id_provenance IN ('es_doc_id', 'es_doc_id_hash', 'payload_hash', 'legacy_pk', 'legacy_ambiguous')",
+            name="chk_dead_letter_id_provenance",
         ),
         CheckConstraint("length(trim(raw_event_hash)) > 0", name="chk_dead_letter_hash_not_blank"),
         Index("ix_dead_letter_stream_quarantine", "stream_id", "quarantined_at"),

@@ -8,6 +8,37 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from zylar.persistence.models import IncidentModel
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _datetime_to_utc_micros(ts: datetime) -> int:
+    aware = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+    delta = aware - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _ref_base_identity(r: Any) -> tuple[str, str, int, str | None, int | None, str | None]:
+    return (
+        r.event_source,
+        r.source_event_id,
+        _datetime_to_utc_micros(r.event_timestamp),
+        r.source_ip,
+        r.destination_port,
+        r.user_identifier,
+    )
+
+
+def _ref_full_identity(r: Any) -> tuple[str, str, str, int, str | None, int | None, str | None]:
+    return (
+        r.event_source,
+        r.source_event_id,
+        str(r.raw_event_hash or "").strip().lower(),
+        _datetime_to_utc_micros(r.event_timestamp),
+        r.source_ip,
+        r.destination_port,
+        r.user_identifier,
+    )
+
 
 @dataclass(frozen=True)
 class EventRefData:
@@ -39,43 +70,87 @@ class IncidentCreate:
     event_refs: list[EventRefData] = field(default_factory=list)
     actor: str = "zylar-pipeline"
     correlation_id: str = ""
+    # `is_canonical_auto_key=True` identifies pipeline-derived `inc:v1:` keys (enables
+    # historical Phase 9 `batch:` replay via `matches_legacy_incident()`). Explicit caller
+    # keys enforce strict `attack_classification`, `risk_score`, `risk_category`, and ref matching.
+    is_canonical_auto_key: bool = False
+    legacy_idempotency_keys: list[str] = field(default_factory=list)
+    legacy_raw_hashes_by_ref: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    primary_rule_id: str | None = None
 
     def matches_existing(self, existing: IncidentModel) -> bool:
         """Determines whether an existing incident matches this creation payload.
 
-        Compares deterministic authoritative fields using exact UTC microsecond event
-        timestamps. Advisory LLM-generated fields (`mitigation_plan`, `threat_intel`)
-        are intentionally excluded so harmless enrichment drift never breaks idempotent replay.
+        - Explicit caller-provided keys (`is_canonical_auto_key=False`): enforce strict match on
+          `attack_classification`, `risk_score`, `risk_category`, `anomalous_events_count`,
+          and full constituent event references (UTC microsecond timestamps).
+        - Auto-generated canonical keys (`is_canonical_auto_key=True`, `inc:v1:`): enforce match
+          on `risk_score`, `risk_category`, `anomalous_events_count`, and full constituent event
+          references (preserving existing `test_generate_report_node_canonical_batch_replay_and_conflict`
+          contract); historical Phase 9 `batch:` replay uses `matches_legacy_incident()`, which
+          tolerates recurrence/policy drift across versions.
         """
+        if existing.anomalous_events_count != self.anomalous_events_count:
+            return False
+
+        if not self.is_canonical_auto_key and existing.attack_classification != self.attack_classification:
+            return False
+
         if (
-            existing.anomalous_events_count != self.anomalous_events_count
-            or existing.risk_score != self.risk_score
+            existing.risk_score != self.risk_score
             or existing.risk_category != self.risk_category
         ):
             return False
 
-        epoch = datetime(1970, 1, 1, tzinfo=UTC)
-
-        def _ref_identity(
-            r: Any,
-        ) -> tuple[str, str, str, int, str | None, int | None, str | None]:
-            ts = r.event_timestamp
-            aware = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
-            delta = aware - epoch
-            ts_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
-            return (
-                r.event_source,
-                r.source_event_id,
-                r.raw_event_hash,
-                ts_us,
-                r.source_ip,
-                r.destination_port,
-                r.user_identifier,
-            )
-
-        existing_refs = sorted(_ref_identity(r) for r in (existing.event_refs or []))
-        self_refs = sorted(_ref_identity(r) for r in (self.event_refs or []))
+        existing_refs = sorted(_ref_full_identity(r) for r in (existing.event_refs or []))
+        self_refs = sorted(_ref_full_identity(r) for r in (self.event_refs or []))
         return existing_refs == self_refs
+
+    def matches_legacy_incident(self, existing: IncidentModel) -> bool:
+        """Checks backward-compatible replay equality against a persisted Phase 9 `batch:` incident.
+
+        Accepts either the canonical Phase 10 SHA-256 or the historical Phase 9 pipe-delimited
+        SHA-256 per event reference while requiring exact match on `(event_source, source_event_id,
+        event_timestamp_us, source_ip, destination_port, user_identifier)` and event count.
+        Legitimate overlapping incidents with a different `attack_classification` or explicit
+        `primary_rule_id` are NOT conflated.
+        """
+        if not existing.idempotency_key.startswith("batch:"):
+            return False
+        if existing.anomalous_events_count != self.anomalous_events_count:
+            return False
+        if existing.attack_classification != self.attack_classification:
+            return False
+
+        existing_threat = existing.threat_intel if isinstance(existing.threat_intel, dict) else {}
+        existing_rule = existing_threat.get("primary_rule_id")
+        if existing_rule and self.primary_rule_id and str(existing_rule) != str(self.primary_rule_id):
+            return False
+
+        existing_refs = list(existing.event_refs or [])
+        if len(existing_refs) != len(self.event_refs):
+            return False
+
+        self_by_base = {_ref_base_identity(r): r for r in self.event_refs}
+        if len(self_by_base) != len(self.event_refs):
+            return False
+
+        for ex_ref in existing_refs:
+            base = _ref_base_identity(ex_ref)
+            in_ref = self_by_base.get(base)
+            if in_ref is None:
+                return False
+            ex_hash = str(ex_ref.raw_event_hash or "").strip().lower()
+            allowed_hashes = {in_ref.raw_event_hash.strip().lower()}
+            legacy_set = self.legacy_raw_hashes_by_ref.get(
+                (in_ref.event_source, in_ref.source_event_id)
+            )
+            if legacy_set:
+                allowed_hashes.update(h.strip().lower() for h in legacy_set)
+            if ex_hash not in allowed_hashes:
+                return False
+
+        return True
 
 
 @dataclass(frozen=True)

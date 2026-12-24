@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from zylar.core.redaction import sanitize_exception_message, sanitize_text
 from zylar.persistence.dtos import IncidentCreate, PersistIncidentResult
 from zylar.persistence.exceptions import (
     ConstraintViolationError,
@@ -88,19 +89,29 @@ class IncidentRepository:
         - If the idempotency key already exists with a different payload, raises IdempotencyConflictError.
         - Handles concurrent insert races via savepoint rollback and post-conflict payload verification.
         """
-        # 1. Pre-check for existing idempotency key
+        # 1. Pre-check for existing idempotency key (plus historical Phase 9 replay strictly
+        #    for auto-generated canonical `inc:v1:` keys — never for explicit caller keys).
         existing = self.get_by_idempotency_key(data.idempotency_key)
         if existing is not None:
             if data.matches_existing(existing):
                 return PersistIncidentResult(
                     incident=existing,
                     created=False,
-                    idempotency_key=data.idempotency_key,
+                    idempotency_key=existing.idempotency_key,
                 )
             raise IdempotencyConflictError(
                 f"Idempotency key '{data.idempotency_key}' conflicts with existing incident "
                 f"'{existing.incident_id}' (payload mismatch: classification, risk score, mitigation plan, threat intel, or event references)."
             )
+
+        if data.is_canonical_auto_key:
+            legacy_match = self._find_legacy_phase9_replay(data)
+            if legacy_match is not None:
+                return PersistIncidentResult(
+                    incident=legacy_match,
+                    created=False,
+                    idempotency_key=legacy_match.idempotency_key,
+                )
 
         # 2. Insert with savepoint to safely handle concurrent races without aborting the main transaction
         try:
@@ -146,17 +157,21 @@ class IncidentRepository:
                     if len(raw_corr) <= 64
                     else f"key:{hashlib.sha256(raw_corr.encode('utf-8')).hexdigest()[:56]}"
                 )
+                from zylar.core.security import sanitize_audit_details
+
                 audit_log = AuditLogModel(
                     actor=data.actor,
                     action="INCIDENT_CREATED",
                     incident_id=incident.id,
                     correlation_id=safe_corr_id,
-                    details={
-                        "incident_id": incident.incident_id,
-                        "classification": incident.attack_classification,
-                        "risk_score": incident.risk_score,
-                        "event_refs_count": len(data.event_refs),
-                    },
+                    details=sanitize_audit_details(
+                        {
+                            "incident_id": incident.incident_id,
+                            "classification": incident.attack_classification,
+                            "risk_score": incident.risk_score,
+                            "event_refs_count": len(data.event_refs),
+                        }
+                    ),
                 )
                 self._session.add(audit_log)
                 self._session.flush()
@@ -197,7 +212,49 @@ class IncidentRepository:
                 f"Integrity constraint violation during incident creation ({constraint_name or type(exc.orig).__name__ if exc.orig else 'IntegrityError'})."
             ) from exc
         except DBAPIError as exc:
-            raise PersistenceError(f"Database error during incident creation: {exc}") from exc
+            raise PersistenceError(
+                f"Database error during incident creation ({type(exc.orig).__name__ if exc.orig else type(exc).__name__}): "
+                f"{sanitize_exception_message(exc)}"
+            ) from None
+
+    def _find_legacy_phase9_replay(self, data: IncidentCreate) -> IncidentModel | None:
+        """Resolves a persisted Phase 9 (`batch:...`) incident matching this canonical replay."""
+        for legacy_key in data.legacy_idempotency_keys:
+            cand = self.get_by_idempotency_key(legacy_key)
+            if cand is not None and data.matches_legacy_incident(cand):
+                return cand
+
+        if not data.event_refs:
+            return None
+        anchor = data.event_refs[0]
+        candidate_ids = list(
+            self._session.execute(
+                select(IncidentEventRefModel.incident_id)
+                .where(
+                    IncidentEventRefModel.event_source == anchor.event_source,
+                    IncidentEventRefModel.source_event_id == anchor.source_event_id,
+                )
+                .limit(20)
+            ).scalars().all()
+        )
+        if not candidate_ids:
+            return None
+        candidates = (
+            self._session.execute(
+                select(IncidentModel)
+                .options(selectinload(IncidentModel.event_refs))
+                .where(
+                    IncidentModel.id.in_(candidate_ids),
+                    IncidentModel.idempotency_key.like("batch:%"),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for cand in candidates:
+            if data.matches_legacy_incident(cand):
+                return cand
+        return None
 
     def update_status(
         self,
@@ -461,14 +518,24 @@ def derive_dlq_source_doc_id(
       - Non-empty ES doc ID: `es:<doc_id>` (or `es_hash:<sha256(doc_id)>` if len > 256)
       - Missing/blank doc ID: `payload_hash:<raw_hash>`
     """
+    source_doc_id, _ = derive_dlq_identity(doc_id=doc_id, raw_hash=raw_hash)
+    return source_doc_id
+
+
+def derive_dlq_identity(
+    *,
+    doc_id: str | None = None,
+    raw_hash: str,
+) -> tuple[str, str]:
+    """Returns `(source_doc_id, id_provenance)` authoritatively without trusting external prefixes."""
     clean_doc = (doc_id or "").strip()
     if clean_doc:
         candidate = f"es:{clean_doc}"
         if len(candidate) <= 256:
-            return candidate
+            return candidate, "es_doc_id"
         digest = hashlib.sha256(clean_doc.encode("utf-8")).hexdigest()
-        return f"es_hash:{digest}"
-    return f"payload_hash:{raw_hash}"
+        return f"es_hash:{digest}", "es_doc_id_hash"
+    return f"payload_hash:{raw_hash}", "payload_hash"
 
 
 def _ensure_utc(dt: datetime | None) -> datetime | None:
@@ -555,6 +622,11 @@ class CheckpointRepository:
 
         Returns `(checkpoint, db_now, remaining_budget_seconds)` so callers can enforce
         shrinking per-statement timeouts across downstream mutations on PostgreSQL 16.
+
+        NOTE: PostgreSQL 16 does NOT support a cumulative transaction timeout
+        (`transaction_timeout` was added in PostgreSQL 17). `statement_timeout` bounds each
+        individual statement only; callers must combine it with `lock_timeout`,
+        `idle_in_transaction_session_timeout`, and monotonic deadline checks between statements.
         """
         if not worker_id or lease_generation is None:
             raise FencedLeaseError(
@@ -1026,14 +1098,15 @@ class CheckpointRepository:
             error_details = item.get("error_details")
 
             if len(payload_bytes) > MAX_DEAD_LETTER_PAYLOAD_BYTES:
-                # Quarantine a bounded truncated stub with full SHA-256 instead of aborting the batch
+                # Quarantine a bounded, redacted truncated stub with full SHA-256 instead of aborting the batch
+                raw_preview = payload_bytes[:MAX_DEAD_LETTER_PREVIEW_BYTES].decode(
+                    "utf-8", errors="replace"
+                )
                 payload_dict = {
                     "_truncated": True,
                     "original_bytes": len(payload_bytes),
                     "sha256": raw_hash,
-                    "preview": payload_bytes[:MAX_DEAD_LETTER_PREVIEW_BYTES].decode(
-                        "utf-8", errors="replace"
-                    ),
+                    "preview": sanitize_text(raw_preview, max_len=MAX_DEAD_LETTER_PREVIEW_BYTES),
                 }
                 error_reason = "PAYLOAD_TOO_LARGE"
                 oversize_note = (
@@ -1042,30 +1115,29 @@ class CheckpointRepository:
                 )
                 error_details = f"{error_details}; {oversize_note}" if error_details else oversize_note
 
-            _valid_dlq_prefixes = ("es:", "es_hash:", "legacy-pk:", "payload_hash:")
-            raw_doc_id = item.get("doc_id")
-            precomputed_src_doc_id = item.get("source_doc_id")
-            if (
-                (raw_doc_id is None or not str(raw_doc_id).strip())
-                and isinstance(precomputed_src_doc_id, str)
-                and precomputed_src_doc_id.startswith(_valid_dlq_prefixes)
-                and len(precomputed_src_doc_id) <= 256
-            ):
-                source_doc_id = precomputed_src_doc_id
+            if error_details:
+                error_details = sanitize_text(str(error_details), max_len=1024)
+
+            # NEVER trust externally supplied precomputed namespace prefixes (P10-EXIT-07).
+            # Always derive `source_doc_id` and `id_provenance` authoritatively from `doc_id`
+            # (falling back to `event_id` only if `doc_id` key itself was omitted by legacy caller).
+            if "doc_id" in item:
+                raw_doc_id = item.get("doc_id")
             else:
-                if raw_doc_id is None:
-                    raw_doc_id = precomputed_src_doc_id
-                if raw_doc_id is None:
-                    raw_doc_id = item.get("event_id")
-                source_doc_id = derive_dlq_source_doc_id(
-                    doc_id=str(raw_doc_id) if raw_doc_id is not None else None,
-                    raw_hash=str(raw_hash),
-                )
+                raw_doc_id = item.get("event_id")
+
+            clean_doc_str = str(raw_doc_id).strip() if raw_doc_id is not None else ""
+            source_doc_id, id_provenance = derive_dlq_identity(
+                doc_id=clean_doc_str or None,
+                raw_hash=str(raw_hash),
+            )
 
             records_to_insert.append(
                 {
                     "stream_id": stream_id,
                     "source_doc_id": source_doc_id,
+                    "id_provenance": id_provenance,
+                    "legacy_source_doc_id": None,
                     "event_id": item.get("event_id"),
                     "raw_event_hash": raw_hash,
                     "raw_payload": payload_dict,
@@ -1074,6 +1146,34 @@ class CheckpointRepository:
                     "status": item.get("status", "QUARANTINED"),
                 }
             )
+
+        # Suppress exact replay duplicates against migrated historical rows strictly when
+        # BOTH payload hash AND recoverable original identifier match verbatim. Distinct
+        # payloads or spoofed doc IDs always coexist in disjoint namespaces.
+        filtered_records: list[dict[str, Any]] = []
+        for rec in records_to_insert:
+            if rec["id_provenance"] in ("es_doc_id", "es_doc_id_hash") and rec["event_id"]:
+                legacy_dup = self._session.execute(
+                    select(DeadLetterEventModel.id)
+                    .where(
+                        DeadLetterEventModel.stream_id == stream_id,
+                        DeadLetterEventModel.id_provenance.in_(("legacy_pk", "legacy_ambiguous")),
+                        DeadLetterEventModel.raw_event_hash == rec["raw_event_hash"],
+                        func.coalesce(
+                            DeadLetterEventModel.legacy_source_doc_id,
+                            DeadLetterEventModel.event_id,
+                        )
+                        == str(rec["event_id"]),
+                    )
+                    .limit(1)
+                ).scalar_one_or_none()
+                if legacy_dup is not None:
+                    continue
+            filtered_records.append(rec)
+
+        if not filtered_records:
+            return 0
+        records_to_insert = filtered_records
 
         bind = None
         try:

@@ -45,6 +45,11 @@ class UnitOfWork:
         self.workers: WorkerInstanceRepository | None = None
 
     @property
+    def session_factory(self) -> sessionmaker[Session] | None:
+        """Returns the session factory bound to this UnitOfWork."""
+        return self._session_factory
+
+    @property
     def session(self) -> Session:
         """Returns the active SQLAlchemy session owned by this UnitOfWork."""
         if self._session is None:
@@ -101,6 +106,14 @@ class UnitOfWork:
             raise
 
         self._committed = True
+        # Clear repository references immediately on commit so post-commit writes on the
+        # same UnitOfWork context fail loudly instead of starting an implicit transaction
+        # that would be silently discarded on exit.
+        self.incidents = None
+        self.offenders = None
+        self.checkpoints = None
+        self.users = None
+        self.workers = None
 
         # Execute post-commit actions strictly after successful database commit
         actions = list(self._post_commit_actions)
