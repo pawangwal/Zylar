@@ -221,7 +221,8 @@ def test_save_report_artifacts_refuses_traversal_without_writing(tmp_path, monke
             "risk_score": 50,
             "risk_category": "Medium",
             "mitigation_plan": ["Review firewall rules"],
-        }
+        },
+        allow_filesystem_only=True,
     )
     assert not (tmp_path.parent / "escaped_report.json").exists()
     assert not (tmp_path.parent / "escaped_report.pdf").exists()

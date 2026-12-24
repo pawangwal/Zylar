@@ -1,4 +1,4 @@
-"""Regression tests for M10.4 DLQ identity namespaces, 0006 amendment, and 0007 reconciliation."""
+"""Regression tests for M10.4 / P10-EXIT-07 DLQ provenance, 0006 amendment, and 0007 hardening."""
 
 from __future__ import annotations
 
@@ -10,8 +10,16 @@ from pydantic import ValidationError
 from scripts.drills.worker_crash_drill import _validate_disposable_drill_target
 from scripts.setup_elasticsearch_index import ElasticsearchInitSettings
 from sqlalchemy import create_engine, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import sessionmaker
 
-from zylar.persistence.repositories import derive_dlq_source_doc_id
+from zylar.persistence.repositories import CheckpointRepository, derive_dlq_source_doc_id
+
+
+@compiles(JSONB, "sqlite")
+def _compile_jsonb(_element, _compiler, **_kw) -> str:
+    return "JSON"
 
 
 def _load_migration(filename: str):
@@ -23,7 +31,7 @@ def _load_migration(filename: str):
     return mod
 
 
-def test_0006_upgrade_preserves_legacy_dupes_nulls_whitespace_and_0007_reconciles(
+def test_0006_upgrade_preserves_legacy_dupes_nulls_whitespace_and_0007_records_provenance(
     tmp_path, monkeypatch
 ):
     from alembic.migration import MigrationContext
@@ -73,7 +81,6 @@ def test_0006_upgrade_preserves_legacy_dupes_nulls_whitespace_and_0007_reconcile
         rows = conn.execute(
             text("SELECT id, source_doc_id, event_id FROM dead_letter_events ORDER BY id")
         ).fetchall()
-        # Every single row preserved with verbatim event_id and unique legacy-pk:<id>
         assert rows == [
             (1, "legacy-pk:1", "ev-1"),
             (2, "legacy-pk:2", " ev-1 "),
@@ -82,62 +89,182 @@ def test_0006_upgrade_preserves_legacy_dupes_nulls_whitespace_and_0007_reconcile
             (5, "legacy-pk:5", "   "),
         ]
 
-        # Running 0007 on amended 0006 is a clean no-op
+        # Simulate rows from unamended original 0006 — INCLUDING reserved prefixes and
+        # underscore wildcard lookalikes (`esXhash:` / `payloadXhash:`).
+        conn.execute(
+            text(
+                "INSERT INTO dead_letter_events (stream_id, source_doc_id, event_id, raw_event_hash, error_reason) VALUES "
+                "('s1', 'ev-legacy', 'ev-legacy', 'h9', 'old_0006'), "
+                "('s1', 'hash:abcdef', NULL, 'abcdef', 'old_0006_null'), "
+                "('s1', 'es:spoofed-legacy', 'es:spoofed-legacy', 'h10', 'reserved_prefix'), "
+                "('s1', 'esXhash:wildcard-test', 'esXhash:wildcard-test', 'h11', 'underscore_wildcard'), "
+                "('s1', 'payloadXhash:wild2', 'payloadXhash:wild2', 'h12', 'underscore_wildcard_2')"
+            )
+        )
+
         monkeypatch.setattr(mod_0007, "op", ops)
         mod_0007.upgrade()
-        assert (
-            conn.execute(
-                text("SELECT id, source_doc_id, event_id FROM dead_letter_events ORDER BY id")
-            ).fetchall()
-            == rows
-        )
 
-        # Simulate a row stamped by unamended original 0006 (unprefixed / hash: prefix)
-        conn.execute(
-            text(
-                "INSERT INTO dead_letter_events (stream_id, source_doc_id, event_id, raw_event_hash, error_reason) "
-                "VALUES ('s1', 'ev-legacy', 'ev-legacy', 'h9', 'old_0006'), "
-                "('s1', 'hash:abcdef', NULL, 'abcdef', 'old_0006_null'), "
-                "('s1', 'es:live-1', 'live-1', 'h10', 'live_es')"
-            )
-        )
-        mod_0007.upgrade()
         post_0007 = conn.execute(
             text(
-                "SELECT source_doc_id, event_id FROM dead_letter_events "
-                "WHERE id >= 6 ORDER BY id"
+                "SELECT id, source_doc_id, id_provenance, legacy_source_doc_id, event_id "
+                "FROM dead_letter_events ORDER BY id"
             )
         ).fetchall()
-        assert post_0007 == [
-            ("legacy-pk:6", "ev-legacy"),
-            ("legacy-pk:7", None),
-            ("es:live-1", "live-1"),
+        assert post_0007[:5] == [
+            (1, "legacy-pk:1", "legacy_pk", None, "ev-1"),
+            (2, "legacy-pk:2", "legacy_pk", None, " ev-1 "),
+            (3, "legacy-pk:3", "legacy_pk", None, None),
+            (4, "legacy-pk:4", "legacy_pk", None, None),
+            (5, "legacy-pk:5", "legacy_pk", None, "   "),
+        ]
+        # NONE of the original-0006 rows are trusted by prefix; all originals preserved verbatim!
+        assert post_0007[5:] == [
+            (6, "legacy-pk:6", "legacy_ambiguous", "ev-legacy", "ev-legacy"),
+            (7, "legacy-pk:7", "legacy_ambiguous", "hash:abcdef", None),
+            (8, "legacy-pk:8", "legacy_ambiguous", "es:spoofed-legacy", "es:spoofed-legacy"),
+            (9, "legacy-pk:9", "legacy_ambiguous", "esXhash:wildcard-test", "esXhash:wildcard-test"),
+            (10, "legacy-pk:10", "legacy_ambiguous", "payloadXhash:wild2", "payloadXhash:wild2"),
         ]
 
-        # Conditional downgrade MUST fail closed when (stream_id, event_id) duplicates exist
+        # Conditional downgrade of 0006 MUST fail closed when (stream_id, event_id) duplicates exist
         conn.execute(
             text(
-                "INSERT INTO dead_letter_events (stream_id, source_doc_id, event_id, raw_event_hash, error_reason) "
-                "VALUES ('s1', 'es:doc-dup', 'ev-1', 'h3', 'bad_ts_2')"
+                "INSERT INTO dead_letter_events (stream_id, source_doc_id, id_provenance, event_id, raw_event_hash, error_reason) "
+                "VALUES ('s1', 'es:doc-dup', 'es_doc_id', 'ev-1', 'h3', 'bad_ts_2')"
             )
         )
         with pytest.raises(RuntimeError, match="duplicate"):
             mod_0006.downgrade()
 
 
+def test_quarantine_events_ignores_external_precomputed_prefix_and_dedups_migrated_replay(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'dlq_repo.db'}", future=True)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE dead_letter_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stream_id VARCHAR(64) NOT NULL,
+                    source_doc_id VARCHAR(256) NOT NULL,
+                    id_provenance VARCHAR(32) NOT NULL DEFAULT 'legacy_pk',
+                    legacy_source_doc_id VARCHAR(256),
+                    event_id VARCHAR(128),
+                    raw_event_hash VARCHAR(64) NOT NULL,
+                    raw_payload JSON NOT NULL DEFAULT '{}',
+                    error_reason VARCHAR(256) NOT NULL,
+                    error_details TEXT,
+                    status VARCHAR(32) NOT NULL DEFAULT 'QUARANTINED',
+                    quarantined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (stream_id, source_doc_id)
+                )
+                """
+            )
+        )
+        # Seed a migrated legacy row with exact original ID and hash
+        conn.execute(
+            text(
+                "INSERT INTO dead_letter_events (stream_id, source_doc_id, id_provenance, legacy_source_doc_id, event_id, raw_event_hash, error_reason) "
+                "VALUES ('s1', 'legacy-pk:1', 'legacy_ambiguous', 'doc-legacy-1', 'doc-legacy-1', :h, 'bad_ts')"
+            ),
+            {"h": "a" * 64},
+        )
+    sf = sessionmaker(bind=engine)
+    try:
+        with sf() as s:
+            repo = CheckpointRepository(s)
+            # External precomputed namespace prefix MUST NOT be accepted when doc_id is None!
+            inserted = repo.quarantine_events(
+                "s1",
+                [
+                    {
+                        "doc_id": None,
+                        "source_doc_id": "legacy-pk:99",
+                        "event_id": "evt-x",
+                        "raw_event_hash": "b" * 64,
+                        "raw_payload": {"bad": True},
+                        "error_reason": "MALFORMED_TIMESTAMP",
+                    }
+                ],
+            )
+            assert inserted == 1
+            # Replaying exact migrated doc (same doc_id + same raw_event_hash) must NOT duplicate
+            inserted_dup = repo.quarantine_events(
+                "s1",
+                [
+                    {
+                        "doc_id": "doc-legacy-1",
+                        "event_id": "doc-legacy-1",
+                        "raw_event_hash": "a" * 64,
+                        "raw_payload": {"bad": True},
+                        "error_reason": "MALFORMED_TIMESTAMP",
+                    }
+                ],
+            )
+            assert inserted_dup == 0
+            # Same doc_id with DIFFERENT payload MUST coexist (never suppressed)
+            inserted_diff = repo.quarantine_events(
+                "s1",
+                [
+                    {
+                        "doc_id": "doc-legacy-1",
+                        "event_id": "doc-legacy-1",
+                        "raw_event_hash": "c" * 64,
+                        "raw_payload": {"different": True},
+                        "error_reason": "MALFORMED_TIMESTAMP",
+                    }
+                ],
+            )
+            assert inserted_diff == 1
+            # Identical payload on two DIFFERENT docs produces two distinct rows
+            inserted_pair = repo.quarantine_events(
+                "s1",
+                [
+                    {
+                        "doc_id": "doc-same-1",
+                        "event_id": "shared-eid",
+                        "raw_event_hash": "d" * 64,
+                        "raw_payload": {"x": 1},
+                        "error_reason": "ERR",
+                    },
+                    {
+                        "doc_id": "doc-same-2",
+                        "event_id": "shared-eid",
+                        "raw_event_hash": "d" * 64,
+                        "raw_payload": {"x": 1},
+                        "error_reason": "ERR",
+                    },
+                ],
+            )
+            assert inserted_pair == 2
+            s.commit()
+
+            rows = s.execute(
+                text("SELECT source_doc_id, id_provenance FROM dead_letter_events ORDER BY id")
+            ).fetchall()
+            assert rows == [
+                ("legacy-pk:1", "legacy_ambiguous"),
+                (f"payload_hash:{'b' * 64}", "payload_hash"),
+                ("es:doc-legacy-1", "es_doc_id"),
+                ("es:doc-same-1", "es_doc_id"),
+                ("es:doc-same-2", "es_doc_id"),
+            ]
+    finally:
+        engine.dispose()
+
+
 def test_derive_dlq_source_doc_id_disjoint_namespaces_and_overlength_hashing():
-    # Normal ES ID gets es: prefix
     assert derive_dlq_source_doc_id(doc_id="abc-123", raw_hash="h" * 64) == "es:abc-123"
-    # Spoofed legacy-pk: or payload_hash: ES _id stays trapped inside es: namespace
     assert derive_dlq_source_doc_id(doc_id="legacy-pk:42", raw_hash="h" * 64) == "es:legacy-pk:42"
     assert (
         derive_dlq_source_doc_id(doc_id="payload_hash:deadbeef", raw_hash="h" * 64)
         == "es:payload_hash:deadbeef"
     )
-    # Missing/blank doc_id falls back to payload_hash:<raw_hash>
     assert derive_dlq_source_doc_id(doc_id=None, raw_hash="a" * 64) == f"payload_hash:{'a' * 64}"
     assert derive_dlq_source_doc_id(doc_id="   ", raw_hash="b" * 64) == f"payload_hash:{'b' * 64}"
-    # Distinct >256-char ES _ids with identical payload hash produce DISTINCT es_hash: keys
     k1 = derive_dlq_source_doc_id(doc_id="x" * 300 + "1", raw_hash="same" * 16)
     k2 = derive_dlq_source_doc_id(doc_id="x" * 300 + "2", raw_hash="same" * 16)
     assert k1.startswith("es_hash:") and k2.startswith("es_hash:")

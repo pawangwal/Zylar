@@ -45,8 +45,9 @@ def test_circuit_breaker_closed_open_half_open_lifecycle() -> None:
 
     time.sleep(0.07)
     assert cb.state == "HALF_OPEN"
-    assert cb.allow_request() is True
-    cb.record_success()
+    allowed, token = cb.acquire_probe()
+    assert allowed is True and token is not None
+    cb.record_success(token)
     assert cb.state == "CLOSED" and cb.allow_request() is True
 
 
@@ -143,10 +144,12 @@ def test_post_commit_enrichment_claim_and_complete_and_retry() -> None:
                     status VARCHAR(32) NOT NULL DEFAULT 'NEW',
                     enrichment_status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
                     enrichment_attempts INTEGER NOT NULL DEFAULT 0,
+                    enrichment_generation INTEGER NOT NULL DEFAULT 0,
                     enrichment_next_retry_at DATETIME,
                     enrichment_owner VARCHAR(128),
                     enrichment_lease_expires_at DATETIME,
                     enrichment_last_error VARCHAR(256),
+                    report_content_version INTEGER NOT NULL DEFAULT 1,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
@@ -191,12 +194,14 @@ def test_post_commit_enrichment_claim_and_complete_and_retry() -> None:
 
     # 1. Expired IN_PROGRESS lease recovery is claimable; active lease is not
     with sf() as s:
-        claimed = claim_enrichment_incident(s, "worker-1", lease_seconds=30)
+        claimed, _ = claim_enrichment_incident(s, "worker-1", lease_seconds=30)
         assert claimed is not None and claimed.enrichment_status == "IN_PROGRESS"
+        assert claimed.enrichment_generation == 1
         s.commit()
 
     with sf() as s:
-        assert claim_enrichment_incident(s, "worker-2", lease_seconds=30) is None
+        next_claim, _ = claim_enrichment_incident(s, "worker-2", lease_seconds=30)
+        assert next_claim is None
 
     # Expire lease manually to simulate crash recovery
     with sf() as s:
@@ -204,23 +209,26 @@ def test_post_commit_enrichment_claim_and_complete_and_retry() -> None:
         row.enrichment_lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
         s.commit()
 
-    # 2. Recoverable post-commit enrichment completes and preserves authoritative identity/score
+    # 2. Recoverable post-commit enrichment completes, increments report_content_version & generation
     with (
         patch(
             "zylar.ingestion.enrichment.extract_threat_intel_node",
-            return_value={"threat_intel": {"summary": "advisory ok"}},
+            return_value={"threat_intel": {"summary": "advisory ok"}, "_llm_status": "ok"},
         ),
         patch(
             "zylar.ingestion.enrichment.generate_mitigation_node",
-            return_value={"mitigation_plan": ["Step A"]},
+            return_value={"mitigation_plan": ["Step A"], "_llm_status": "ok"},
         ),
     ):
         res = enrich_incident_post_commit(sf, "worker-2", incident_uuid=inc_uuid)
     assert res["status"] == "COMPLETE"
+    assert res["report_content_version"] == 2
 
     with sf() as s:
         row = s.execute(select(IncidentModel).where(IncidentModel.id == inc_uuid)).scalar_one()
         assert row.enrichment_status == "COMPLETE"
+        assert row.enrichment_generation == 2
+        assert row.report_content_version == 2
         assert row.incident_id == "ZYLAR-INC-ENR00001"
         assert row.idempotency_key == "inc:v1:" + "a" * 64
         assert row.risk_score == 60
@@ -236,14 +244,18 @@ def test_half_open_probe_released_on_non_transport_exception() -> None:
     import time
 
     time.sleep(0.06)
-    # First probe allowed -> HALF_OPEN
-    assert breaker.allow_request() is True
+    # First probe allowed -> HALF_OPEN with token
+    allowed, token = breaker.acquire_probe()
+    assert allowed is True and token is not None
     assert breaker.state == "HALF_OPEN"
     # Second concurrent request rejected while probe in flight
-    assert breaker.allow_request() is False
-    # Non-transport failure releases probe slot without wedging permanently
-    breaker.release_half_open_probe()
-    assert breaker.allow_request() is True
+    assert breaker.acquire_probe() == (False, None)
+    # Stale/None token CANNOT release active probe
+    breaker.release_half_open_probe(None)
+    assert breaker.acquire_probe() == (False, None)
+    # Matching token releases probe slot without wedging permanently
+    breaker.release_half_open_probe(token)
+    assert breaker.acquire_probe()[0] is True
 
 
 def test_reap_expired_final_attempt_enrichment_transitions_to_failed() -> None:
@@ -272,10 +284,12 @@ def test_reap_expired_final_attempt_enrichment_transitions_to_failed() -> None:
                     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     enrichment_status TEXT NOT NULL DEFAULT 'PENDING',
                     enrichment_attempts INTEGER NOT NULL DEFAULT 0,
+                    enrichment_generation INTEGER NOT NULL DEFAULT 0,
                     enrichment_next_retry_at TEXT,
                     enrichment_owner TEXT,
                     enrichment_lease_expires_at TEXT,
-                    enrichment_last_error TEXT
+                    enrichment_last_error TEXT,
+                    report_content_version INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )

@@ -2,22 +2,68 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from agents import report_agent
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 
 from api import main as api_main
 from zylar.core.security import Role, UserPrincipal, get_current_user
-from zylar.persistence.models import ReportArtifactModel
+from zylar.persistence.models import IncidentModel, ReportArtifactModel
+
+
+@compiles(JSONB, "sqlite")
+def _compile_jsonb(_element, _compiler, **_kw) -> str:
+    return "JSON"
+
+
+@compiles(PGUUID, "sqlite")
+def _compile_uuid(_element, _compiler, **_kw) -> str:
+    return "CHAR(36)"
 
 
 def _make_sqlite_session_factory(tmp_path: Path):
     engine = create_engine(f"sqlite:///{tmp_path / 'reports.db'}", future=True)
     with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE incidents (
+                    id CHAR(36) PRIMARY KEY,
+                    incident_id VARCHAR(64) NOT NULL UNIQUE,
+                    idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+                    timestamp DATETIME NOT NULL,
+                    attack_classification VARCHAR(64) NOT NULL,
+                    risk_score INTEGER NOT NULL,
+                    risk_category VARCHAR(32) NOT NULL,
+                    mitigation_plan JSON NOT NULL DEFAULT '[]',
+                    threat_intel JSON NOT NULL DEFAULT '{}',
+                    anomalous_events_count INTEGER NOT NULL DEFAULT 0,
+                    status VARCHAR(32) NOT NULL DEFAULT 'NEW',
+                    enrichment_status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+                    enrichment_attempts INTEGER NOT NULL DEFAULT 0,
+                    enrichment_generation INTEGER NOT NULL DEFAULT 0,
+                    enrichment_next_retry_at DATETIME,
+                    enrichment_owner VARCHAR(128),
+                    enrichment_lease_expires_at DATETIME,
+                    enrichment_last_error VARCHAR(256),
+                    report_content_version INTEGER NOT NULL DEFAULT 1,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+        )
         conn.execute(
             text(
                 """
@@ -46,7 +92,7 @@ def test_resolve_immutable_artifact_path_and_validation(tmp_path: Path) -> None:
     target, relpath = report_agent.resolve_immutable_artifact_path(
         "ZYLAR-INC-1234", 3, digest, "json", base_dir=tmp_path
     )
-    assert relpath == f"ZYLAR-INC-1234/v3.{digest[:12]}.json"
+    assert relpath == f"ZYLAR-INC-1234/v3.{digest}.json"
     assert target == (tmp_path / relpath).resolve()
 
     with pytest.raises(ValueError, match="reserved device name"):
@@ -59,7 +105,12 @@ def test_resolve_immutable_artifact_path_and_validation(tmp_path: Path) -> None:
         report_agent.resolve_immutable_artifact_path("INC-1", 1, "bad", "json", base_dir=tmp_path)
 
 
-def test_publish_report_artifact_atomic_cas_semantics(tmp_path: Path) -> None:
+def test_save_report_artifacts_requires_session_factory_or_explicit_flag(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="session_factory"):
+        report_agent.save_report_artifacts({"incident_id": "INC-NO-SF"}, [])
+
+
+def test_publish_report_artifact_atomic_cas_and_orphan_reconcile(tmp_path: Path) -> None:
     session_factory, engine = _make_sqlite_session_factory(tmp_path)
     try:
         reports_root = tmp_path / "reports"
@@ -109,7 +160,7 @@ def test_publish_report_artifact_atomic_cas_semantics(tmp_path: Path) -> None:
         )
         assert r_idem["status"] == "IDEMPOTENT_NOOP"
 
-        # Same version, differing bytes -> CONFLICT, pointer untouched, and rejected file removed
+        # Same version, differing bytes -> CONFLICT; writer does NOT blindly unlink inline
         r_conf = report_agent.publish_report_artifact_atomic(
             incident_id="INC-CAS",
             fmt="json",
@@ -121,8 +172,20 @@ def test_publish_report_artifact_atomic_cas_semantics(tmp_path: Path) -> None:
         assert r_conf["status"] == "CONFLICT"
         assert r_conf["sha256"] == r1["sha256"]
         assert r_conf["relpath"] == r1["relpath"]
-        rejected_sha = hashlib.sha256(v2_alt).hexdigest()[:12]
-        assert not (v2_path.parent / f"v2.{rejected_sha}.json").exists()
+        rejected_sha = hashlib.sha256(v2_alt).hexdigest()
+        orphan_path = v2_path.parent / f"v2.{rejected_sha}.json"
+        assert orphan_path.exists()
+
+        # Bounded DB-verified orphan cleanup removes aged unreferenced files, keeps live v2
+        old_ts = time.time() - 7200
+        os.utime(orphan_path, (old_ts, old_ts))
+        os.utime(v2_path, (old_ts, old_ts))
+        reap_stats = report_agent.reconcile_orphan_report_artifacts(
+            session_factory, reports_root, min_age_seconds=3600.0, max_entries=20
+        )
+        assert reap_stats["deleted_orphan"] == 1
+        assert not orphan_path.exists()
+        assert v2_path.exists()
 
         with session_factory() as s:
             row = s.execute(
@@ -138,7 +201,7 @@ def test_publish_report_artifact_atomic_cas_semantics(tmp_path: Path) -> None:
         engine.dispose()
 
 
-def test_prefix_collision_rejected(tmp_path: Path) -> None:
+def test_digest_collision_rejected_no_clobber(tmp_path: Path) -> None:
     data = b'{"ok": true}'
     digest = hashlib.sha256(data).hexdigest()
     target, _ = report_agent.resolve_immutable_artifact_path(
@@ -147,7 +210,7 @@ def test_prefix_collision_rejected(tmp_path: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b'{"tampered": true}')
 
-    with pytest.raises(ValueError, match="prefix collision"):
+    with pytest.raises(ValueError, match="digest collision"):
         report_agent.publish_report_artifact_atomic(
             incident_id="INC-COL",
             fmt="json",
@@ -199,72 +262,150 @@ def test_independent_json_ok_pdf_unicode_failure_without_clobber(
         engine.dispose()
 
 
-def test_pdf_font_sha256_verification_rejects_mismatch(
+def test_pdf_font_sha256_required_and_verified(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_font = tmp_path / "font.ttf"
     fake_font.write_bytes(b"not-a-real-font")
     monkeypatch.setenv("ZYLAR_PDF_FONT_PATH", str(fake_font))
-    monkeypatch.setenv("ZYLAR_PDF_FONT_SHA256", "0" * 64)
+    monkeypatch.delenv("ZYLAR_PDF_FONT_SHA256", raising=False)
 
+    with pytest.raises(ValueError, match="ZYLAR_PDF_FONT_SHA256"):
+        report_agent._resolve_unicode_font()
+
+    monkeypatch.setenv("ZYLAR_PDF_FONT_SHA256", "0" * 64)
     with pytest.raises(ValueError, match="SHA-256"):
         report_agent._resolve_unicode_font()
 
 
-def test_api_get_reports_pagination_numeric_version_and_bounds(
+def test_api_get_reports_authoritative_db_pointers_and_legacy_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    session_factory, engine = _make_sqlite_session_factory(tmp_path)
     reports_root = tmp_path / "reports"
     reports_root.mkdir()
 
-    # Immutable directory with v2 and v10 (v10 must win numerically, NOT v2!)
-    inc_dir = reports_root / "INC-VER"
-    inc_dir.mkdir()
-    (inc_dir / f"v2.{'a' * 12}.json").write_text(
-        json.dumps({"incident_id": "INC-VER", "timestamp": "2026-12-24T01:00:00Z", "ver": 2}),
-        encoding="utf-8",
-    )
-    (inc_dir / f"v10.{'b' * 12}.json").write_text(
-        json.dumps({"incident_id": "INC-VER", "timestamp": "2026-12-24T03:00:00Z", "ver": 10}),
-        encoding="utf-8",
-    )
-
-    # Legacy flat JSON report
-    (reports_root / "INC-LEGACY.json").write_text(
-        json.dumps({"incident_id": "INC-LEGACY", "timestamp": "2026-12-24T02:00:00Z"}),
-        encoding="utf-8",
-    )
-
-    # Oversized JSON (> 1 MiB) -> must be skipped
-    (reports_root / "INC-BIG.json").write_bytes(b"{" + (b"x" * (1024 * 1024 + 10)) + b"}")
-
-    # Corrupt JSON -> must be skipped
-    (reports_root / "INC-BAD.json").write_text("{not-json", encoding="utf-8")
-
-    # Valid non-object JSON -> must be skipped without HTTP 500
-    (reports_root / "INC-LIST.json").write_text('["not", "an", "object"]', encoding="utf-8")
-
-    monkeypatch.setattr(api_main, "_get_reports_dir", lambda: str(reports_root))
-
-    async def _fake_user() -> UserPrincipal:
-        return UserPrincipal(subject="analyst-test", role=Role.ANALYST)
-
-    api_main.app.dependency_overrides[get_current_user] = _fake_user
     try:
-        client = TestClient(api_main.app)
-        resp = client.get("/api/reports?limit=1&offset=0")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["total"] == 2
-        assert body["skipped"] == 3
-        assert body["limit"] == 1
-        assert body["offset"] == 0
-        assert len(body["reports"]) == 1
-        assert body["reports"][0]["incident_id"] == "INC-VER"
-        assert body["reports"][0]["ver"] == 10
+        # 1. Committed DB-backed v10 report (with FAILED PDF recorded independently)
+        doc_v10 = {
+            "incident_id": "INC-VER",
+            "timestamp": "2026-12-24T03:00:00Z",
+            "ver": 10,
+            "attack_classification": "Brute Force",
+            "risk_score": 70,
+            "risk_category": "High",
+            "mitigation_plan": ["Block IP"],
+            "threat_intel": {},
+        }
+        v10_bytes = json.dumps(doc_v10).encode("utf-8")
+        report_agent.publish_report_artifact_atomic(
+            incident_id="INC-VER",
+            fmt="json",
+            data=v10_bytes,
+            content_version=10,
+            session_factory=session_factory,
+            base_dir=reports_root,
+        )
+        # 2. Committed DB-backed report whose file is tampered (DIGEST_MISMATCH)
+        bad_bytes = b'{"incident_id": "INC-TAMPER", "timestamp": "2026-12-24T02:00:00Z"}'
+        res_bad = report_agent.publish_report_artifact_atomic(
+            incident_id="INC-TAMPER",
+            fmt="json",
+            data=bad_bytes,
+            content_version=1,
+            session_factory=session_factory,
+            base_dir=reports_root,
+        )
+        (reports_root / res_bad["relpath"]).write_bytes(b'{"incident_id": "INC-TAMPER", "hacked": true}')
 
-        resp2 = client.get("/api/reports?limit=1&offset=1")
-        assert resp2.status_code == 200
-        assert resp2.json()["reports"][0]["incident_id"] == "INC-LEGACY"
+        # 3. Committed DB-backed report whose file is missing (FILE_MISSING)
+        miss_bytes = b'{"incident_id": "INC-MISS", "timestamp": "2026-12-24T01:00:00Z"}'
+        res_miss = report_agent.publish_report_artifact_atomic(
+            incident_id="INC-MISS",
+            fmt="json",
+            data=miss_bytes,
+            content_version=1,
+            session_factory=session_factory,
+            base_dir=reports_root,
+        )
+        (reports_root / res_miss["relpath"]).unlink()
+
+        # 4. Seed incidents timestamps for stable ordering + FAILED pdf metadata
+        with session_factory() as s:
+            for iid, ts in (
+                ("INC-VER", datetime(2026, 12, 24, 3, 0, tzinfo=UTC)),
+                ("INC-TAMPER", datetime(2026, 12, 24, 2, 0, tzinfo=UTC)),
+                ("INC-MISS", datetime(2026, 12, 24, 1, 0, tzinfo=UTC)),
+            ):
+                s.add(
+                    IncidentModel(
+                        id=uuid.uuid4(),
+                        incident_id=iid,
+                        idempotency_key=f"inc:v1:{hashlib.sha256(iid.encode()).hexdigest()}",
+                        timestamp=ts,
+                        attack_classification="Brute Force",
+                        risk_score=70,
+                        risk_category="High",
+                    )
+                )
+            s.add(
+                ReportArtifactModel(
+                    incident_id="INC-VER",
+                    format="pdf",
+                    status="FAILED",
+                    current_version=0,
+                    error_code="UNICODE_FONT_UNAVAILABLE",
+                )
+            )
+            s.commit()
+
+        # 5. Uncommitted orphan file & legacy flat file MUST be hidden by default
+        orphan_dir = reports_root / "INC-ORPHAN"
+        orphan_dir.mkdir()
+        (orphan_dir / f"v99.{'f' * 64}.json").write_text('{"incident_id": "INC-ORPHAN"}', encoding="utf-8")
+        (reports_root / "INC-LEGACY.json").write_text(
+            json.dumps({"incident_id": "INC-LEGACY", "timestamp": "2026-12-24T00:00:00Z"}),
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(api_main, "_get_reports_dir", lambda: str(reports_root))
+
+        class _FakeDBMgr:
+            def __init__(self, sf):
+                self.session_factory = sf
+
+        old_db_mgr = getattr(api_main.app.state, "db_manager", None)
+        api_main.app.state.db_manager = _FakeDBMgr(session_factory)
+
+        async def _fake_user() -> UserPrincipal:
+            return UserPrincipal(subject="analyst-test", role=Role.ANALYST)
+
+        api_main.app.dependency_overrides[get_current_user] = _fake_user
+        try:
+            client = TestClient(api_main.app)
+            resp = client.get("/api/reports?limit=10&offset=0")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["total"] == 3
+            assert body["skipped"] == 2
+            assert [r["incident_id"] for r in body["reports"]] == ["INC-VER"]
+            assert body["reports"][0]["ver"] == 10
+            assert body["reports"][0]["artifacts"]["json"]["status"] == "AVAILABLE"
+            assert body["reports"][0]["artifacts"]["pdf"]["status"] == "FAILED"
+            assert body["reports"][0]["artifacts"]["pdf"]["error_code"] == "UNICODE_FONT_UNAVAILABLE"
+            reasons = {u["incident_id"]: u["reason"] for u in body["unavailable_artifacts"]}
+            assert reasons == {"INC-TAMPER": "DIGEST_MISMATCH", "INC-MISS": "FILE_MISSING"}
+
+            # Explicit include_legacy=true surfaces historical flat file tagged clearly
+            resp_legacy = client.get("/api/reports?limit=10&offset=0&include_legacy=true")
+            assert resp_legacy.status_code == 200
+            ids_legacy = [r["incident_id"] for r in resp_legacy.json()["reports"]]
+            assert "INC-LEGACY" in ids_legacy
+            assert "INC-ORPHAN" not in ids_legacy
+            leg_doc = next(r for r in resp_legacy.json()["reports"] if r["incident_id"] == "INC-LEGACY")
+            assert leg_doc["source"] == "legacy_filesystem"
+        finally:
+            api_main.app.dependency_overrides.pop(get_current_user, None)
+            api_main.app.state.db_manager = old_db_mgr
     finally:
-        api_main.app.dependency_overrides.pop(get_current_user, None)
+        engine.dispose()

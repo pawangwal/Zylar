@@ -157,13 +157,32 @@ def test_workflow_integration_attack_logs_with_controlled_dependencies(
     assert incident_id is not None
     assert incident_id.startswith("ZYLAR-INC-")
 
-    # Verify JSON and PDF artifacts created in isolated directory
-    json_path = isolated_reports_dir / f"{incident_id}.json"
-    pdf_path = isolated_reports_dir / f"{incident_id}.pdf"
+    # Verify authoritative DB-backed immutable JSON and PDF artifacts in isolated directory
+    import hashlib
+
+    from sqlalchemy import select
+
+    from zylar.persistence.database import get_database_manager
+    from zylar.persistence.models import ReportArtifactModel
+
+    with get_database_manager().session_factory() as db_sess:
+        art_rows = {
+            r.format: r
+            for r in db_sess.execute(
+                select(ReportArtifactModel).where(ReportArtifactModel.incident_id == incident_id)
+            ).scalars()
+        }
+    assert set(art_rows.keys()) == {"json", "pdf"}
+    assert art_rows["json"].status == "AVAILABLE"
+    assert art_rows["pdf"].status == "AVAILABLE"
+    json_path = isolated_reports_dir / str(art_rows["json"].artifact_relpath)
+    pdf_path = isolated_reports_dir / str(art_rows["pdf"].artifact_relpath)
     assert json_path.exists(), f"Report JSON not found at {json_path}"
     assert pdf_path.exists(), f"Report PDF not found at {pdf_path}"
+    assert hashlib.sha256(json_path.read_bytes()).hexdigest() == art_rows["json"].content_sha256
+    assert hashlib.sha256(pdf_path.read_bytes()).hexdigest() == art_rows["pdf"].content_sha256
 
-    with open(json_path) as f:
+    with open(json_path, encoding="utf-8") as f:
         report_data = json.load(f)
     assert report_data["incident_id"] == incident_id
     assert report_data["attack_classification"] == "Brute Force"
@@ -204,11 +223,24 @@ def test_workflow_integration_deterministic_fallback_on_llm_failure(
     assert len(mitigations) >= 1
     assert "Block offending IP addresses manually" in mitigations[0]
 
-    # Report should still be generated with fallback state
+    # Report should still be published via authoritative DB pointer with fallback state
+    from sqlalchemy import select
+
+    from zylar.persistence.database import get_database_manager
+    from zylar.persistence.models import ReportArtifactModel
+
     incident_id = final_state.get("incident_id")
     assert incident_id is not None
     assert incident_id.startswith("ZYLAR-INC-")
-    assert (isolated_reports_dir / f"{incident_id}.json").exists()
+    with get_database_manager().session_factory() as db_sess:
+        json_row = db_sess.execute(
+            select(ReportArtifactModel).where(
+                ReportArtifactModel.incident_id == incident_id,
+                ReportArtifactModel.format == "json",
+            )
+        ).scalar_one()
+    assert json_row.status == "AVAILABLE"
+    assert (isolated_reports_dir / str(json_row.artifact_relpath)).exists()
 
 
 def test_workflow_integration_quarantines_malformed_records(isolated_reports_dir: Path):
