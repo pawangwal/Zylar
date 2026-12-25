@@ -215,3 +215,14 @@
 - **Local qualification:** `ruff check` (`0`), `mypy src/zylar` (`0`), `uv pip check` (`compatible`), `docker compose config --quiet` (`0`), full pytest suite against live PostgreSQL 16.8 (`791 passed, 12 skipped, 1 mock-stub failure fixed -> 41/41 worker tests passed`).
 - **Remaining mandatory hosted CI gates:** Elasticsearch 8.17.2 checkpoint regression, locked Python 3.13 runtime install, API/worker/dashboard image builds, POSIX backup/restore CLI drill, CodeQL, and CodeRabbit.
 - **Restrictions:** Remote push, PR creation, merge, production deployment, and populated persistent-DB upgrades remain prohibited pending explicit authorization.
+
+---
+
+## 9. Phase 10 PR #3 Targeted CI & Local CodeRabbit Remediation (`2026-12-25`)
+
+- **Pull Request:** `https://github.com/pawangwal/Zylar/pull/3` (`phase-10-reliability-integrity` vs `main` @ `d8c9c49d3292c1b63f59099f2a6b43fbc57880b5`).
+- **Initial hosted CI failure (`51648344849` on `7e00518`):** `P10-CI-01` (legacy microsecond checkpoint comparison), `P10-CI-02` & `P10-CI-03` (unverifiable cursor `is_transient=False`).
+- **CI remediation commits:** `89aa6ca` (`P10-CI-01..03`), `81c1ae6` (candidate-exhaustion fixture + POSIX DR CI step), `0896097` & `1697bb7` (PGDG `postgresql-client-16` for PG 16.8 restore parity).
+- **Hosted CI qualification on `1697bb7`:** CI run `51782727656` `SUCCESS` (`quality` 4m42s, `container-smoke` 6m3s — `812` collected, `pg=83`, `811` passed, `0` failed, `0` errors, `1` non-PG TTF skip, `0` PG skipped; real ES `10/10`, isolated PG `7/7`, POSIX DR CLI `16.16` + pytest `57/57`, `test_phase10_exit_postgres.py` `12/12`, clean wheel smoke `PASS`, 3 images `94/94` parity); CodeQL run `51782722943` `SUCCESS` (`Analyze (actions)` 39s, `Analyze (python)` 55s).
+- **CodeRabbit review:** Hosted PR #3 check hit Fair Usage Limits Policy (`QUEUED`); user-requested local CodeRabbit CLI review (`--base main` on `1697bb7`, 66 files) completed with **14 major findings** (`CR-LOCAL-01..14`, see [findings-register.md](findings-register.md)), all remediated and verified locally (`ruff check` 0, `mypy src/zylar` 0/29 files, targeted unit/regression suites + PG 16.8 `0007` swap, `0.43s` lock timeout, and `28/28` exit/repo tests).
+- **Next step:** Push `CR-LOCAL-01..14` + docs commit, confirm hosted CI + CodeQL on final HEAD, and await explicit human merge approval (production deployment & populated persistent-DB upgrades remain prohibited).
