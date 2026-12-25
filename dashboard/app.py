@@ -630,40 +630,52 @@ def main() -> None:
         st.header("Incident Timeline")
         if reports_list is None:
             st.warning("Incident reports unavailable.")
-        elif reports_list:
-            pg_c1, pg_c2, pg_c3 = st.columns([1, 2, 1])
-            with pg_c1:
-                if st.button("Previous Page", disabled=not reports_summary["has_prev"], key="rep_prev"):
-                    st.session_state["reports_page"] = max(0, current_page - 1)
-                    st.rerun()
-            with pg_c2:
-                total_label = reports_total if reports_total is not None else "?"
-                st.caption(f"Page {current_page + 1} (showing offset {reports_offset}, total {total_label})")
-            with pg_c3:
-                if st.button("Next Page", disabled=not reports_summary["has_next"], key="rep_next"):
-                    st.session_state["reports_page"] = current_page + 1
-                    st.rerun()
-            for rep in reports_list:
-                risk = rep.get("risk_score", 0)
-                category = rep.get("risk_category") or DEFAULT_RISK_POLICY.get_category_for_score(risk)
-                color_map = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}
-                color = color_map.get(category, "⚪")
-                ts_label = sanitize_markdown_text(rep.get("timestamp", ""))
-                cls_label = sanitize_markdown_text(rep.get("attack_classification", "Unknown"))
-                cat_label = sanitize_markdown_text(category)
-
-                with st.expander(f"{color} {ts_label} | {cls_label} ({cat_label} - Risk: {risk}/100)"):
-                    st.markdown(f"**Incident ID:** `{sanitize_markdown_text(rep.get('incident_id'))}`")
-                    st.markdown(f"**Anomalous Events Triaged:** {rep.get('anomalous_events_count', 'N/A')}")
-                    if rep.get("risk_policy_version"):
-                        st.markdown(f"**Risk Policy Version:** `{sanitize_markdown_text(rep.get('risk_policy_version'))}`")
-                    st.subheader("Advisory Mitigation Plan (Human Review Required)")
-                    for step in rep.get("mitigation_plan", []):
-                        st.markdown(f"- {sanitize_markdown_text(step)}")
-                    st.subheader("Threat Intelligence")
-                    st.json(rep.get("threat_intel"))
         else:
-            st.info("No incidents generated yet.")
+            has_any_reports = bool(
+                reports_list
+                or reports_summary["has_prev"]
+                or reports_summary["has_next"]
+                or (reports_total is not None and reports_total > 0)
+            )
+            if has_any_reports:
+                pg_c1, pg_c2, pg_c3 = st.columns([1, 2, 1])
+                with pg_c1:
+                    if st.button("Previous Page", disabled=not reports_summary["has_prev"], key="rep_prev"):
+                        st.session_state["reports_page"] = max(0, current_page - 1)
+                        st.rerun()
+                with pg_c2:
+                    total_label = reports_total if reports_total is not None else "?"
+                    st.caption(f"Page {current_page + 1} (showing offset {reports_offset}, total {total_label})")
+                with pg_c3:
+                    if st.button("Next Page", disabled=not reports_summary["has_next"], key="rep_next"):
+                        st.session_state["reports_page"] = current_page + 1
+                        st.rerun()
+            if reports_list:
+                for rep in reports_list:
+                    risk = rep.get("risk_score", 0)
+                    category = rep.get("risk_category") or DEFAULT_RISK_POLICY.get_category_for_score(risk)
+                    color_map = {"Critical": "🔴", "High": "🟠", "Medium": "🟡", "Low": "🟢"}
+                    color = color_map.get(category, "⚪")
+                    ts_label = sanitize_markdown_text(rep.get("timestamp", ""))
+                    cls_label = sanitize_markdown_text(rep.get("attack_classification", "Unknown"))
+                    cat_label = sanitize_markdown_text(category)
+
+                    with st.expander(f"{color} {ts_label} | {cls_label} ({cat_label} - Risk: {risk}/100)"):
+                        st.markdown(f"**Incident ID:** `{sanitize_markdown_text(rep.get('incident_id'))}`")
+                        st.markdown(f"**Anomalous Events Triaged:** {rep.get('anomalous_events_count', 'N/A')}")
+                        if rep.get("risk_policy_version"):
+                            st.markdown(f"**Risk Policy Version:** `{sanitize_markdown_text(rep.get('risk_policy_version'))}`")
+                        st.subheader("Advisory Mitigation Plan (Human Review Required)")
+                        for step in rep.get("mitigation_plan", []):
+                            st.markdown(f"- {sanitize_markdown_text(step)}")
+                        st.subheader("Threat Intelligence")
+                        st.json(rep.get("threat_intel"))
+            elif has_any_reports:
+                st.warning(
+                    "No readable report artifacts on this page (incidents exist; artifacts may be unavailable or pending recovery)."
+                )
+            else:
+                st.info("No incidents generated yet.")
 
     with tab4:
         st.header("Threat Correlation Graph")

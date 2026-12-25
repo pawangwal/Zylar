@@ -42,8 +42,11 @@ _PG_SQL_DETAIL_RE = re.compile(
 )
 
 
+_URL_EMBEDDED_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"')]+")
+
+
 def _redact_bracketed_tag(text: str, tag: str, replacement: str) -> str:
-    """Redacts `[<tag>...]` supporting arbitrarily nested brackets (e.g. JSONB/Python lists)."""
+    """Redacts `[<tag>...]` supporting nested brackets while ignoring brackets inside quotes."""
     needle = f"[{tag}:"
     lower_text = text.lower()
     out: list[str] = []
@@ -55,17 +58,33 @@ def _redact_bracketed_tag(text: str, tag: str, replacement: str) -> str:
             break
         out.append(text[pos:start])
         depth = 0
+        in_quote: str | None = None
+        escaped = False
         idx = start
         end = -1
         while idx < len(text):
             ch = text[idx]
-            if ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-                if depth == 0:
-                    end = idx + 1
-                    break
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    # Handle doubled SQL quotes (`''`) inside single-quoted literals.
+                    if idx + 1 < len(text) and text[idx + 1] == in_quote:
+                        idx += 1
+                    else:
+                        in_quote = None
+            else:
+                if ch in ("'", '"'):
+                    in_quote = ch
+                elif ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        end = idx + 1
+                        break
             idx += 1
         if end == -1:
             # Unterminated bracketed section: redact to end of line
@@ -79,6 +98,18 @@ def _redact_bracketed_tag(text: str, tag: str, replacement: str) -> str:
             out.append(replacement)
             pos = end
     return "".join(out)
+
+
+def _redact_embedded_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    # Preserve common trailing sentence punctuation outside URL parsing.
+    trailing = ""
+    while raw and raw[-1] in ".,;:!":
+        trailing = raw[-1] + trailing
+        raw = raw[:-1]
+    if not raw:
+        return trailing
+    return redact_url_for_log(raw, fallback="[redacted-url]") + trailing
 
 
 def redact_url_for_log(
@@ -140,6 +171,7 @@ def sanitize_text(
         redacted = _redact_bracketed_tag(redacted, "sql", "[SQL: <redacted>]")
         redacted = _PG_SQL_DETAIL_RE.sub("DETAIL: Key (<redacted>) ", redacted)
 
+    redacted = _URL_EMBEDDED_RE.sub(_redact_embedded_url, redacted)
     redacted = _URL_PASSWORD_RE.sub(r"\1***\3", redacted)
     redacted = _URL_QUERY_SECRET_RE.sub(r"\1***", redacted)
     redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)

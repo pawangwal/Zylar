@@ -300,3 +300,117 @@ def test_es_init_settings_requires_username_and_api_key_length(monkeypatch):
         elasticsearch_api_key="valid-api-key-1234",
     )
     assert ok.environment == "production"
+
+
+def test_0007_upgrade_handles_swapped_legacy_pk_keys_without_unique_collision(
+    tmp_path, monkeypatch
+):
+    """Valid swapped legacy keys (`id=1:'legacy-pk:2'`, `id=2:'legacy-pk:1'`) must migrate cleanly."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'dlq_swap_0007.db'}")
+    mod_0007 = _load_migration("0007_dlq_namespace_hardening.py")
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE dead_letter_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stream_id VARCHAR(64) NOT NULL,
+                    source_doc_id VARCHAR(256) NOT NULL,
+                    event_id VARCHAR(128),
+                    raw_event_hash VARCHAR(64) NOT NULL,
+                    raw_payload TEXT NOT NULL DEFAULT '{}',
+                    error_reason VARCHAR(256) NOT NULL,
+                    error_details TEXT,
+                    status VARCHAR(32) NOT NULL DEFAULT 'QUARANTINED',
+                    quarantined_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT uq_dead_letter_stream_doc UNIQUE (stream_id, source_doc_id)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO dead_letter_events (id, stream_id, source_doc_id, event_id, raw_event_hash, error_reason) VALUES "
+                "(1, 's1', 'legacy-pk:2', 'ev-a', 'h1', 'old'), "
+                "(2, 's1', 'legacy-pk:1', 'ev-b', 'h2', 'old')"
+            )
+        )
+        ops = Operations(MigrationContext.configure(conn))
+        monkeypatch.setattr(mod_0007, "op", ops)
+        mod_0007.upgrade()
+
+        rows = conn.execute(
+            text(
+                "SELECT id, source_doc_id, id_provenance, legacy_source_doc_id "
+                "FROM dead_letter_events ORDER BY id"
+            )
+        ).fetchall()
+        assert rows == [
+            (1, "legacy-pk:1", "legacy_ambiguous", "legacy-pk:2"),
+            (2, "legacy-pk:2", "legacy_ambiguous", "legacy-pk:1"),
+        ]
+    engine.dispose()
+
+
+def test_quarantine_events_does_not_suppress_distinct_doc_id_sharing_telemetry_event_id(
+    tmp_path: Path,
+) -> None:
+    """Distinct `doc_id` with same telemetry `event_id` and hash must never be suppressed by legacy rows."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'dlq_distinct_doc.db'}", future=True)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE dead_letter_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stream_id VARCHAR(64) NOT NULL,
+                    source_doc_id VARCHAR(256) NOT NULL,
+                    id_provenance VARCHAR(32) NOT NULL DEFAULT 'legacy_pk',
+                    legacy_source_doc_id VARCHAR(256),
+                    event_id VARCHAR(128),
+                    raw_event_hash VARCHAR(64) NOT NULL,
+                    raw_payload JSON NOT NULL DEFAULT '{}',
+                    error_reason VARCHAR(256) NOT NULL,
+                    error_details TEXT,
+                    status VARCHAR(32) NOT NULL DEFAULT 'QUARANTINED',
+                    quarantined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (stream_id, source_doc_id)
+                )
+                """
+            )
+        )
+        h = "e" * 64
+        conn.execute(
+            text(
+                "INSERT INTO dead_letter_events "
+                "(stream_id, source_doc_id, id_provenance, legacy_source_doc_id, event_id, raw_event_hash, error_reason) "
+                "VALUES "
+                "('s1', 'legacy-pk:1', 'legacy_ambiguous', 'D1', 'E', :h, 'bad_ts'), "
+                "('s1', 'legacy-pk:2', 'legacy_pk', NULL, 'D2', :h, 'bad_ts')"
+            ),
+            {"h": h},
+        )
+    sf = sessionmaker(bind=engine)
+    try:
+        with sf() as s:
+            repo = CheckpointRepository(s)
+            inserted = repo.quarantine_events(
+                "s1",
+                [
+                    {
+                        "doc_id": "D2",
+                        "event_id": "E",
+                        "raw_event_hash": h,
+                        "raw_payload": {"bad": True},
+                        "error_reason": "MALFORMED_TIMESTAMP",
+                    }
+                ],
+            )
+            assert inserted == 1
+            s.commit()
+    finally:
+        engine.dispose()

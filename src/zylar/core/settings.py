@@ -328,13 +328,16 @@ class Settings(BaseSettings):
                     f"In {env_name}, ZYLAR_DATABASE_URL must specify a non-empty, non-placeholder username."
                 )
 
-            sa_pwd = parsed_sa.password if parsed_sa.password is not None else parsed.password
-            if not sa_pwd:
+            if parsed_sa.password is not None:
+                raw_db_password = parsed_sa.password.strip()
+            elif parsed.password is not None:
+                raw_db_password = urllib.parse.unquote(parsed.password).strip()
+            else:
+                raw_db_password = ""
+            if not raw_db_password:
                 raise ValueError(
                     f"In {env_name}, ZYLAR_DATABASE_URL must specify a non-empty database password."
                 )
-
-            raw_db_password = urllib.parse.unquote(sa_pwd).strip()
             if raw_db_password in KNOWN_PLACEHOLDER_PASSWORDS:
                 raise ValueError(
                     f"In {env_name}, ZYLAR_DATABASE_URL password must not use a known placeholder value."

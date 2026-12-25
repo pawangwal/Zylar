@@ -9,6 +9,7 @@ import re
 import stat
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from zylar.domain.events import (
 )
 from zylar.persistence.dtos import EventRefData, IncidentCreate
 from zylar.persistence.models import ReportArtifactModel
+from zylar.persistence.repositories import _is_postgresql_session, _set_local_timeout_ms
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-ReportAgent")
@@ -342,7 +344,18 @@ def render_incident_pdf_bytes(
     )
     font_path = _resolve_unicode_font()
 
+    raw_ts = report_content.get("timestamp")
+    try:
+        creation_dt = (
+            parse_event_timestamp(raw_ts)
+            if raw_ts is not None and str(raw_ts).strip()
+            else datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
+        )
+    except Exception:
+        creation_dt = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
+
     pdf = FPDF()
+    pdf.set_creation_date(creation_dt)
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
     if font_path is not None:
@@ -376,6 +389,28 @@ def render_incident_pdf_bytes(
     return bytes(pdf.output())
 
 
+def _apply_artifact_tx_timeouts(
+    session: Any,
+    *,
+    deadline_monotonic: float | None = None,
+    default_lock_timeout_ms: int = 5000,
+) -> None:
+    """Bounds PostgreSQL lock/statement/idle waits so artifact writes cannot stall workers."""
+    if not _is_postgresql_session(session):
+        return
+    lock_ms = default_lock_timeout_ms
+    stmt_ms = max(default_lock_timeout_ms, 5000)
+    if deadline_monotonic is not None:
+        remaining_ms = int((deadline_monotonic - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise TimeoutError("Report artifact publication deadline exhausted.")
+        lock_ms = max(1, min(lock_ms, remaining_ms))
+        stmt_ms = max(1, min(stmt_ms, remaining_ms))
+    _set_local_timeout_ms(session, "lock_timeout", lock_ms)
+    _set_local_timeout_ms(session, "statement_timeout", stmt_ms)
+    _set_local_timeout_ms(session, "idle_in_transaction_session_timeout", 10000)
+
+
 def _reconcile_artifact_pointer(
     session_factory: Any,
     *,
@@ -383,10 +418,12 @@ def _reconcile_artifact_pointer(
     fmt: str,
     expected_version: int,
     expected_sha256: str,
+    deadline_monotonic: float | None = None,
 ) -> str:
     """Reconciles an uncertain DB commit on `report_artifacts` via a fresh read session."""
     try:
         with session_factory() as session:
+            _apply_artifact_tx_timeouts(session, deadline_monotonic=deadline_monotonic)
             row = session.execute(
                 select(ReportArtifactModel).where(
                     ReportArtifactModel.incident_id == incident_id,
@@ -414,6 +451,7 @@ def publish_report_artifact_atomic(
     content_version: int = 1,
     session_factory: Any | None = None,
     base_dir: Path | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """Publishes a full-digest immutable artifact with no-clobber write and DB CAS pointer.
 
@@ -444,6 +482,7 @@ def publish_report_artifact_atomic(
             }
 
         with session_factory() as session:
+            _apply_artifact_tx_timeouts(session, deadline_monotonic=deadline_monotonic)
             row = session.execute(
                 select(ReportArtifactModel)
                 .where(
@@ -476,6 +515,7 @@ def publish_report_artifact_atomic(
                             fmt=fmt,
                             expected_version=content_version,
                             expected_sha256=digest,
+                            deadline_monotonic=deadline_monotonic,
                         )
                         return {
                             "status": status_reconciled,
@@ -541,6 +581,7 @@ def publish_report_artifact_atomic(
                     fmt=fmt,
                     expected_version=content_version,
                     expected_sha256=digest,
+                    deadline_monotonic=deadline_monotonic,
                 )
                 return {
                     "status": status_reconciled,
@@ -872,6 +913,7 @@ def _record_artifact_failure_if_absent(
     *,
     content_version: int = 0,
     is_permanent: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> None:
     """Records a FAILED artifact row without clobbering an AVAILABLE publication.
 
@@ -882,6 +924,7 @@ def _record_artifact_failure_if_absent(
     recorded_version = int(content_version) if is_permanent else 0
     try:
         with session_factory() as session:
+            _apply_artifact_tx_timeouts(session, deadline_monotonic=deadline_monotonic)
             row = session.execute(
                 select(ReportArtifactModel)
                 .where(
@@ -928,6 +971,7 @@ def save_report_artifacts(
     content_version: int = 1,
     session_factory: Any | None = None,
     allow_filesystem_only: bool = False,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
     """Saves JSON and PDF report artifacts atomically via DB-backed `report_artifacts` pointers.
 
@@ -956,6 +1000,7 @@ def save_report_artifacts(
                 data=json_bytes,
                 content_version=content_version,
                 session_factory=session_factory,
+                deadline_monotonic=deadline_monotonic,
             )
             statuses["json"] = str(res_j["status"])
         else:
@@ -970,7 +1015,11 @@ def save_report_artifacts(
         )
         if session_factory is not None:
             _record_artifact_failure_if_absent(
-                session_factory, authoritative_id, "json", type(exc).__name__
+                session_factory,
+                authoritative_id,
+                "json",
+                type(exc).__name__,
+                deadline_monotonic=deadline_monotonic,
             )
     collector.record_report_publication("json", statuses["json"])
 
@@ -984,6 +1033,7 @@ def save_report_artifacts(
                 data=pdf_bytes,
                 content_version=content_version,
                 session_factory=session_factory,
+                deadline_monotonic=deadline_monotonic,
             )
             statuses["pdf"] = str(res_p["status"])
         else:
@@ -1006,6 +1056,7 @@ def save_report_artifacts(
                 reason,
                 content_version=content_version,
                 is_permanent=True,
+                deadline_monotonic=deadline_monotonic,
             )
     except Exception as exc:
         logger.warning(
@@ -1015,7 +1066,11 @@ def save_report_artifacts(
         )
         if session_factory is not None:
             _record_artifact_failure_if_absent(
-                session_factory, authoritative_id, "pdf", type(exc).__name__
+                session_factory,
+                authoritative_id,
+                "pdf",
+                type(exc).__name__,
+                deadline_monotonic=deadline_monotonic,
             )
     collector.record_report_publication("pdf", statuses["pdf"])
 
@@ -1040,14 +1095,20 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
 
     for a in anomalies:
         raw_hash = extract_or_compute_raw_hash(a)
-        event_src = extract_event_source(a)
-        source_event_id = derive_event_reference_id(a, event_src, raw_hash)
+        event_src = unicodedata.normalize("NFC", extract_event_source(a))
+        source_event_id = unicodedata.normalize(
+            "NFC", derive_event_reference_id(a, event_src, raw_hash)
+        )
         event_ts = parse_event_timestamp(a.get("timestamp"), event_id=source_event_id)
         ts_us = _datetime_to_utc_micros(event_ts)
-        source_ip = str(a["source_ip"]).strip() if a.get("source_ip") else None
+        source_ip = (
+            unicodedata.normalize("NFC", str(a["source_ip"]).strip())
+            if a.get("source_ip")
+            else None
+        )
         dest_port = parse_valid_port(a.get("destination_port"))
         user_id = (
-            str(a.get("user") or a.get("username")).strip()
+            unicodedata.normalize("NFC", str(a.get("user") or a.get("username")).strip())
             if (a.get("user") or a.get("username"))
             else None
         )
@@ -1210,7 +1271,9 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             "contributing_users": state.get("contributing_users"),
         }
 
-    # Immediate persistence path (explicit commit required by UnitOfWork contract)
+    # Immediate persistence path (explicit commit required by UnitOfWork contract).
+    # Extract detached-safe scalar fields and report payload BEFORE commit so custom
+    # session factories with default `expire_on_commit=True` never raise DetachedInstanceError.
     provided_sf = state.get("session_factory")
     with UnitOfWork(provided_sf) as uow:
         active_sf = uow.session_factory
@@ -1219,29 +1282,32 @@ def generate_report_node(state: AgentState) -> dict[str, Any]:
             source_ips=state.get("contributing_ips"),
             user_identifiers=state.get("contributing_users"),
         )
+        authoritative_id = str(result.incident.incident_id)
+        was_created = bool(result.created)
+        resolved_ikey = str(result.idempotency_key)
+        mitigation_plan_snapshot = list(result.incident.mitigation_plan or [])
+        persisted_version = int(getattr(result.incident, "report_content_version", 1) or 1)
+        report_content = build_report_content_from_incident(
+            result.incident,
+            fallback_threat_intel=incident_dto.threat_intel,
+            fallback_policy_version=str(state.get("risk_policy_version", "risk-policy-v1")),
+            fallback_batch_fingerprint=batch_fingerprint,
+        )
         uow.commit()
 
-    authoritative_id = result.incident.incident_id
-    if not result.created:
+    if not was_created:
         logger.info(
             "Replay detected for idempotency key '%s'; reusing existing incident '%s'",
-            result.idempotency_key,
+            resolved_ikey,
             authoritative_id,
         )
-
-    report_content = build_report_content_from_incident(
-        result.incident,
-        fallback_threat_intel=incident_dto.threat_intel,
-        fallback_policy_version=str(state.get("risk_policy_version", "risk-policy-v1")),
-        fallback_batch_fingerprint=batch_fingerprint,
-    )
 
     # Post-commit artifact publication errors are isolated and never fail incident creation.
     try:
         save_report_artifacts(
             report_content,
-            list(result.incident.mitigation_plan or []),
-            content_version=int(getattr(result.incident, "report_content_version", 1) or 1),
+            mitigation_plan_snapshot,
+            content_version=persisted_version,
             session_factory=active_sf,
         )
     except Exception as exc:

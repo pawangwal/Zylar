@@ -310,6 +310,33 @@ def verify_owned_docker_container(
     if not rid or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", rid):
         raise RuntimeError("Safety violation: missing or invalid expected drill run ID.")
 
+    # Verify active Docker context points strictly to a local daemon socket/pipe so a remote
+    # context cannot satisfy container labels while callers connect to local loopback.
+    try:
+        ctx_res = runner(
+            ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=build_allowlisted_child_env(),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Safety violation: failed to inspect active Docker context ({type(exc).__name__})."
+        ) from None
+    if ctx_res.returncode != 0:
+        raise RuntimeError(
+            "Safety violation: could not verify active Docker context endpoint."
+        )
+    docker_endpoint = ctx_res.stdout.strip().lower()
+    if not (
+        docker_endpoint.startswith("unix://")
+        or docker_endpoint.startswith("npipe://")
+    ):
+        raise RuntimeError(
+            "Safety violation: refusing non-local Docker context endpoint for loopback database ownership check."
+        )
+
     fmt = (
         f'{{{{index .Config.Labels "{expected_label_key}"}}}}|'
         f'{{{{index .Config.Labels "{expected_run_id_key}"}}}}|'

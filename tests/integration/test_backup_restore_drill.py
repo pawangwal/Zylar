@@ -168,16 +168,44 @@ def test_escape_pgpass_field_handles_backslashes_colons_and_rejects_control_char
 
 
 def test_verify_owned_docker_container_enforces_labels_and_loopback_port() -> None:
+    def _make_runner(inspect_stdout: str, *, context_stdout: str = "unix:///var/run/docker.sock\n"):
+        def _fake(cmd, **_kwargs):
+            if cmd[:3] == ["docker", "context", "inspect"]:
+                return MagicMock(returncode=0, stdout=context_stdout)
+            return MagicMock(returncode=0, stdout=inspect_stdout)
+
+        return _fake
+
     ok_json = '{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"55432"}]}'
-    ok_runner = MagicMock(
-        return_value=MagicMock(returncode=0, stdout=f"true|run-1234|{ok_json}\n")
-    )
+    ok_runner = _make_runner(f"true|run-1234|{ok_json}\n")
     _safety.verify_owned_docker_container(
         "cid-ok-1",
         expected_run_id="run-1234",
         expected_host_port=55432,
         runner=ok_runner,
     )
+
+    # Windows local named-pipe context accepted
+    npipe_runner = _make_runner(
+        f"true|run-1234|{ok_json}\n", context_stdout="npipe:////./pipe/docker_engine\n"
+    )
+    _safety.verify_owned_docker_container(
+        "cid-ok-1",
+        expected_run_id="run-1234",
+        expected_host_port=55432,
+        runner=npipe_runner,
+    )
+
+    # Remote Docker context MUST be rejected even when container labels match
+    for remote_ep in ("tcp://remote.example:2376\n", "ssh://admin@remote.example\n"):
+        remote_runner = _make_runner(f"true|run-1234|{ok_json}\n", context_stdout=remote_ep)
+        with pytest.raises(RuntimeError, match="non-local Docker context"):
+            _safety.verify_owned_docker_container(
+                "cid-ok-1",
+                expected_run_id="run-1234",
+                expected_host_port=55432,
+                runner=remote_runner,
+            )
 
     # Wrong run_id rejected
     with pytest.raises(RuntimeError, match="ownership labels"):
@@ -199,9 +227,7 @@ def test_verify_owned_docker_container_enforces_labels_and_loopback_port() -> No
 
     # Non-loopback binding rejected
     non_loop_json = '{"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"55432"}]}'
-    bad_runner = MagicMock(
-        return_value=MagicMock(returncode=0, stdout=f"true|run-1234|{non_loop_json}\n")
-    )
+    bad_runner = _make_runner(f"true|run-1234|{non_loop_json}\n")
     with pytest.raises(RuntimeError, match="port binding"):
         _safety.verify_owned_docker_container(
             "cid-ok-1",

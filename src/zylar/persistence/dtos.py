@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,26 +18,34 @@ def _datetime_to_utc_micros(ts: datetime) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
+def _nfc_str(value: str) -> str:
+    return unicodedata.normalize("NFC", value)
+
+
+def _nfc_opt_str(value: str | None) -> str | None:
+    return unicodedata.normalize("NFC", value) if value is not None else None
+
+
 def _ref_base_identity(r: Any) -> tuple[str, str, int, str | None, int | None, str | None]:
     return (
-        r.event_source,
-        r.source_event_id,
+        _nfc_str(r.event_source),
+        _nfc_str(r.source_event_id),
         _datetime_to_utc_micros(r.event_timestamp),
-        r.source_ip,
+        _nfc_opt_str(r.source_ip),
         r.destination_port,
-        r.user_identifier,
+        _nfc_opt_str(r.user_identifier),
     )
 
 
 def _ref_full_identity(r: Any) -> tuple[str, str, str, int, str | None, int | None, str | None]:
     return (
-        r.event_source,
-        r.source_event_id,
+        _nfc_str(r.event_source),
+        _nfc_str(r.source_event_id),
         str(r.raw_event_hash or "").strip().lower(),
         _datetime_to_utc_micros(r.event_timestamp),
-        r.source_ip,
+        _nfc_opt_str(r.source_ip),
         r.destination_port,
-        r.user_identifier,
+        _nfc_opt_str(r.user_identifier),
     )
 
 

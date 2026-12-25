@@ -246,54 +246,49 @@ class IncidentRepository:
             if cand is not None and data.matches_legacy_incident(cand):
                 matched_by_id[cand.id] = cand
 
+        candidates: list[IncidentModel] = []
+        anchor: Any = None
+        if data.event_refs:
+            anchor = data.event_refs[0]
+            candidates = list(
+                self._session.execute(
+                    select(IncidentModel)
+                    .join(
+                        IncidentEventRefModel,
+                        IncidentEventRefModel.incident_id == IncidentModel.id,
+                    )
+                    .options(selectinload(IncidentModel.event_refs))
+                    .where(
+                        IncidentEventRefModel.event_source == anchor.event_source,
+                        IncidentEventRefModel.source_event_id == anchor.source_event_id,
+                        IncidentModel.idempotency_key.like("batch:%"),
+                    )
+                    .order_by(IncidentModel.created_at.asc(), IncidentModel.id.asc())
+                    .limit(legacy_candidate_limit + 1)
+                )
+                .scalars()
+                .unique()
+                .all()
+            )
+            for cand in candidates:
+                if data.matches_legacy_incident(cand):
+                    matched_by_id[cand.id] = cand
+
         if len(matched_by_id) > 1:
             ids = sorted(c.incident_id for c in matched_by_id.values())
             raise IdempotencyConflictError(
                 f"Ambiguous historical Phase 9 replay candidates for canonical key "
                 f"'{data.idempotency_key}': {ids}."
             )
-        if len(matched_by_id) == 1:
-            return next(iter(matched_by_id.values()))
-
-        if not data.event_refs:
-            return None
-        anchor = data.event_refs[0]
-        candidates = (
-            self._session.execute(
-                select(IncidentModel)
-                .join(
-                    IncidentEventRefModel,
-                    IncidentEventRefModel.incident_id == IncidentModel.id,
-                )
-                .options(selectinload(IncidentModel.event_refs))
-                .where(
-                    IncidentEventRefModel.event_source == anchor.event_source,
-                    IncidentEventRefModel.source_event_id == anchor.source_event_id,
-                    IncidentModel.idempotency_key.like("batch:%"),
-                )
-                .order_by(IncidentModel.created_at.asc(), IncidentModel.id.asc())
-                .limit(legacy_candidate_limit + 1)
-            )
-            .scalars()
-            .unique()
-            .all()
-        )
-        fallback_matches = [cand for cand in candidates if data.matches_legacy_incident(cand)]
-        if len(fallback_matches) > 1:
-            ids = sorted(c.incident_id for c in fallback_matches)
-            raise IdempotencyConflictError(
-                f"Ambiguous historical Phase 9 replay candidates for canonical key "
-                f"'{data.idempotency_key}': {ids}."
-            )
-        if len(candidates) > legacy_candidate_limit:
+        if anchor is not None and len(candidates) > legacy_candidate_limit:
             raise IdempotencyConflictError(
                 f"Inconclusive historical Phase 9 replay search for canonical key "
                 f"'{data.idempotency_key}': more than {legacy_candidate_limit} overlapping "
                 f"historical `batch:` candidates share anchor event "
                 f"({anchor.event_source}:{anchor.source_event_id})."
             )
-        if len(fallback_matches) == 1:
-            return fallback_matches[0]
+        if len(matched_by_id) == 1:
+            return next(iter(matched_by_id.values()))
         return None
 
     def update_status(
@@ -1199,22 +1194,24 @@ class CheckpointRepository:
             )
 
         # Suppress exact replay duplicates against migrated historical rows strictly when
-        # BOTH payload hash AND recoverable original identifier match verbatim. Distinct
-        # payloads or spoofed doc IDs always coexist in disjoint namespaces.
+        # the migrated row carries an explicit original document identifier (`legacy_ambiguous`
+        # with non-null `legacy_source_doc_id`) that matches the incoming document ID (`doc_id`,
+        # NOT merely telemetry `event_id`) AND payload hash matches verbatim. Distinct document
+        # identities always coexist in disjoint namespaces.
         filtered_records: list[dict[str, Any]] = []
-        for rec in records_to_insert:
-            if rec["id_provenance"] in ("es_doc_id", "es_doc_id_hash") and rec["event_id"]:
+        for idx, rec in enumerate(records_to_insert):
+            item = dead_letters[idx]
+            raw_doc_id = item.get("doc_id") if "doc_id" in item else item.get("event_id")
+            clean_doc_id = str(raw_doc_id).strip() if raw_doc_id is not None else ""
+            if rec["id_provenance"] in ("es_doc_id", "es_doc_id_hash") and clean_doc_id:
                 legacy_dup = self._session.execute(
                     select(DeadLetterEventModel.id)
                     .where(
                         DeadLetterEventModel.stream_id == stream_id,
-                        DeadLetterEventModel.id_provenance.in_(("legacy_pk", "legacy_ambiguous")),
+                        DeadLetterEventModel.id_provenance == "legacy_ambiguous",
+                        DeadLetterEventModel.legacy_source_doc_id.is_not(None),
+                        DeadLetterEventModel.legacy_source_doc_id == clean_doc_id,
                         DeadLetterEventModel.raw_event_hash == rec["raw_event_hash"],
-                        func.coalesce(
-                            DeadLetterEventModel.legacy_source_doc_id,
-                            DeadLetterEventModel.event_id,
-                        )
-                        == str(rec["event_id"]),
                     )
                     .limit(1)
                 ).scalar_one_or_none()

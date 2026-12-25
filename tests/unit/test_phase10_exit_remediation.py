@@ -9,6 +9,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -917,3 +918,303 @@ def test_review_must_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyP
     # SEC-MF2: get_reports_dir() must NOT pre-resolve root symlinks
     monkeypatch.setattr(report_agent, "REPORTS_DIR", tmp_path / "raw_root_link")
     assert report_agent.get_reports_dir() == tmp_path / "raw_root_link"
+
+
+def test_pdf_output_is_byte_deterministic_across_clock_advances() -> None:
+    """Same persisted report_content produces identical PDF bytes even after the clock advances."""
+    import time as _time
+
+    payload = {
+        "incident_id": "ZYLAR-INC-PDFDET1",
+        "timestamp": "2026-12-21T18:10:00+00:00",
+        "attack_classification": "Brute Force",
+        "risk_score": 65,
+        "risk_category": "Medium",
+        "mitigation_plan": ["Monitor IP"],
+    }
+    b1 = report_agent.render_incident_pdf_bytes(payload, ["Monitor IP"])
+    _time.sleep(1.1)
+    b2 = report_agent.render_incident_pdf_bytes(payload, ["Monitor IP"])
+    assert b1 == b2
+
+
+def test_generate_report_node_supports_expire_on_commit_true_session_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Immediate persistence path works with default SQLAlchemy sessionmaker(expire_on_commit=True)."""
+    sf_base, engine = _make_full_sqlite_sf(tmp_path)
+    sf_expire = sessionmaker(bind=engine, expire_on_commit=True)
+    monkeypatch.setattr(report_agent, "REPORTS_DIR", tmp_path / "reports_exp")
+    try:
+        res = generate_report_node(
+            {
+                "anomalies": [
+                    {
+                        "event_id": "exp-ev-1",
+                        "source": "ssh-auth",
+                        "timestamp": "2026-12-24T12:00:00Z",
+                        "source_ip": "198.51.100.1",
+                    }
+                ],
+                "attack_classification": "Brute Force",
+                "risk_score": 55,
+                "risk_category": "Medium",
+                "mitigation_plan": ["Block IP"],
+                "defer_persistence": False,
+                "session_factory": sf_expire,
+            }
+        )
+        assert res["incident_id"].startswith("ZYLAR-INC-")
+    finally:
+        engine.dispose()
+        del sf_base
+
+
+def test_event_ref_identity_nfc_matches_decomposed_unicode(tmp_path: Path) -> None:
+    """Equivalent NFC and NFD event_source strings resolve as an idempotent replay."""
+    sf, engine = _make_full_sqlite_sf(tmp_path)
+    ev_ts = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    ref_nfc = EventRefData(
+        event_source="caf\u00e9",
+        source_event_id="ev-uni-1",
+        raw_event_hash="f" * 64,
+        event_timestamp=ev_ts,
+    )
+    ref_nfd = EventRefData(
+        event_source="cafe\u0301",
+        source_event_id="ev-uni-1",
+        raw_event_hash="f" * 64,
+        event_timestamp=ev_ts,
+    )
+    try:
+        with sf() as s:
+            repo = IncidentRepository(s)
+            r1 = repo.create_incident(
+                IncidentCreate(
+                    incident_id="ZYLAR-INC-UNI1",
+                    idempotency_key=f"inc:v1:{'9' * 64}",
+                    timestamp=ev_ts,
+                    attack_classification="Brute Force",
+                    risk_score=50,
+                    risk_category="Medium",
+                    anomalous_events_count=1,
+                    event_refs=[ref_nfc],
+                    is_canonical_auto_key=True,
+                )
+            )
+            s.commit()
+            assert r1.created is True
+            r2 = repo.create_incident(
+                IncidentCreate(
+                    incident_id="ZYLAR-INC-UNI2",
+                    idempotency_key=f"inc:v1:{'9' * 64}",
+                    timestamp=ev_ts,
+                    attack_classification="Brute Force",
+                    risk_score=50,
+                    risk_category="Medium",
+                    anomalous_events_count=1,
+                    event_refs=[ref_nfd],
+                    is_canonical_auto_key=True,
+                )
+            )
+            assert r2.created is False
+            assert r2.incident.incident_id == "ZYLAR-INC-UNI1"
+    finally:
+        engine.dispose()
+
+
+def test_find_legacy_phase9_replay_combines_exact_and_fallback_matches_for_ambiguity(
+    tmp_path: Path,
+) -> None:
+    """Exact legacy key match must NOT hide a second distinct fallback-only `batch:` match."""
+    sf, engine = _make_full_sqlite_sf(tmp_path)
+    ev_ts = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    ref = EventRefData(
+        event_source="zeek",
+        source_event_id="ambig-1",
+        raw_event_hash="a" * 64,
+        event_timestamp=ev_ts,
+    )
+    try:
+        with sf() as s:
+            s.add(
+                IncidentModel(
+                    id=uuid.uuid4(),
+                    incident_id="ZYLAR-INC-EXACT1",
+                    idempotency_key="batch:Brute Force:exactkey123",
+                    timestamp=ev_ts,
+                    attack_classification="Brute Force",
+                    risk_score=50,
+                    risk_category="Medium",
+                    anomalous_events_count=1,
+                )
+            )
+            s.flush()
+            inc_exact = s.execute(
+                select(IncidentModel).where(IncidentModel.incident_id == "ZYLAR-INC-EXACT1")
+            ).scalar_one()
+            s.add(
+                IncidentEventRefModel(
+                    incident_id=inc_exact.id,
+                    event_source="zeek",
+                    source_event_id="ambig-1",
+                    raw_event_hash="a" * 64,
+                    event_timestamp=ev_ts,
+                )
+            )
+            inc_fb = IncidentModel(
+                id=uuid.uuid4(),
+                incident_id="ZYLAR-INC-FALLBACK1",
+                idempotency_key="batch:Brute Force:fallbackkey456",
+                timestamp=ev_ts,
+                attack_classification="Brute Force",
+                risk_score=50,
+                risk_category="Medium",
+                anomalous_events_count=1,
+            )
+            s.add(inc_fb)
+            s.flush()
+            s.add(
+                IncidentEventRefModel(
+                    incident_id=inc_fb.id,
+                    event_source="zeek",
+                    source_event_id="ambig-1",
+                    raw_event_hash="a" * 64,
+                    event_timestamp=ev_ts,
+                )
+            )
+            s.commit()
+
+            repo = IncidentRepository(s)
+            dto = IncidentCreate(
+                incident_id="ZYLAR-INC-NEW1",
+                idempotency_key=f"inc:v1:{'c' * 64}",
+                timestamp=ev_ts,
+                attack_classification="Brute Force",
+                risk_score=50,
+                risk_category="Medium",
+                anomalous_events_count=1,
+                event_refs=[ref],
+                is_canonical_auto_key=True,
+                legacy_idempotency_keys=["batch:Brute Force:exactkey123"],
+            )
+            with pytest.raises(IdempotencyConflictError, match="Ambiguous historical Phase 9"):
+                repo._find_legacy_phase9_replay(dto)
+    finally:
+        engine.dispose()
+
+
+def test_reconcile_pending_reports_preserves_forward_and_missing_file_cursors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Periodic oldest probe keeps forward cursor; missing-file scan retains deferred rows."""
+    import zylar.ingestion.enrichment as enr
+
+    sf, engine = _make_full_sqlite_sf(tmp_path)
+    reports_root = tmp_path / "reports_fair"
+    monkeypatch.setattr(report_agent, "REPORTS_DIR", reports_root)
+    base_ts = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    created_ids: list[str] = []
+    try:
+        with sf() as s:
+            for i in range(6):
+                inc_id = f"ZYLAR-INC-MISS-{i:02d}"
+                created_ids.append(inc_id)
+                s.add(
+                    IncidentModel(
+                        id=uuid.uuid4(),
+                        incident_id=inc_id,
+                        idempotency_key=f"inc:v1:{hashlib.sha256(inc_id.encode()).hexdigest()}",
+                        timestamp=base_ts + timedelta(seconds=i),
+                        updated_at=base_ts + timedelta(seconds=i),
+                        attack_classification="Brute Force",
+                        risk_score=50,
+                        risk_category="Medium",
+                        mitigation_plan=["Review"],
+                        enrichment_status="SKIPPED",
+                        report_content_version=1,
+                    )
+                )
+                s.add(
+                    ReportArtifactModel(
+                        incident_id=inc_id,
+                        format="json",
+                        status="AVAILABLE",
+                        current_version=1,
+                        artifact_relpath=f"{inc_id}/v1.{'a' * 64}.json",
+                        content_sha256="a" * 64,
+                        artifact_schema_version="report-artifact-v1",
+                    )
+                )
+                s.add(
+                    ReportArtifactModel(
+                        incident_id=inc_id,
+                        format="pdf",
+                        status="FAILED",
+                        current_version=1,
+                        error_code="UNICODE_FONT_UNAVAILABLE",
+                    )
+                )
+            s.commit()
+
+        enr.reset_report_reconciliation_state()
+        attempted: list[str] = []
+        orig_save = enr.save_report_artifacts
+
+        def _always_fail_save(content: dict[str, Any], *_a: Any, **_k: Any) -> dict[str, str]:
+            attempted.append(str(content["incident_id"]))
+            return {"json": "FAILED", "pdf": "FAILED"}
+
+        monkeypatch.setattr(enr, "save_report_artifacts", _always_fail_save)
+        try:
+            enr.reconcile_pending_reports(
+                sf, max_per_cycle=2, base_dir=reports_root, failure_cooldown_seconds=60.0
+            )
+            enr.reconcile_pending_reports(
+                sf, max_per_cycle=2, base_dir=reports_root, failure_cooldown_seconds=60.0
+            )
+            enr.reconcile_pending_reports(
+                sf, max_per_cycle=2, base_dir=reports_root, failure_cooldown_seconds=60.0
+            )
+        finally:
+            monkeypatch.setattr(enr, "save_report_artifacts", orig_save)
+
+        assert set(created_ids) == set(attempted), f"Starved incidents: {set(created_ids) - set(attempted)}"
+
+        # Confirm periodic oldest-first probe does NOT discard forward DB cursor when DB backlog exists
+        with sf() as s:
+            db_inc_1 = "ZYLAR-INC-DBCUR-01"
+            db_inc_2 = "ZYLAR-INC-DBCUR-02"
+            t_cur1 = base_ts + timedelta(seconds=50)
+            t_cur2 = base_ts + timedelta(seconds=60)
+            id_cur1 = uuid.uuid4()
+            id_cur2 = uuid.uuid4()
+            for uid, inc_id, ts_val in ((id_cur1, db_inc_1, t_cur1), (id_cur2, db_inc_2, t_cur2)):
+                s.add(
+                    IncidentModel(
+                        id=uid,
+                        incident_id=inc_id,
+                        idempotency_key=f"inc:v1:{hashlib.sha256(inc_id.encode()).hexdigest()}",
+                        timestamp=ts_val,
+                        updated_at=ts_val,
+                        attack_classification="Brute Force",
+                        risk_score=50,
+                        risk_category="Medium",
+                        mitigation_plan=["Review"],
+                        enrichment_status="SKIPPED",
+                        report_content_version=1,
+                    )
+                )
+            s.commit()
+
+        enr.reset_report_reconciliation_state()
+        enr._DB_RECONCILE_CYCLE_COUNT = enr._DB_RECONCILE_RESET_INTERVAL - 1
+        saved_cursor = (t_cur1, id_cur1)
+        enr._DB_RECONCILE_CURSOR = saved_cursor
+        enr.reconcile_pending_reports(
+            sf, max_per_cycle=2, base_dir=reports_root, failure_cooldown_seconds=60.0
+        )
+        assert enr._DB_RECONCILE_CURSOR == saved_cursor
+    finally:
+        enr.reset_report_reconciliation_state()
+        engine.dispose()

@@ -54,7 +54,19 @@ def upgrade() -> None:
 
     # Exact string equality against amended 0006's deterministic `'legacy-pk:' || id` key.
     # No SQL LIKE wildcards and no prefix-based provenance guessing!
+    # Temporarily drop `uq_dead_letter_stream_doc` around the rewrite so valid swapped keys
+    # (e.g. id=1 'legacy-pk:2' and id=2 'legacy-pk:1') do not collide mid-UPDATE.
     if bind.dialect.name == "postgresql":
+        uq_exists = bind.execute(
+            sa.text(
+                "SELECT 1 FROM pg_constraint c "
+                "JOIN pg_class t ON c.conrelid = t.oid "
+                "WHERE t.relname = 'dead_letter_events' "
+                "AND c.conname = 'uq_dead_letter_stream_doc'"
+            )
+        ).fetchone()
+        if uq_exists is not None:
+            op.drop_constraint("uq_dead_letter_stream_doc", "dead_letter_events", type_="unique")
         bind.execute(
             sa.text(
                 "UPDATE dead_letter_events "
@@ -72,6 +84,12 @@ def upgrade() -> None:
                 "  AND id_provenance NOT IN ('legacy_pk', 'legacy_ambiguous')"
             )
         )
+        if uq_exists is not None:
+            op.create_unique_constraint(
+                "uq_dead_letter_stream_doc",
+                "dead_letter_events",
+                ["stream_id", "source_doc_id"],
+            )
         ck_exists = bind.execute(
             sa.text(
                 "SELECT 1 FROM pg_constraint c "
@@ -87,6 +105,14 @@ def upgrade() -> None:
                 "id_provenance IN ('es_doc_id', 'es_doc_id_hash', 'payload_hash', 'legacy_pk', 'legacy_ambiguous')",
             )
     else:
+        uq_names = {
+            uq.get("name")
+            for uq in sa.inspect(bind).get_unique_constraints("dead_letter_events")
+        }
+        has_uq_doc = "uq_dead_letter_stream_doc" in uq_names
+        if has_uq_doc:
+            with op.batch_alter_table("dead_letter_events") as batch_op:
+                batch_op.drop_constraint("uq_dead_letter_stream_doc", type_="unique")
         bind.execute(
             sa.text(
                 "UPDATE dead_letter_events "
@@ -105,6 +131,11 @@ def upgrade() -> None:
             )
         )
         with op.batch_alter_table("dead_letter_events") as batch_op:
+            if has_uq_doc:
+                batch_op.create_unique_constraint(
+                    "uq_dead_letter_stream_doc",
+                    ["stream_id", "source_doc_id"],
+                )
             batch_op.create_check_constraint(
                 "chk_dead_letter_id_provenance",
                 "id_provenance IN ('es_doc_id', 'es_doc_id_hash', 'payload_hash', 'legacy_pk', 'legacy_ambiguous')",

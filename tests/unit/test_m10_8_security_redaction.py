@@ -80,3 +80,31 @@ def test_sanitize_error_message_scrubs_decoded_password_and_query() -> None:
     assert "p@ss!word" not in cleaned
     assert "p%40ss%21word" not in cleaned
     assert "q_secret" not in cleaned
+
+
+def test_sanitize_text_ignores_brackets_inside_quoted_params_and_redacts_encoded_url_query() -> None:
+    from zylar.core.redaction import sanitize_text
+
+    quoted_params = "[parameters: {'password': 'secret]with[brackets', 'list': [1, 2]}]"
+    clean_params = sanitize_text(quoted_params, max_len=500)
+    assert "secret]with[brackets" not in clean_params
+    assert clean_params == "[parameters: <redacted>]"
+
+    encoded_url = "https://service.test/api?%74oken=credential-value&page=2."
+    clean_url = sanitize_text(encoded_url, max_len=500)
+    assert "credential-value" not in clean_url
+    assert "page=2" in clean_url
+
+
+def test_settings_production_does_not_double_decode_sqlalchemy_password() -> None:
+    # Real password is 8 chars: `ab%43%44` -> URL-encoded once as `ab%2543%2544`
+    s = Settings(
+        _env_file=None,
+        environment="production",
+        auth_signing_key="a" * 40,
+        database_url="postgresql+psycopg://zylar:ab%2543%2544@db.internal:5432/zylar_db",
+        elasticsearch_url="https://es.internal:9200",
+        elasticsearch_username="elastic",
+        elasticsearch_password="StrongEsPassword123!",
+    )
+    assert s.environment == "production"

@@ -369,6 +369,8 @@ def _persist_enrichment_failure(
 def regenerate_incident_report(
     session_factory: sessionmaker[Session],
     incident_uuid: uuid.UUID,
+    *,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, str]:
     """Regenerates immutable versioned report artifacts from the authoritative persisted row."""
     with session_factory() as session:
@@ -386,6 +388,7 @@ def regenerate_incident_report(
         mitigation_plan,
         content_version=content_version,
         session_factory=session_factory,
+        deadline_monotonic=deadline_monotonic,
     )
 
 
@@ -476,45 +479,63 @@ def reconcile_pending_reports(
         # Phase A: DB-authoritative eligibility filter applied BEFORE candidate limit,
         # using a rotating (updated_at, id) cursor so persistently failing oldest incidents
         # cannot starve later eligible incidents even if polling intervals exceed cooldown.
-        # Periodically resets to an oldest-first pass so continuous newer arrivals cannot
-        # permanently trap expired-cooldown incidents below the cursor (CR-R3-01).
+        # Every `_DB_RECONCILE_RESET_INTERVAL` cycles, reserve 1 slot for an oldest-first
+        # probe WITHOUT discarding the forward cursor, so neither expired-cooldown older
+        # rows nor tail rows can be starved indefinitely.
         with _RECONCILE_STATE_LOCK:
             _DB_RECONCILE_CYCLE_COUNT += 1
-            if _DB_RECONCILE_CYCLE_COUNT >= _DB_RECONCILE_RESET_INTERVAL:
+            run_oldest_probe = _DB_RECONCILE_CYCLE_COUNT >= _DB_RECONCILE_RESET_INTERVAL
+            if run_oldest_probe:
                 _DB_RECONCILE_CYCLE_COUNT = 0
-                db_cursor = None
-            else:
-                db_cursor = _DB_RECONCILE_CURSOR
+            db_cursor = _DB_RECONCILE_CURSOR
 
-        db_rows: list[Any] = []
+        next_db_cursor: tuple[datetime, uuid.UUID] | None = db_cursor
         if db_budget > 0:
-            db_stmt = base_db_stmt
-            if db_cursor is not None:
-                db_stmt = db_stmt.where(
-                    tuple_(IncidentModel.updated_at, IncidentModel.id) > db_cursor
-                )
-            db_stmt = db_stmt.order_by(
-                IncidentModel.updated_at.asc(), IncidentModel.id.asc()
-            ).limit(db_budget)
-            db_rows = list(session.execute(db_stmt).all())
-
-            # Wrap around to the beginning if the cursor passed the tail of eligible rows.
-            if not db_rows and db_cursor is not None:
-                wrap_stmt = base_db_stmt.order_by(
+            if run_oldest_probe:
+                oldest_stmt = base_db_stmt.order_by(
                     IncidentModel.updated_at.asc(), IncidentModel.id.asc()
-                ).limit(db_budget)
-                db_rows = list(session.execute(wrap_stmt).all())
+                ).limit(1)
+                for inc_uuid, _ in session.execute(oldest_stmt).all():
+                    if inc_uuid not in candidate_set:
+                        candidates.append(inc_uuid)
+                        candidate_set.add(inc_uuid)
 
-        next_db_cursor: tuple[datetime, uuid.UUID] | None = None
-        if db_rows:
-            last_id, last_updated = db_rows[-1]
-            next_db_cursor = (last_updated, last_id)
+            forward_budget = db_budget - len(candidates)
+            if forward_budget > 0:
+                db_stmt = base_db_stmt
+                if candidate_set:
+                    db_stmt = db_stmt.where(IncidentModel.id.not_in(candidate_set))
+                if db_cursor is not None:
+                    db_stmt = db_stmt.where(
+                        tuple_(IncidentModel.updated_at, IncidentModel.id) > db_cursor
+                    )
+                db_stmt = db_stmt.order_by(
+                    IncidentModel.updated_at.asc(), IncidentModel.id.asc()
+                ).limit(forward_budget)
+                db_rows = list(session.execute(db_stmt).all())
 
-        for inc_uuid, _ in db_rows:
-            candidates.append(inc_uuid)
-            candidate_set.add(inc_uuid)
+                # Wrap around to the beginning only when the forward cursor passed the tail.
+                if not db_rows and db_cursor is not None:
+                    wrap_stmt = base_db_stmt
+                    if candidate_set:
+                        wrap_stmt = wrap_stmt.where(IncidentModel.id.not_in(candidate_set))
+                    wrap_stmt = wrap_stmt.order_by(
+                        IncidentModel.updated_at.asc(), IncidentModel.id.asc()
+                    ).limit(forward_budget)
+                    db_rows = list(session.execute(wrap_stmt).all())
+
+                if db_rows:
+                    last_id, last_updated = db_rows[-1]
+                    next_db_cursor = (last_updated, last_id)
+                    for inc_uuid, _ in db_rows:
+                        candidates.append(inc_uuid)
+                        candidate_set.add(inc_uuid)
+                elif not candidate_set:
+                    next_db_cursor = None
 
         # Phase B: Fair rotating bounded scan of AVAILABLE artifacts to detect missing files.
+        # Retain unselected missing-file candidates by setting the next cursor strictly before
+        # the first missing row deferred due to `max_per_cycle` budget.
         remaining_slots = max_per_cycle - len(candidates)
         if remaining_slots > 0:
             with _RECONCILE_STATE_LOCK:
@@ -531,33 +552,46 @@ def reconcile_pending_reports(
             ).limit(fs_scan_limit)
             available_rows = list(session.execute(fs_stmt).scalars().all())
 
-            # Wrap around to the start if we reached the end of the table while under budget.
+            # Default next cursor wraps when fewer than `fs_scan_limit` rows remain.
             if len(available_rows) < fs_scan_limit:
                 next_cursor: tuple[str, str] | None = None
             else:
                 last_row = available_rows[-1]
                 next_cursor = (str(last_row.incident_id), str(last_row.format))
 
-            missing_inc_ids: list[str] = []
-            for row in available_rows:
+            missing_rows_with_idx: list[tuple[int, str]] = []
+            for idx, row in enumerate(available_rows):
                 if not _artifact_file_exists_for_row(row, base_dir=base_dir):
-                    missing_inc_ids.append(str(row.incident_id))
+                    missing_rows_with_idx.append((idx, str(row.incident_id)))
 
-            if missing_inc_ids:
-                inc_lookup_stmt = select(IncidentModel.id).where(
+            if missing_rows_with_idx:
+                missing_inc_ids = list({inc_id for _, inc_id in missing_rows_with_idx})
+                inc_lookup_stmt = select(IncidentModel.incident_id, IncidentModel.id).where(
                     IncidentModel.incident_id.in_(missing_inc_ids)
                 )
                 if cooled_ids:
                     inc_lookup_stmt = inc_lookup_stmt.where(IncidentModel.id.not_in(cooled_ids))
-                inc_lookup_stmt = inc_lookup_stmt.order_by(
-                    IncidentModel.updated_at.asc(), IncidentModel.id.asc()
-                )
-                for inc_uuid in session.execute(inc_lookup_stmt).scalars().all():
+                eligible_uuid_by_inc_id = {
+                    str(inc_id): inc_uuid
+                    for inc_id, inc_uuid in session.execute(inc_lookup_stmt).all()
+                }
+                first_deferred_idx: int | None = None
+                for row_idx, inc_id in missing_rows_with_idx:
+                    inc_uuid = eligible_uuid_by_inc_id.get(inc_id)
+                    if inc_uuid is None or inc_uuid in candidate_set:
+                        continue
                     if len(candidates) >= max_per_cycle:
+                        first_deferred_idx = row_idx
                         break
-                    if inc_uuid not in candidate_set:
-                        candidates.append(inc_uuid)
-                        candidate_set.add(inc_uuid)
+                    candidates.append(inc_uuid)
+                    candidate_set.add(inc_uuid)
+
+                if first_deferred_idx is not None:
+                    if first_deferred_idx > 0:
+                        prev_row = available_rows[first_deferred_idx - 1]
+                        next_cursor = (str(prev_row.incident_id), str(prev_row.format))
+                    else:
+                        next_cursor = cursor
 
             with _RECONCILE_STATE_LOCK:
                 _MISSING_FILE_SCAN_CURSOR = next_cursor
@@ -840,7 +874,11 @@ def enrich_incident_post_commit(
         artifact_status: dict[str, str] | None = None
         if regenerate_report:
             try:
-                artifact_status = regenerate_incident_report(session_factory, claimed_uuid)
+                artifact_status = regenerate_incident_report(
+                    session_factory,
+                    claimed_uuid,
+                    deadline_monotonic=cycle_deadline_monotonic,
+                )
             except Exception as rep_exc:
                 logger.warning(
                     "Post-enrichment report regeneration failed for %s (%s): %s",
