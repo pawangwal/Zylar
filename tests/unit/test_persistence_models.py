@@ -32,7 +32,7 @@ def test_model_classes_mapped():
 
 
 def test_metadata_contains_all_ten_tables():
-    """Verifies that Base.metadata registers exactly the ten required PostgreSQL tables."""
+    """Verifies that Base.metadata registers all eleven required PostgreSQL tables (incl. M10.7 report_artifacts)."""
     table_names = set(Base.metadata.tables.keys())
     expected = {
         "incidents",
@@ -45,6 +45,7 @@ def test_metadata_contains_all_ten_tables():
         "dead_letter_events",
         "users",
         "worker_instances",
+        "report_artifacts",
     }
     assert table_names == expected
 

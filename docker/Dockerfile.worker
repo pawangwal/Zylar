@@ -36,7 +36,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN groupadd -g 10001 zylar && \
     useradd -u 10001 -g zylar -s /sbin/nologin -d /app zylaruser && \
-    apt-get update && apt-get install -y --no-install-recommends curl && \
+    apt-get update && apt-get install -y --no-install-recommends curl fonts-dejavu-core && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv

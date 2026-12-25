@@ -340,9 +340,9 @@ def _provision_isolated_roles_db(
 
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 5432
-        mig_url = f"postgresql+psycopg://zylar_migration:{mig_pass}@{host}:{port}/{test_db_name}"
-        app_url = f"postgresql+psycopg://zylar_app:{app_pass}@{host}:{port}/{test_db_name}"
-        read_url = f"postgresql+psycopg://zylar_read:{read_pass}@{host}:{port}/{test_db_name}"
+        mig_url = f"postgresql+psycopg://zylar_migration:{urllib.parse.quote(mig_pass, safe='')}@{host}:{port}/{test_db_name}"
+        app_url = f"postgresql+psycopg://zylar_app:{urllib.parse.quote(app_pass, safe='')}@{host}:{port}/{test_db_name}"
+        read_url = f"postgresql+psycopg://zylar_read:{urllib.parse.quote(read_pass, safe='')}@{host}:{port}/{test_db_name}"
 
         # Step 2: Run Alembic migrations as zylar_migration (not superuser)
         if mig_override_fn is not None:
@@ -632,3 +632,148 @@ def test_users_table_column_restrictions_and_reconciler(disposable_roles_test_db
 
     app_engine.dispose()
     read_engine.dispose()
+
+
+def test_init_postgres_sh_fails_closed_on_missing_or_empty_env() -> None:
+    """Fresh postgres container MUST refuse initialization when ZYLAR_ENVIRONMENT is unset/empty."""
+    repo_root = Path(__file__).resolve().parents[2]
+    init_sh = (repo_root / "scripts" / "sql" / "init-postgres.sh").as_posix()
+    sql_dir = (repo_root / "scripts" / "sql").as_posix()
+    for env_args in ([], ["-e", "ZYLAR_ENVIRONMENT="], ["-e", "ZYLAR_ENVIRONMENT=   "]):
+        rid = uuid.uuid4().hex[:8]
+        cname = f"zylar-test-init-fail-{rid}"
+        ephem_pw = f"ephem_{secrets.token_hex(8)}"
+        try:
+            res = subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--name",
+                    cname,
+                    "--label",
+                    f"{ISOLATION_LABEL_KEY}=true",
+                    "--label",
+                    f"{RUN_ID_LABEL_KEY}={rid}",
+                    "-e",
+                    "POSTGRES_DB=zylar_init_fail_test",
+                    "-e",
+                    "POSTGRES_USER=postgres",
+                    "-e",
+                    "POSTGRES_PASSWORD",
+                    *env_args,
+                    "-v",
+                    f"{sql_dir}:/scripts/sql:ro",
+                    "-v",
+                    f"{init_sh}:/docker-entrypoint-initdb.d/init-postgres.sh:ro",
+                    EPHEMERAL_PG_IMAGE,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env={"PATH": os.environ.get("PATH", ""), "POSTGRES_PASSWORD": ephem_pw},
+            )
+            assert res.returncode != 0, "init-postgres.sh must fail closed when ZYLAR_ENVIRONMENT is unset/empty"
+            assert "ZYLAR_ENVIRONMENT must be explicitly set" in (res.stderr + res.stdout)
+        finally:
+            subprocess.run(["docker", "rm", "-f", "-v", cname], capture_output=True, text=True, timeout=15)
+
+
+def test_init_postgres_sh_real_psql_password_round_trip() -> None:
+    """Verifies fresh-container init-postgres.sh with real psql escaping for backslashes & apostrophes."""
+    run_id = uuid.uuid4().hex[:12]
+    container_name = f"zylar-test-init-rt-{run_id}"
+    repo_root = Path(__file__).resolve().parents[2]
+    init_sh = (repo_root / "scripts" / "sql" / "init-postgres.sh").as_posix()
+    sql_dir = (repo_root / "scripts" / "sql").as_posix()
+    db_name = f"zylar_init_rt_{run_id}"
+
+    admin_pass = f"adm_{secrets.token_hex(8)}"
+    # Synthetic passwords covering backslashes, apostrophes, doubled escapes, and mixed sequences.
+    mig_pass = f"m\\g'{secrets.token_hex(4)}''x\\\\y"
+    app_pass = f"a\\'p\\\\'{secrets.token_hex(4)}$1!"
+    read_pass = f"r''d\\'{secrets.token_hex(4)}\\\\z"
+
+    container_id = ""
+    try:
+        run_res = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                container_name,
+                "--label",
+                f"{ISOLATION_LABEL_KEY}=true",
+                "--label",
+                f"{RUN_ID_LABEL_KEY}={run_id}",
+                "-p",
+                "127.0.0.1::5432",
+                "-e",
+                f"POSTGRES_DB={db_name}",
+                "-e",
+                "POSTGRES_USER=postgres",
+                "-e",
+                "POSTGRES_PASSWORD",
+                "-e",
+                "ZYLAR_ENVIRONMENT=staging",
+                "-e",
+                "ZYLAR_MIGRATION_DB_PASSWORD",
+                "-e",
+                "ZYLAR_APP_DB_PASSWORD",
+                "-e",
+                "ZYLAR_READ_DB_PASSWORD",
+                "-v",
+                f"{sql_dir}:/scripts/sql:ro",
+                "-v",
+                f"{init_sh}:/docker-entrypoint-initdb.d/init-postgres.sh:ro",
+                EPHEMERAL_PG_IMAGE,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "POSTGRES_PASSWORD": admin_pass,
+                "ZYLAR_MIGRATION_DB_PASSWORD": mig_pass,
+                "ZYLAR_APP_DB_PASSWORD": app_pass,
+                "ZYLAR_READ_DB_PASSWORD": read_pass,
+            },
+        )
+        assert run_res.returncode == 0, "Failed to start ephemeral Postgres container for init-postgres.sh round-trip"
+        container_id = run_res.stdout.strip()
+
+        port_res = subprocess.run(
+            ["docker", "port", container_id, "5432/tcp"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert port_res.returncode == 0 and port_res.stdout.strip()
+        host_port = int(port_res.stdout.strip().splitlines()[0].rsplit(":", 1)[1])
+
+        admin_url = f"postgresql://postgres:{urllib.parse.quote(admin_pass, safe='')}@127.0.0.1:{host_port}/{db_name}"
+        _wait_for_postgres_tcp_ready(container_id, admin_url, admin_pass=admin_pass, timeout_seconds=60.0)
+
+        # Every role must authenticate over TCP with the exact unescaped original password.
+        for role, pw in (
+            ("zylar_migration", mig_pass),
+            ("zylar_app", app_pass),
+            ("zylar_read", read_pass),
+        ):
+            with psycopg.connect(
+                host="127.0.0.1",
+                port=host_port,
+                dbname=db_name,
+                user=role,
+                password=pw,
+                connect_timeout=5,
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT current_user")
+                    row = cur.fetchone()
+                    assert row is not None and row[0] == role, f"Unexpected authenticated role for {role}"
+    finally:
+        if container_id:
+            _cleanup_owned_container(container_id, run_id)
+

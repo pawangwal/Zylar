@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 import threading
 import urllib.parse
 from collections.abc import Generator
@@ -9,6 +8,7 @@ from contextlib import contextmanager
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from zylar.core.redaction import redact_url_for_log, sanitize_exception_message
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.exceptions import (
     DatabaseConfigurationError,
@@ -16,34 +16,19 @@ from zylar.persistence.exceptions import (
 )
 
 
+def _redact_url_for_log(raw_url: str, *, fallback: str = "[redacted-url]") -> str:
+    """Delegates URL redaction to the single shared redaction module."""
+    return redact_url_for_log(raw_url, fallback=fallback)
+
+
 def sanitize_db_url(url: str) -> str:
-    """Masks database passwords and sensitive components from URLs."""
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.password:
-            user = parsed.username or ""
-            host = parsed.hostname or ""
-            port_str = f":{parsed.port}" if parsed.port else ""
-            netloc = f"{user}:***@{host}{port_str}"
-            return urllib.parse.urlunsplit(
-                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-            )
-        return url
-    except Exception:
-        return "[redacted-database-url]"
+    """Masks database passwords, sensitive query params, and IPv6-safe hosts from URLs."""
+    return redact_url_for_log(url, fallback="[redacted-database-url]")
 
 
 def sanitize_error_message(exc: Exception, raw_url: str | None = None) -> str:
-    """Strips database credentials and passwords from exception messages."""
-    msg = str(exc)
-    if raw_url:
-        try:
-            parsed = urllib.parse.urlsplit(raw_url)
-            if parsed.password:
-                msg = msg.replace(parsed.password, "***")
-        except Exception:
-            pass
-    return re.sub(r":([^/@:]+)@", ":***@", msg)
+    """Strips database credentials, decoded passwords, SQL params, and sensitive query params."""
+    return sanitize_exception_message(exc, raw_url=raw_url)
 
 
 class DatabaseManager:
@@ -115,6 +100,7 @@ class DatabaseManager:
                 pool_timeout=self._settings.db_pool_timeout_seconds,
                 pool_recycle=self._settings.db_pool_recycle_seconds,
                 pool_pre_ping=self._settings.db_pool_pre_ping,
+                connect_args={"connect_timeout": min(10, int(self._settings.db_pool_timeout_seconds))},
             )
         except Exception as exc:
             sanitized = sanitize_error_message(exc, raw_url)

@@ -167,6 +167,34 @@ class Settings(BaseSettings):
 
     ollama_url: AnyHttpUrl = cast(AnyHttpUrl, "http://127.0.0.1:11434")
     ollama_model: str = Field(default="mistral", min_length=1, max_length=128)
+    ollama_connect_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    ollama_read_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    ollama_total_deadline_seconds: float = Field(default=8.0, gt=0.0, le=120.0)
+    ollama_max_predict_tokens: PositiveInt = 256
+    ollama_circuit_breaker_failures: PositiveInt = 3
+    ollama_circuit_breaker_cooldown_seconds: float = Field(default=30.0, gt=0.0, le=600.0)
+    enrichment_enabled: bool = Field(
+        default=True,
+        description="Enable bounded post-commit advisory LLM enrichment inside the worker runner.",
+    )
+    enrichment_max_per_cycle: PositiveInt = Field(
+        default=2,
+        description="Maximum pending enrichment incidents processed per worker polling cycle.",
+    )
+    enrichment_cycle_budget_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=120.0,
+        description="Wall-clock budget for post-commit enrichment per worker polling cycle.",
+    )
+    enrichment_max_attempts: PositiveInt = Field(
+        default=3,
+        description="Maximum enrichment retry attempts before transitioning to terminal FAILED.",
+    )
+    enrichment_lease_seconds: PositiveInt = Field(
+        default=30,
+        description="Lease duration in seconds for post-commit enrichment claims.",
+    )
     auth_signing_key: SecretStr = SecretStr("replace-with-a-long-random-secret")
     bootstrap_admin_username: str = Field(default="admin", min_length=1, max_length=64)
     bootstrap_admin_password: SecretStr = SecretStr("change-admin-password-in-production")
@@ -186,52 +214,24 @@ class Settings(BaseSettings):
 
     @property
     def redacted_database_url(self) -> str:
-        """Returns the database URL with the password masked for safe diagnostic logging."""
-        try:
-            parsed = urllib.parse.urlsplit(self.database_url)
-            if parsed.password:
-                user = parsed.username or ""
-                host = parsed.hostname or ""
-                port_str = f":{parsed.port}" if parsed.port else ""
-                netloc = f"{user}:***@{host}{port_str}"
-                return urllib.parse.urlunsplit(
-                    (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-                )
-            return self.database_url
-        except Exception:
-            return "[redacted-database-url]"
+        """Returns the database URL with password and sensitive query params masked."""
+        return _redact_url_credentials_and_query(
+            self.database_url, fallback="[redacted-database-url]"
+        )
 
     @property
     def redacted_elasticsearch_url(self) -> str:
-        """Returns the Elasticsearch URL with any password or API key masked for safe diagnostic logging."""
-        try:
-            parsed = urllib.parse.urlsplit(str(self.elasticsearch_url))
-            if parsed.password:
-                user = parsed.username or ""
-                host = parsed.hostname or ""
-                port_str = f":{parsed.port}" if parsed.port else ""
-                netloc = f"{user}:***@{host}{port_str}"
-                return urllib.parse.urlunsplit(
-                    (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-                )
-            if self.elasticsearch_password:
-                user = self.elasticsearch_username or "elastic"
-                host = parsed.hostname or ""
-                port_str = f":{parsed.port}" if parsed.port else ""
-                netloc = f"{user}:***@{host}{port_str}"
-                return urllib.parse.urlunsplit(
-                    (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-                )
-            if self.elasticsearch_api_key:
-                host = parsed.hostname or ""
-                port_str = f":{parsed.port}" if parsed.port else ""
-                netloc = f"[api-key:***]@{host}{port_str}"
-                return urllib.parse.urlunsplit(
-                    (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-                )
-            return str(self.elasticsearch_url)
-        except Exception:
-            return "[redacted-elasticsearch-url]"
+        """Returns the Elasticsearch URL with credentials and sensitive query params masked."""
+        extra: str | None = None
+        if self.elasticsearch_password:
+            extra = f"{self.elasticsearch_username or 'elastic'}:***"
+        elif self.elasticsearch_api_key:
+            extra = "[api-key:***]"
+        return _redact_url_credentials_and_query(
+            str(self.elasticsearch_url),
+            fallback="[redacted-elasticsearch-url]",
+            extra_userinfo=extra,
+        )
 
     @property
     def elasticsearch_client_kwargs(self) -> dict[str, Any]:
@@ -269,6 +269,16 @@ class Settings(BaseSettings):
         return kwargs
 
     @model_validator(mode="after")
+    def validate_llm_lease_and_deadlines(self) -> Settings:
+        """Ensures enrichment lease duration covers at least the per-item LLM deadline."""
+        if self.enrichment_lease_seconds < self.ollama_total_deadline_seconds:
+            raise ValueError(
+                f"enrichment_lease_seconds ({self.enrichment_lease_seconds}) must be >= "
+                f"ollama_total_deadline_seconds ({self.ollama_total_deadline_seconds})."
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_production_secrets(self) -> Settings:
         """Enforces that staging and production deployments do not use placeholder or weak secrets."""
         if self.environment in ("production", "staging"):
@@ -281,32 +291,53 @@ class Settings(BaseSettings):
                 )
 
             try:
+                from sqlalchemy.engine import make_url as _sa_make_url
+
+                parsed_sa = _sa_make_url(self.database_url)
                 parsed = urllib.parse.urlsplit(self.database_url)
             except Exception as exc:
                 raise ValueError(
-                    f"In {env_name}, ZYLAR_DATABASE_URL is not a valid RFC-3986 URL."
+                    f"In {env_name}, ZYLAR_DATABASE_URL is not a valid RFC-3986/SQLAlchemy URL."
                 ) from exc
 
-            scheme = parsed.scheme.lower()
+            scheme = (parsed_sa.drivername or parsed.scheme).lower()
             if not (scheme == "postgresql" or scheme.startswith("postgresql+")):
                 raise ValueError(
                     f"In {env_name}, ZYLAR_DATABASE_URL must use a PostgreSQL scheme (e.g., postgresql+psycopg://)."
                 )
 
-            if not parsed.hostname:
+            bad_q = {k.lower() for k in parsed_sa.query} & {
+                "password",
+                "passwd",
+                "host",
+                "hostaddr",
+                "service",
+                "passfile",
+            }
+            if bad_q:
+                raise ValueError(
+                    f"In {env_name}, ZYLAR_DATABASE_URL must not pass override/credential query parameters."
+                )
+
+            if not (parsed_sa.host or parsed.hostname):
                 raise ValueError(f"In {env_name}, ZYLAR_DATABASE_URL must specify a database host.")
 
-            if not parsed.username or parsed.username.strip() in KNOWN_PLACEHOLDER_PASSWORDS:
+            sa_user = (parsed_sa.username or parsed.username or "").strip()
+            if not sa_user or sa_user in KNOWN_PLACEHOLDER_PASSWORDS:
                 raise ValueError(
                     f"In {env_name}, ZYLAR_DATABASE_URL must specify a non-empty, non-placeholder username."
                 )
 
-            if not parsed.password:
+            if parsed_sa.password is not None:
+                raw_db_password = parsed_sa.password.strip()
+            elif parsed.password is not None:
+                raw_db_password = urllib.parse.unquote(parsed.password).strip()
+            else:
+                raw_db_password = ""
+            if not raw_db_password:
                 raise ValueError(
                     f"In {env_name}, ZYLAR_DATABASE_URL must specify a non-empty database password."
                 )
-
-            raw_db_password = urllib.parse.unquote(parsed.password).strip()
             if raw_db_password in KNOWN_PLACEHOLDER_PASSWORDS:
                 raise ValueError(
                     f"In {env_name}, ZYLAR_DATABASE_URL password must not use a known placeholder value."
@@ -401,6 +432,13 @@ class Settings(BaseSettings):
                         f"In {env_name}, ZYLAR_ELASTICSEARCH_API_KEY must be at least 8 characters long."
                     )
         return self
+
+
+def _redact_url_credentials_and_query(raw_url: str, *, fallback: str, extra_userinfo: str | None = None) -> str:
+    """Delegates URL password, query-param, and IPv6-safe redaction to shared helper."""
+    from zylar.core.redaction import redact_url_for_log
+
+    return redact_url_for_log(raw_url, fallback=fallback, extra_userinfo=extra_userinfo)
 
 
 @lru_cache

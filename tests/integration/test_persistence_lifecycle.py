@@ -335,7 +335,7 @@ def test_workflow_deterministic_idempotency_without_upstream_key(isolated_report
     inc_id_1 = res1["incident_id"]
     assert inc_id_1.startswith("ZYLAR-INC-")
     derived_key = res1["report_content"]["idempotency_key"]
-    assert derived_key.startswith("batch:Brute Force:")
+    assert derived_key.startswith("inc:v1:")
 
     # Replay with identical anomalies and no explicit idempotency key
     res2 = generate_report_node(base_state)
@@ -379,6 +379,7 @@ def test_idempotency_conflict_on_changed_payload():
     with UnitOfWork() as uow:
         res1 = uow.persist_incident_lifecycle(dto1)
         assert res1.created is True
+        uow.commit()
 
     # Attempt to persist conflicting payload under the same idempotency key
     dto2 = IncidentCreate(
@@ -434,9 +435,11 @@ def test_database_outage_produces_explicit_failure_never_fallback():
 
 
 def test_generate_report_node_canonical_batch_replay_and_conflict(isolated_reports: Path):
-    """Verifies that generate_report_node replays the existing incident for the same canonical batch
+    """Verifies P10-FINAL-01 canonical replay contract:
 
-    and raises IdempotencyConflictError if downstream payload fields conflict.
+    - Replaying the same canonical batch (even with recurrence/policy risk_score or
+      classification drift) returns the authoritative persisted incident without error.
+    - Explicit caller-provided idempotency keys still reject payload conflicts.
     """
     anomalies = [
         {
@@ -467,8 +470,28 @@ def test_generate_report_node_canonical_batch_replay_and_conflict(isolated_repor
     out2 = generate_report_node(state1)
     assert out2["incident_id"] == inc_id_1
 
-    # Reusing the derived idempotency key with conflicting mitigation plan raises IdempotencyConflictError
-    state_conflict = dict(state1)
-    state_conflict["mitigation_plan"] = ["Isolate host entire subnet"]
+    # Advisory LLM mitigation wording drift must NOT break idempotent replay
+    state_advisory_drift = dict(state1)
+    state_advisory_drift["mitigation_plan"] = ["Advisory rephrased step"]
+    out_drift = generate_report_node(state_advisory_drift)
+    assert out_drift["incident_id"] == inc_id_1
+
+    # Derived risk score / category drift on automatic canonical replay MUST NOT conflict;
+    # the persisted incident remains authoritative.
+    state_score_drift = dict(state1)
+    state_score_drift["risk_score"] = 99
+    state_score_drift["risk_category"] = "Critical"
+    out_score_drift = generate_report_node(state_score_drift)
+    assert out_score_drift["incident_id"] == inc_id_1
+    assert out_score_drift["report_content"]["risk_score"] == 75
+
+    # Explicit caller-provided idempotency key STILL rejects conflicting payload fields
+    explicit_key = f"explicit-{uuid.uuid4().hex[:12]}"
+    state_exp1 = dict(state1)
+    state_exp1["idempotency_key"] = explicit_key
+    out_exp1 = generate_report_node(state_exp1)
+    state_exp2 = dict(state_exp1)
+    state_exp2["risk_score"] = 99
     with pytest.raises(IdempotencyConflictError, match="payload mismatch"):
-        generate_report_node(state_conflict)
+        generate_report_node(state_exp2)
+    assert out_exp1["incident_id"].startswith("ZYLAR-INC-")

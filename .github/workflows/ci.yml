@@ -75,7 +75,7 @@ jobs:
           uv lock --check --python 3.13
           uv pip check --python .venv/bin/python
       - name: Lint
-        run: .venv/bin/ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py alembic/versions/0006_dead_letter_doc_key.py
+        run: .venv/bin/ruff check src/zylar api dashboard agents scripts tests alembic/versions/0005_user_lc_and_source_len.py alembic/versions/0006_dead_letter_doc_key.py alembic/versions/0007_dlq_namespace_hardening.py alembic/versions/0008_incident_enrichment_state.py alembic/versions/0009_report_artifacts.py
       - name: Type check application package
         run: .venv/bin/mypy src/zylar
       - name: Verify complete mandatory PostgreSQL test inventory collection
@@ -164,6 +164,125 @@ jobs:
           .venv/bin/pytest -m postgres -rs
           --junitxml="$RUNNER_TEMP/es-pg-regression.xml"
           tests/integration/test_elasticsearch_checkpoint_regression.py
+      - name: Run isolated POSIX backup/restore CLI drill and pytest smoke
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ] || [ ! -x /usr/lib/postgresql/16/bin/pg_restore ]; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            # shellcheck disable=SC1091
+            . /etc/os-release
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client-16
+          fi
+          export PATH="/usr/lib/postgresql/16/bin:${PATH}"
+          pg_dump --version
+          pg_restore --version
+
+          DRILL_RUN_ID="ci-dr-$(openssl rand -hex 6)"
+          DRILL_CONTAINER_NAME="zylar-ci-dr-pg-${DRILL_RUN_ID}"
+          DRILL_DB="zylar_ephemeral_dr"
+          DRILL_USER="dr_ephem_admin"
+          DRILL_PW="$(openssl rand -hex 16)"
+          echo "::add-mask::${DRILL_PW}"
+          DRILL_CID=""
+
+          cleanup_dr() {
+            if [ -n "${DRILL_CID}" ]; then
+              LABELS="$(docker inspect --format '{{index .Config.Labels "zylar.drill.isolation"}}|{{index .Config.Labels "zylar.drill.run_id"}}' "${DRILL_CID}" 2>/dev/null || true)"
+              if [ "${LABELS}" = "true|${DRILL_RUN_ID}" ]; then
+                docker rm -f -v "${DRILL_CID}" >/dev/null 2>&1 || true
+              fi
+            fi
+          }
+          trap cleanup_dr EXIT
+
+          DRILL_CID="$(POSTGRES_PASSWORD="${DRILL_PW}" docker run -d \
+            --name "${DRILL_CONTAINER_NAME}" \
+            --label "zylar.drill.isolation=true" \
+            --label "zylar.drill.run_id=${DRILL_RUN_ID}" \
+            -p "127.0.0.1::5432" \
+            -e "POSTGRES_DB=${DRILL_DB}" \
+            -e "POSTGRES_USER=${DRILL_USER}" \
+            -e POSTGRES_PASSWORD \
+            postgres:16.8-alpine)"
+
+          BIND_LINE="$(docker port "${DRILL_CID}" 5432/tcp | head -n 1)"
+          case "${BIND_LINE}" in
+            127.0.0.1:*) DRILL_PORT="${BIND_LINE##*:}" ;;
+            *) echo "ERROR: Expected loopback port binding, got '${BIND_LINE}'" >&2; exit 1 ;;
+          esac
+
+          for i in $(seq 1 30); do
+            if docker exec "${DRILL_CID}" pg_isready -h 127.0.0.1 -p 5432 -U "${DRILL_USER}" -d "${DRILL_DB}" >/dev/null 2>&1 \
+               && PGPASSWORD="${DRILL_PW}" docker exec -e PGPASSWORD "${DRILL_CID}" psql -h 127.0.0.1 -p 5432 -U "${DRILL_USER}" -d "${DRILL_DB}" -tAc "SELECT 1" >/dev/null 2>&1; then
+              echo "dr-postgres-tcp-auth-ready"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: DR ephemeral PostgreSQL failed TCP auth readiness" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+
+          DRILL_SA_URL="postgresql+psycopg://${DRILL_USER}:${DRILL_PW}@127.0.0.1:${DRILL_PORT}/${DRILL_DB}"
+          DRILL_SRC_URL="postgresql://${DRILL_USER}:${DRILL_PW}@127.0.0.1:${DRILL_PORT}/${DRILL_DB}"
+
+          ZYLAR_DATABASE_URL="${DRILL_SA_URL}" .venv/bin/alembic upgrade head
+          ZYLAR_DATABASE_URL="${DRILL_SA_URL}" .venv/bin/python - <<'PY'
+          import os, uuid
+          from datetime import UTC, datetime
+          from sqlalchemy import create_engine
+          from sqlalchemy.orm import Session
+          from zylar.persistence.models import AuditLogModel, IncidentModel
+
+          engine = create_engine(os.environ["ZYLAR_DATABASE_URL"], future=True)
+          try:
+              with Session(engine) as session:
+                  inc_uuid = uuid.uuid4()
+                  session.add(
+                      IncidentModel(
+                          id=inc_uuid,
+                          incident_id=f"ZYLAR-INC-DR-{uuid.uuid4().hex[:8].upper()}",
+                          idempotency_key=f"inc:v1:{'d' * 64}",
+                          timestamp=datetime.now(UTC),
+                          attack_classification="Brute Force",
+                          risk_score=60,
+                          risk_category="Medium",
+                          mitigation_plan=["Review"],
+                          enrichment_status="SKIPPED",
+                          report_content_version=1,
+                      )
+                  )
+                  session.flush()
+                  session.add(
+                      AuditLogModel(
+                          actor="ci-dr-seed",
+                          action="DR_SEED",
+                          incident_id=inc_uuid,
+                          correlation_id=f"dr-seed-{uuid.uuid4().hex[:8]}",
+                          details={"source": "ci-posix-drill"},
+                      )
+                  )
+                  session.commit()
+          finally:
+              engine.dispose()
+          print("dr-seed-ok")
+          PY
+
+          ZYLAR_DRILL_SOURCE_URL="${DRILL_SRC_URL}" \
+          ZYLAR_DRILL_CONTAINER_ID="${DRILL_CID}" \
+          ZYLAR_DRILL_RUN_ID="${DRILL_RUN_ID}" \
+            .venv/bin/python scripts/drills/backup_and_restore_drill.py --timeout-seconds 60
+
+          ZYLAR_DRILL_SOURCE_URL="${DRILL_SRC_URL}" \
+          ZYLAR_DRILL_CONTAINER_ID="${DRILL_CID}" \
+          ZYLAR_DRILL_RUN_ID="${DRILL_RUN_ID}" \
+            .venv/bin/pytest -rs --junitxml="$RUNNER_TEMP/dr-posix.xml" \
+            tests/integration/test_backup_restore_drill.py
       - name: Run remaining full test suite against CI PostgreSQL (no duplicate ephemeral runs)
         timeout-minutes: 10
         run: >-
@@ -172,6 +291,7 @@ jobs:
           --ignore=tests/integration/test_postgres_role_privileges.py
           --ignore=tests/integration/test_postgres_migrations.py
           --ignore=tests/integration/test_elasticsearch_checkpoint_regression.py
+          --ignore=tests/integration/test_backup_restore_drill.py
       - name: Enforce exact mandatory PostgreSQL test identity reconciliation and publish counts
         if: ${{ !cancelled() }}
         run: |
@@ -223,6 +343,7 @@ jobs:
           for label, p in [
               ("pg-isolated.xml", tmp / "pg-isolated.xml"),
               ("es-pg-regression.xml", tmp / "es-pg-regression.xml"),
+              ("dr-posix.xml", tmp / "dr-posix.xml"),
               ("full-suite.xml", tmp / "full-suite.xml"),
           ]:
               if not p.is_file():
@@ -321,6 +442,7 @@ jobs:
           path: |
             ${{ runner.temp }}/pg-isolated.xml
             ${{ runner.temp }}/es-pg-regression.xml
+            ${{ runner.temp }}/dr-posix.xml
             ${{ runner.temp }}/full-suite.xml
             ${{ runner.temp }}/full-collected.txt
             ${{ runner.temp }}/full-collected-nodeids.txt

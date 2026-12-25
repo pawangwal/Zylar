@@ -104,6 +104,8 @@ class MetricsCollector:
             lambda: defaultdict(int)
         )
         self._rules_fired: dict[str, int] = defaultdict(int)
+        self._enrichment_attempts: dict[str, int] = defaultdict(int)
+        self._report_publications: dict[tuple[str, str], int] = defaultdict(int)
 
     def record_events_received(self, count: int = 1) -> None:
         """Records receipt of events at ingestion poll or API input boundary."""
@@ -205,6 +207,23 @@ class MetricsCollector:
         with self._lock:
             self._rules_fired[clean_rule] += count
 
+    def record_enrichment_attempt(self, status: str, count: int = 1) -> None:
+        """Records post-commit advisory enrichment outcomes by normalized status."""
+        if count <= 0:
+            return
+        clean_status = str(status).strip().lower() or "unknown"
+        with self._lock:
+            self._enrichment_attempts[clean_status] += count
+
+    def record_report_publication(self, fmt: str, status: str, count: int = 1) -> None:
+        """Records immutable report artifact publication outcomes per format and status."""
+        if count <= 0:
+            return
+        clean_fmt = str(fmt).strip().lower() or "unknown"
+        clean_status = str(status).strip().lower() or "unknown"
+        with self._lock:
+            self._report_publications[(clean_fmt, clean_status)] += count
+
     def reset(self) -> None:
         """Resets all metrics to initial empty state (for tests and lifecycle teardown)."""
         with self._lock:
@@ -219,6 +238,8 @@ class MetricsCollector:
             self._workflow_durations_sum.clear()
             self._workflow_histogram_buckets.clear()
             self._rules_fired.clear()
+            self._enrichment_attempts.clear()
+            self._report_publications.clear()
 
     def get_prometheus_text(self) -> str:
         """Formats accumulated metrics in standard Prometheus exposition text format (v0.0.4)."""
@@ -300,6 +321,25 @@ class MetricsCollector:
             for r, cnt in sorted(self._rules_fired.items()):
                 esc_r = escape_prometheus_label_value(r)
                 lines.append(f'zylar_detection_rules_fired_total{{rule="{esc_r}"}} {cnt}')
+
+            lines.extend([
+                "# HELP zylar_enrichment_attempts_total Post-commit advisory LLM enrichment attempts by outcome status.",
+                "# TYPE zylar_enrichment_attempts_total counter",
+            ])
+            for st, cnt in sorted(self._enrichment_attempts.items()):
+                esc_st = escape_prometheus_label_value(st)
+                lines.append(f'zylar_enrichment_attempts_total{{status="{esc_st}"}} {cnt}')
+
+            lines.extend([
+                "# HELP zylar_report_publications_total Report artifact publication outcomes by format and status.",
+                "# TYPE zylar_report_publications_total counter",
+            ])
+            for (fmt, st), cnt in sorted(self._report_publications.items()):
+                esc_f = escape_prometheus_label_value(fmt)
+                esc_st = escape_prometheus_label_value(st)
+                lines.append(
+                    f'zylar_report_publications_total{{format="{esc_f}",status="{esc_st}"}} {cnt}'
+                )
 
             return "\n".join(lines) + "\n"
 

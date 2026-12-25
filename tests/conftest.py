@@ -132,3 +132,14 @@ validate_no_libpq_env_overrides()
 validate_test_database_url(os.environ["ZYLAR_DATABASE_URL"])
 if (os.environ.get("ZYLAR_ADMIN_DATABASE_URL") or "").strip():
     validate_test_database_url(os.environ["ZYLAR_ADMIN_DATABASE_URL"])
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_llm_circuit_breaker() -> None:
+    """Prevents process-global LLM circuit-breaker state from leaking across tests."""
+    from zylar.core.llm_resilience import reset_llm_circuit_breaker
+
+    reset_llm_circuit_breaker()

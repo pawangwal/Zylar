@@ -48,15 +48,21 @@ def calculate_risk_node(state: AgentState, policy: RiskPolicy | None = None) -> 
             "contributing_users": [],
         }
 
-    # Extract contributing entities canonically
+    # Extract contributing entities canonically (stripped; usernames lowercased)
     ips = sorted(
-        {str(a["source_ip"]) for a in anomalies if isinstance(a, dict) and a.get("source_ip")}
+        {
+            str(a["source_ip"]).strip()
+            for a in anomalies
+            if isinstance(a, dict) and a.get("source_ip") and str(a["source_ip"]).strip()
+        }
     )
     users = sorted(
         {
-            str(a.get("user") or a.get("username"))
+            str(a.get("user") or a.get("username")).strip().lower()
             for a in anomalies
-            if isinstance(a, dict) and (a.get("user") or a.get("username"))
+            if isinstance(a, dict)
+            and (a.get("user") or a.get("username"))
+            and str(a.get("user") or a.get("username")).strip()
         }
     )
 
@@ -71,8 +77,11 @@ def calculate_risk_node(state: AgentState, policy: RiskPolicy | None = None) -> 
             repo = IncidentRepository(session)
             existing = repo.get_by_idempotency_key(idempotency_key)
             if existing is not None:
-                # 1. Validate classification match
-                if existing.attack_classification != classification:
+                # Only treat as relaxed canonical replay when explicitly flagged by pipeline
+                # (never trust caller-supplied `inc:v1:` prefix alone).
+                is_canonical_auto = bool(state.get("_is_canonical_auto_key"))
+                # 1. Validate classification match strictly for explicit caller-provided keys
+                if not is_canonical_auto and existing.attack_classification != classification:
                     raise IdempotencyConflictError(
                         f"Idempotency key '{idempotency_key}' conflicts with existing incident "
                         f"'{existing.incident_id}' (classification mismatch: "
@@ -121,10 +130,11 @@ def calculate_risk_node(state: AgentState, policy: RiskPolicy | None = None) -> 
                         existing.incident_id,
                     )
 
-                # 4. Validate scoring policy version consistency if recorded
+                # 4. Validate scoring policy version consistency strictly for explicit keys;
+                #    auto-derived canonical `inc:v1:` replays return persisted authoritative scores.
                 if "risk_policy_version" in existing_threat:
                     recorded_policy_ver = str(existing_threat["risk_policy_version"])
-                    if recorded_policy_ver != active_policy.policy_version:
+                    if not is_canonical_auto and recorded_policy_ver != active_policy.policy_version:
                         raise IdempotencyConflictError(
                             f"Idempotency key '{idempotency_key}' conflicts with existing incident "
                             f"'{existing.incident_id}' (scoring policy version mismatch: "

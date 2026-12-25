@@ -56,6 +56,7 @@ APP_RW_TABLES: tuple[str, ...] = (
     "ingestion_checkpoints",
     "dead_letter_events",
     "worker_instances",
+    "report_artifacts",
 )
 
 READ_TABLES: tuple[str, ...] = (
@@ -68,6 +69,7 @@ READ_TABLES: tuple[str, ...] = (
     "ingestion_checkpoints",
     "dead_letter_events",
     "worker_instances",
+    "report_artifacts",
 )
 
 

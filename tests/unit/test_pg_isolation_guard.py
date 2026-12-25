@@ -168,16 +168,17 @@ def test_init_postgres_sh_quoting_and_control_character_rejection(tmp_path):
 
     # 1. Valid synthetic quotes, backslashes, and dollar signs escape cleanly over stdin (never in argv)
     env_ok = dict(env_base)
-    env_ok["ZYLAR_MIGRATION_DB_PASSWORD"] = "pa'ss''word"
-    env_ok["ZYLAR_APP_DB_PASSWORD"] = r"back\slash\\pw"
-    env_ok["ZYLAR_READ_DB_PASSWORD"] = r"mix'ed\pw$1"
+    env_ok["ZYLAR_MIGRATION_DB_PASSWORD"] = "pa'ss''word_123456"
+    env_ok["ZYLAR_APP_DB_PASSWORD"] = r"back\slash\\pw_123456"
+    env_ok["ZYLAR_READ_DB_PASSWORD"] = r"mix'ed\pw$1_123456"
     res_ok = subprocess.run([bash, str(patched)], env=env_ok, capture_output=True, text=True)
     assert res_ok.returncode == 0, res_ok.stderr
     sql_in = captured.read_text(encoding="utf-8")
     argv_txt = captured_args.read_text(encoding="utf-8")
-    assert "\\set migration_password 'pa''ss''''word'" in sql_in
-    assert "\\set app_password 'back\\\\slash\\\\\\\\pw'" in sql_in
-    assert "\\set read_password 'mix''ed\\\\pw$1'" in sql_in
+    assert "-X" in argv_txt.splitlines()
+    assert "\\set migration_password 'pa''ss''''word_123456'" in sql_in
+    assert "\\set app_password 'back\\\\slash\\\\\\\\pw_123456'" in sql_in
+    assert "\\set read_password 'mix''ed\\\\pw$1_123456'" in sql_in
     assert "pa'ss" not in argv_txt
     assert "back\\slash" not in argv_txt
     assert "mix'ed" not in argv_txt
@@ -190,6 +191,18 @@ def test_init_postgres_sh_quoting_and_control_character_rejection(tmp_path):
         assert res_bad.returncode != 0
         assert "disallowed control characters" in res_bad.stderr
         assert "bad" not in res_bad.stderr
+
+    # 3. Staging/production rejects short, placeholder, whitespace-only, and duplicate passwords
+    for weak_pw in ("   ", "short", "dev_app_pass_123"):
+        env_weak = dict(env_ok)
+        env_weak["ZYLAR_APP_DB_PASSWORD"] = weak_pw
+        res_weak = subprocess.run([bash, str(patched)], env=env_weak, capture_output=True, text=True)
+        assert res_weak.returncode != 0
+    env_dup = dict(env_ok)
+    env_dup["ZYLAR_APP_DB_PASSWORD"] = env_ok["ZYLAR_MIGRATION_DB_PASSWORD"]
+    res_dup = subprocess.run([bash, str(patched)], env=env_dup, capture_output=True, text=True)
+    assert res_dup.returncode != 0
+    assert "distinct" in res_dup.stderr
 
 
 def test_migration_tests_refuse_external_cluster_without_docker(
