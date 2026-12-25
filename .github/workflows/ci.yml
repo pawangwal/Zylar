@@ -168,10 +168,11 @@ jobs:
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          if ! command -v pg_dump >/dev/null 2>&1 || ! command -v pg_restore >/dev/null 2>&1; then
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ] || [ ! -x /usr/lib/postgresql/16/bin/pg_restore ]; then
             sudo apt-get update -qq
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-client-16
           fi
+          export PATH="/usr/lib/postgresql/16/bin:${PATH}"
           pg_dump --version
           pg_restore --version
 
