@@ -853,3 +853,158 @@ def test_checkpoint_rejects_non_positive_lease_seconds():
             lease_generation=1,
             lease_seconds=-1,
         )
+
+
+def _make_active_checkpoint(
+    stream_id: str,
+    last_processed_timestamp: datetime,
+    last_processed_id: str | None,
+    *,
+    worker_id: str = "worker-1",
+    lease_generation: int = 1,
+) -> IngestionCheckpointModel:
+    return IngestionCheckpointModel(
+        stream_id=stream_id,
+        last_processed_timestamp=last_processed_timestamp,
+        last_processed_id=last_processed_id,
+        lease_owner=worker_id,
+        lease_generation=lease_generation,
+        lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+        status="PROCESSING",
+        batch_sequence=1,
+        events_processed_count=1,
+    )
+
+
+def test_advance_checkpoint_allows_legacy_microsecond_equal_ms_cursor_progression():
+    """Legacy microsecond checkpoint (.123900, ev-a) advances cleanly to same-ms (.123000, ev-b)."""
+    mock_session = MagicMock(spec=Session)
+    repo = CheckpointRepository(mock_session)
+
+    cp = _make_active_checkpoint(
+        "stream-legacy-ms",
+        datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC),
+        "ev-a",
+    )
+    mock_exec = MagicMock()
+    mock_exec.scalar_one_or_none.return_value = cp
+    mock_session.execute.return_value = mock_exec
+
+    incoming_ts = datetime(2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC)
+    advanced = repo.advance_checkpoint(
+        stream_id="stream-legacy-ms",
+        new_timestamp=incoming_ts,
+        last_id="ev-b",
+        processed_count=1,
+        worker_id="worker-1",
+        lease_generation=1,
+    )
+    assert advanced.last_processed_timestamp == incoming_ts
+    assert advanced.last_processed_id == "ev-b"
+
+
+def test_advance_checkpoint_equal_ms_non_utc_and_absent_cursor_id_rules():
+    """Canonical UTC millisecond comparison handles offsets and absent cursor IDs explicitly."""
+    from datetime import timezone
+
+    mock_session = MagicMock(spec=Session)
+    repo = CheckpointRepository(mock_session)
+    mock_exec = MagicMock()
+    mock_session.execute.return_value = mock_exec
+
+    # 1. Non-UTC timestamp in same UTC ms bucket with higher ID advances
+    cp_offset = _make_active_checkpoint(
+        "stream-offset-ms",
+        datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC),
+        "ev-a",
+    )
+    mock_exec.scalar_one_or_none.return_value = cp_offset
+    ist = timezone(timedelta(hours=5, minutes=30))
+    ist_same_ms = datetime(2026, 12, 21, 23, 40, 0, 123100, tzinfo=ist)
+    advanced = repo.advance_checkpoint(
+        stream_id="stream-offset-ms",
+        new_timestamp=ist_same_ms,
+        last_id="ev-b",
+        processed_count=1,
+        worker_id="worker-1",
+        lease_generation=1,
+    )
+    assert advanced.last_processed_timestamp == ist_same_ms
+    assert advanced.last_processed_id == "ev-b"
+
+    # 2. Absent stored ID -> concrete ID at same ms advances; None -> None stays valid
+    cp_no_id = _make_active_checkpoint(
+        "stream-no-id",
+        datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC),
+        None,
+    )
+    mock_exec.scalar_one_or_none.return_value = cp_no_id
+    repo.advance_checkpoint(
+        stream_id="stream-no-id",
+        new_timestamp=datetime(2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC),
+        last_id=None,
+        processed_count=0,
+        worker_id="worker-1",
+        lease_generation=1,
+    )
+    repo.advance_checkpoint(
+        stream_id="stream-no-id",
+        new_timestamp=datetime(2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC),
+        last_id="ev-a",
+        processed_count=1,
+        worker_id="worker-1",
+        lease_generation=1,
+    )
+    assert cp_no_id.last_processed_id == "ev-a"
+
+    # 3. Concrete stored ID -> missing incoming ID at same ms is rejected
+    with pytest.raises(ValueError, match="backward"):
+        repo.advance_checkpoint(
+            stream_id="stream-no-id",
+            new_timestamp=datetime(2026, 12, 21, 18, 10, 0, 123000, tzinfo=UTC),
+            last_id=None,
+            processed_count=1,
+            worker_id="worker-1",
+            lease_generation=1,
+        )
+
+
+def test_advance_checkpoint_rejects_backward_ms_and_backward_equal_ms_id():
+    """Genuine backward millisecond movement and lower equal-ms tie-breaker IDs are rejected."""
+    mock_session = MagicMock(spec=Session)
+    repo = CheckpointRepository(mock_session)
+    mock_exec = MagicMock()
+    mock_session.execute.return_value = mock_exec
+
+    cp = _make_active_checkpoint(
+        "stream-backward",
+        datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC),
+        "ev-b",
+    )
+    mock_exec.scalar_one_or_none.return_value = cp
+
+    # Earlier millisecond bucket rejected even with higher ID
+    with pytest.raises(ValueError, match="backward"):
+        repo.advance_checkpoint(
+            stream_id="stream-backward",
+            new_timestamp=datetime(2026, 12, 21, 18, 10, 0, 122999, tzinfo=UTC),
+            last_id="ev-z",
+            processed_count=1,
+            worker_id="worker-1",
+            lease_generation=1,
+        )
+
+    # Same millisecond bucket with smaller ID rejected
+    with pytest.raises(ValueError, match="backward"):
+        repo.advance_checkpoint(
+            stream_id="stream-backward",
+            new_timestamp=datetime(2026, 12, 21, 18, 10, 0, 123100, tzinfo=UTC),
+            last_id="ev-a",
+            processed_count=1,
+            worker_id="worker-1",
+            lease_generation=1,
+        )
+
+    # Checkpoint remains untouched after rejections
+    assert cp.last_processed_timestamp == datetime(2026, 12, 21, 18, 10, 0, 123900, tzinfo=UTC)
+    assert cp.last_processed_id == "ev-b"

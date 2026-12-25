@@ -587,6 +587,15 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     return dt
 
 
+def normalize_cursor_timestamp(timestamp: datetime) -> datetime:
+    """Normalizes a cursor timestamp to UTC with millisecond precision matching ES `date`."""
+    if timestamp.tzinfo is None or timestamp.tzinfo.utcoffset(timestamp) is None:
+        timestamp = timestamp.replace(tzinfo=UTC)
+    else:
+        timestamp = timestamp.astimezone(UTC)
+    return timestamp.replace(microsecond=(timestamp.microsecond // 1000) * 1000)
+
+
 def _is_postgresql_session(session: Session) -> bool:
     bind = None
     try:
@@ -984,10 +993,12 @@ class CheckpointRepository:
                     f"remaining={remaining:.3f}s < required={min_commit_headroom_seconds:.3f}s."
                 )
 
-        # Enforce monotonic compound cursor progression (no backward watermark movement)
-        norm_new_ts = _ensure_utc(new_timestamp)
-        cur_ts = _ensure_utc(checkpoint.last_processed_timestamp)
-        if norm_new_ts is not None and cur_ts is not None:
+        # Enforce monotonic compound cursor progression using canonical ES millisecond cursor semantics
+        # so persisted legacy microsecond checkpoints remain compatible without global truncation.
+        norm_new_ts = normalize_cursor_timestamp(new_timestamp)
+        raw_cur_ts = checkpoint.last_processed_timestamp
+        if raw_cur_ts is not None:
+            cur_ts = normalize_cursor_timestamp(raw_cur_ts)
             if norm_new_ts < cur_ts:
                 raise ValueError(
                     f"Cannot move checkpoint watermark backward for stream '{stream_id}': "

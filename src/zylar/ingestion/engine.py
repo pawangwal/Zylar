@@ -39,7 +39,10 @@ from zylar.core.security import _sanitize_string
 from zylar.core.settings import Settings, get_settings
 from zylar.persistence.dtos import IncidentCreate
 from zylar.persistence.exceptions import FencedLeaseError, StaleLeaseError
-from zylar.persistence.repositories import derive_dlq_source_doc_id
+from zylar.persistence.repositories import (
+    derive_dlq_source_doc_id,
+    normalize_cursor_timestamp,
+)
 from zylar.persistence.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("ZYLAR-IngestionEngine")
@@ -47,15 +50,6 @@ logger = logging.getLogger("ZYLAR-IngestionEngine")
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _MIN_VALID_EPOCH_MS = -62135596800000
 _MAX_VALID_EPOCH_MS = 253402300799999
-
-
-def normalize_cursor_timestamp(timestamp: datetime) -> datetime:
-    """Normalizes a cursor timestamp to UTC with millisecond precision matching ES `date`."""
-    if timestamp.tzinfo is None or timestamp.tzinfo.utcoffset(timestamp) is None:
-        timestamp = timestamp.replace(tzinfo=UTC)
-    else:
-        timestamp = timestamp.astimezone(UTC)
-    return timestamp.replace(microsecond=(timestamp.microsecond // 1000) * 1000)
 
 
 def _extract_sort_id(hit: dict[str, Any]) -> str | None:
@@ -513,7 +507,9 @@ class CheckpointedIngestionWorker:
                 latest_event_id = cursor_id
 
         # 6. Preserve checkpoint whenever malformed-hit pagination integrity or batch quarantine
-        # uniqueness cannot be verified from authentic ES sort tuples.
+        # uniqueness cannot be verified from authentic ES sort tuples. Treat as recoverable
+        # (transient retry with bounded backoff up to max_consecutive_failures -> FAILED) so
+        # streams resume cleanly once the offending source document is repaired.
         if unverifiable_malformed_reasons:
             reason_summary = "; ".join(unverifiable_malformed_reasons[:3])
             if len(unverifiable_malformed_reasons) > 3:
@@ -525,7 +521,7 @@ class CheckpointedIngestionWorker:
             return self._handle_failure(
                 err,
                 lease_generation=lease_generation,
-                is_transient=False,
+                is_transient=True,
             )
 
         if has_reconstructed_valid_cursor:
@@ -537,7 +533,7 @@ class CheckpointedIngestionWorker:
             )
 
         # If all hits were poisoned (no valid records), advance checkpoint strictly when
-        # authentic ES sort cursor tuples were observed; otherwise fail safely.
+        # authentic ES sort cursor tuples were observed; otherwise retry safely without advancing.
         if not valid_records:
             if not has_authentic_es_sort:
                 err = ValueError(
@@ -548,7 +544,7 @@ class CheckpointedIngestionWorker:
                 return self._handle_failure(
                     err,
                     lease_generation=lease_generation,
-                    is_transient=False,
+                    is_transient=True,
                 )
             poison_commit_attempted = False
             poison_commit_succeeded = False

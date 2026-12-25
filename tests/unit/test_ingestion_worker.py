@@ -1122,6 +1122,7 @@ def test_worker_pure_poison_without_verified_sort_tuple_fails_safely_without_fab
     assert result.checkpoint_id == "ev-00"
     mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
     mock_uow_ctx.checkpoints.record_failure.assert_called_once()
+    assert mock_uow_ctx.checkpoints.record_failure.call_args.kwargs["is_transient"] is True
 
 
 @pytest.mark.parametrize(
@@ -1204,6 +1205,7 @@ def test_worker_mixed_batch_with_unverifiable_malformed_hit_preserves_checkpoint
     mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
     mock_uow_ctx.checkpoints.quarantine_events.assert_not_called()
     mock_uow_ctx.checkpoints.record_failure.assert_called_once()
+    assert mock_uow_ctx.checkpoints.record_failure.call_args.kwargs["is_transient"] is True
 
 
 def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mock_uow_ctx):
@@ -1288,6 +1290,7 @@ def test_worker_mixed_batch_duplicate_or_empty_poison_id_preserves_checkpoint(mo
     assert res_dup.checkpoint_timestamp == t0
     assert res_dup.checkpoint_id == "ev-00"
     mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    assert mock_uow_ctx.checkpoints.record_failure.call_args.kwargs["is_transient"] is True
 
     # 3. Missing ES _id uses deterministic hash:<sha256> source_doc_id fallback without stalling
     mock_es.search.return_value = {
@@ -1494,3 +1497,74 @@ def test_worker_pure_poison_commit_failure_routes_through_handle_failure(mock_uo
     mock_uow_ctx.checkpoints.record_failure.assert_called_once()
     assert collector._checkpoint_advances == 0
     assert collector._events_quarantined == 0
+
+
+def test_worker_unverifiable_cursor_retries_then_exhausts_to_permanent_failure(mock_uow_ctx):
+    """Unverifiable cursor errors retry with backoff via CheckpointRepository and reach FAILED on exhaustion."""
+    from zylar.persistence.repositories import CheckpointRepository
+
+    t0 = datetime(2026, 12, 21, 18, 10, 0, 0, tzinfo=UTC)
+    cp_state = IngestionCheckpointModel(
+        stream_id="test-stream",
+        last_processed_timestamp=t0,
+        last_processed_id=None,
+        lease_owner="test-worker",
+        lease_generation=1,
+        lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+        status="PROCESSING",
+        retry_count=0,
+    )
+    mock_session = MagicMock()
+    mock_exec = MagicMock()
+    mock_exec.scalar_one_or_none.return_value = cp_state
+    mock_session.execute.return_value = mock_exec
+    real_repo = CheckpointRepository(mock_session)
+
+    def _acquire(**_kwargs):
+        cp_state.lease_generation = (cp_state.lease_generation or 0) + 1
+        cp_state.lease_owner = "test-worker"
+        cp_state.lease_expires_at = datetime.now(UTC) + timedelta(seconds=60)
+        cp_state.status = "PROCESSING"
+        return True, cp_state.lease_generation
+
+    mock_uow_ctx.checkpoints.acquire_lease.side_effect = _acquire
+    mock_uow_ctx.checkpoints.get.side_effect = lambda _stream: cp_state
+    mock_uow_ctx.checkpoints.record_failure.side_effect = real_repo.record_failure
+
+    mock_es = MagicMock()
+    mock_es.search.return_value = {
+        "hits": {
+            "hits": [
+                {
+                    "_id": "es-doc-missing-eid",
+                    "_source": {"timestamp": int(t0.timestamp() * 1000)},
+                    "sort": [int(t0.timestamp() * 1000), None],
+                }
+            ]
+        }
+    }
+
+    worker = CheckpointedIngestionWorker(
+        stream_id="test-stream",
+        worker_id="test-worker",
+        es_client=mock_es,
+        max_consecutive_failures=2,
+    )
+
+    r1 = worker.poll_and_process_batch()
+    assert r1.status == "TRANSIENT_FAILURE"
+    assert r1.retry_count == 1
+    assert cp_state.status == "RETRYING"
+    assert cp_state.next_retry_at is not None
+    assert cp_state.last_processed_timestamp == t0
+    assert cp_state.last_processed_id is None
+
+    r2 = worker.poll_and_process_batch()
+    assert r2.status == "PERMANENT_FAILURE"
+    assert r2.retry_count == 2
+    assert cp_state.status == "FAILED"
+    assert cp_state.next_retry_at is None
+    assert cp_state.last_processed_timestamp == t0
+    assert cp_state.last_processed_id is None
+    mock_uow_ctx.checkpoints.advance_checkpoint.assert_not_called()
+    mock_uow_ctx.checkpoints.quarantine_events.assert_not_called()
