@@ -1061,6 +1061,7 @@ def test_pg16_historical_phase9_candidate_exhaustion_raises_conflict() -> None:
                 EventRefData(
                     event_source="elasticsearch",
                     source_event_id=anchor_id,
+                    raw_event_hash=hashlib.sha256(f"{anchor_id}:new".encode()).hexdigest(),
                     event_timestamp=base_time,
                 )
             ],
